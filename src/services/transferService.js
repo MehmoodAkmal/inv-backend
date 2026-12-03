@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import StockTransfer from "../Schemas/stockTransfer.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import Item from "../Schemas/item.js";
+import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
 
@@ -20,9 +21,23 @@ import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryC
 
 const shortCode = (id) => id.toString().slice(-6).toUpperCase();
 
+/**
+ * The business's local date (YYYYMMDD) for transfer numbers. Servers run in
+ * UTC, so a transfer made at 2 am in Pakistan would otherwise carry
+ * yesterday's date. Set BUSINESS_TIMEZONE to change the zone.
+ */
+export function localDateStamp(date = new Date(), timeZone = process.env.BUSINESS_TIMEZONE || "Asia/Karachi") {
+    try {
+        return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+            .format(date)
+            .replaceAll("-", "");
+    } catch {
+        return date.toISOString().slice(0, 10).replaceAll("-", ""); // unknown zone: fall back to UTC
+    }
+}
+
 function makeTransferNumber() {
-    const d = new Date();
-    const ymd = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
+    const ymd = localDateStamp();
     return `TRF-${ymd}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
 }
 
@@ -165,6 +180,8 @@ async function receiveInSession(input, session) {
     }
 
     const toBranch = await requireActiveBranch(organizationId, transfer.toBranchId, session, "Receiving branch");
+    const fromBranch = await Branch.findOne({ _id: transfer.fromBranchId, organizationId })
+        .select("name").session(session).lean();
 
     // Received quantity per item (default: everything that was sent).
     const lineByItem = new Map(transfer.items.map((l) => [l.itemId.toString(), l]));
@@ -218,7 +235,7 @@ async function receiveInSession(input, session) {
                 refId: transfer._id,
                 batchId: added.batches.length === 1 ? added.batches[0]._id : null,
                 costPrice: round2(added.totalCost / receivedQty),
-                note: `Transfer ${transfer.transferNumber} received`
+                note: `Transfer ${transfer.transferNumber} received from ${fromBranch?.name ?? "another branch"}`
                     + (shortfall > 0 ? ` (short by ${shortfall} of ${line.quantity})` : "")
                     + (note ? ` — ${note}` : ""),
                 createdBy: userId,

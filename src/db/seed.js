@@ -96,6 +96,10 @@ async function seed() {
     // to bypass Mongoose middleware.
     await mongoose.connection.collection("stockmovements").deleteMany({});
     await mongoose.connection.collection("ledgerentries").deleteMany({});
+    // Lots and the Phase 3 stock records go too, or they would point at deleted items
+    for (const name of ["stockbatches", "stocktransfers", "stockadjustments", "stockcounts", "salereturns"]) {
+        await mongoose.connection.collection(name).deleteMany({});
+    }
 
     await Sale.deleteMany({});
     await Stock.deleteMany({});
@@ -438,6 +442,37 @@ async function seed() {
         const finalBalance = customerBalance[cust._id.toString()];
         await Customer.updateOne({ _id: cust._id }, { $set: { currentBalance: finalBalance } });
     }
+
+    // ── 10b. Opening lots ──────────────────────────────────────────────────
+    // One lot per item per branch holding what is left after the seeded sales,
+    // at the item's cost, so the stock screens show lots and sales/transfers
+    // take cost from a real lot instead of creating an opening lot on the fly.
+    const lotDocs = [];
+    for (let bi = 0; bi < branches.length; bi++) {
+        const branch = branches[bi];
+        for (let ii = 0; ii < items.length; ii++) {
+            const item = items[ii];
+            const left = stockMap[branch._id.toString()][item._id.toString()];
+            const initial = initialQty[bi][ii];
+            if (initial < 1) continue;
+            lotDocs.push({
+                organizationId:    orgId,
+                branchId:          branch._id,
+                itemId:            item._id,
+                batchNumber:       `OPENING-SEED-${bi + 1}-${ii + 1}`,
+                costPrice:         item.costPrice,
+                initialQuantity:   initial,
+                remainingQuantity: Math.max(0, left),
+                status:            left > 0 ? "active" : "depleted",
+                note:              "Opening stock — seed",
+                createdBy:         adminId,
+                createdAt:         daysBack(60),
+                updatedAt:         daysBack(60),
+            });
+        }
+    }
+    await mongoose.connection.collection("stockbatches").insertMany(lotDocs);
+    console.log(`✅  ${lotDocs.length} opening lots created.\n`);
 
     // ── 11. Expenses ───────────────────────────────────────────────────────
     const expenseDefs = [

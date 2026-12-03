@@ -59,6 +59,25 @@ export const createBranch = async (req, res) => {
 };
 
 // GET /branches — admin (own org only) or superAdmin (any org via ?organizationId=)
+/**
+ * GET /branches/directory — names of the organization's active branches for
+ * any staff member (managers and cashiers can't list branches in full, but
+ * need the names to send a stock transfer). Returns only _id, name and
+ * createdAt (the createdAt keeps branch colours consistent across users).
+ */
+export const getBranchDirectory = async (req, res) => {
+    try {
+        const branches = await Branch.find({ organizationId: req.user.organizationId, isActive: true })
+            .select("name isActive createdAt")
+            .sort({ createdAt: 1 })
+            .lean();
+        return res.status(200).json({ success: true, message: "Branch names fetched", data: branches });
+    } catch (error) {
+        console.error("getBranchDirectory error:", error);
+        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
+    }
+};
+
 export const getBranches = async (req, res) => {
     try {
         let organizationId;

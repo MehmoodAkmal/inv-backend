@@ -5,6 +5,20 @@ import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
 import { objectId, fail, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
+/** Re-read a count with branch, category and people as names, like GET /stock-counts/:id. */
+async function withNames(count) {
+    if (!count?._id) return count;
+    return StockCount.findById(count._id)
+        .populate("branchId", "name")
+        .populate("categoryId", "name")
+        .populate("createdBy", "firstName lastName")
+        .populate("submittedBy", "firstName lastName")
+        .populate("approvedBy", "firstName lastName")
+        .populate("rejectedBy", "firstName lastName")
+        .lean();
+}
+
+
 const createSchema = joi.object({
     branchId:   objectId().optional(),
     categoryId: objectId().optional().allow(null, ""),
@@ -41,7 +55,7 @@ export const createStockCount = async (req, res) => {
             categoryId: value.categoryId || null,
             note: value.note,
         });
-        return res.status(201).json({ success: true, message: "Stock count started", data: count });
+        return res.status(201).json({ success: true, message: "Stock count started", data: await withNames(count) });
     } catch (err) {
         return sendError(res, err, "createStockCount");
     }
@@ -61,7 +75,7 @@ export const saveStockCountLines = async (req, res) => {
             lines: value,
             allowedBranchId: ownBranch(req),
         });
-        return res.status(200).json({ success: true, message: "Counts saved", data: count });
+        return res.status(200).json({ success: true, message: "Counts saved", data: await withNames(count) });
     } catch (err) {
         return sendError(res, err, "saveStockCountLines");
     }
@@ -77,7 +91,7 @@ export const submitStockCount = async (req, res) => {
             countId: req.params.id,
             allowedBranchId: ownBranch(req),
         });
-        return res.status(200).json({ success: true, message: "Stock count submitted for approval", data: count });
+        return res.status(200).json({ success: true, message: "Stock count submitted for approval", data: await withNames(count) });
     } catch (err) {
         return sendError(res, err, "submitStockCount");
     }
@@ -92,7 +106,7 @@ export const approveStockCount = async (req, res) => {
             userId: req.user.id,
             countId: req.params.id,
         });
-        return res.status(200).json({ success: true, message: "Stock count approved; stock corrected", data: count });
+        return res.status(200).json({ success: true, message: "Stock count approved; stock corrected", data: await withNames(count) });
     } catch (err) {
         return sendError(res, err, "approveStockCount");
     }
@@ -110,7 +124,7 @@ export const rejectStockCount = async (req, res) => {
             countId: req.params.id,
             reason: value.reason,
         });
-        return res.status(200).json({ success: true, message: "Stock count rejected", data: count });
+        return res.status(200).json({ success: true, message: "Stock count rejected", data: await withNames(count) });
     } catch (err) {
         return sendError(res, err, "rejectStockCount");
     }

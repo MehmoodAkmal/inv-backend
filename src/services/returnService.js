@@ -191,10 +191,13 @@ async function createReturnInSession(input, session) {
     const subtotal = round2(returnLines.reduce((s, l) => s + l.grossAmount, 0));
     const totalCost = round2(returnLines.reduce((s, l) => s + l.costValue, 0));
 
+    // What is still owed on this sale shrinks by the value returned (never
+    // below zero); for cash sales balanceDue is already 0.
+    const dueReduction = round2(Math.min(totalRefund, Math.max(0, sale.balanceDue || 0)));
     await Sale.updateOne(
         { _id: sale._id, organizationId },
         {
-            $inc: { returnedAmount: totalRefund },
+            $inc: { returnedAmount: totalRefund, balanceDue: -dueReduction },
             $set: { returnStatus: fullyReturned ? "full" : "partial" },
         },
         { session }
