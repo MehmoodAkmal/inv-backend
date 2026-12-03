@@ -43,6 +43,12 @@ const saleItemSchema = new mongoose.Schema({
         // quantity * sellingPrice — pre-computed and stored so aggregation
         // queries don't need to multiply on every read.
     },
+    returnedQuantity: {
+        type: Number,
+        default: 0,
+        min: 0,
+        // Units of this line already returned (SaleReturn). Never above quantity.
+    },
     batchAllocations: [{
         batchId: {
             type: mongoose.Schema.Types.ObjectId,
@@ -136,6 +142,17 @@ const saleSchema = new mongoose.Schema({
         type: String,
         trim: true,
         default: null,
+    },
+    returnStatus: {
+        type: String,
+        enum: ["none", "partial", "full"],
+        default: "none",
+    },
+    returnedAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+        // Total refund value of all returns against this sale.
     },
     clientRequestId: {
         type: String,

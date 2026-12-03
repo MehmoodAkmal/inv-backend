@@ -63,14 +63,44 @@ export async function seedOrg() {
         { expiresIn: "1h" }
     );
 
-    const api = {
+    const api = makeApi(token);
+
+    return { org, admin, branch, category, token, api };
+}
+
+function makeApi(token) {
+    return {
         post: (path, body, headers = {}) =>
             request(app).post(`/api/v1${path}`).set("Authorization", `Bearer ${token}`).set(headers).send(body),
+        put: (path, body, headers = {}) =>
+            request(app).put(`/api/v1${path}`).set("Authorization", `Bearer ${token}`).set(headers).send(body),
         get: (path) =>
             request(app).get(`/api/v1${path}`).set("Authorization", `Bearer ${token}`),
     };
+}
 
-    return { org, admin, branch, category, token, api };
+/** Another branch in the organization (created directly, ignoring the plan limit). */
+export async function addBranch(ctx, name = "Second Branch") {
+    return mongoose.model("Branch").create({ organizationId: ctx.org._id, name });
+}
+
+/** A manager or cashier of `branchId`, with an api client using their token. */
+export async function staffUser(ctx, role, branchId) {
+    counter += 1;
+    const user = await mongoose.model("User").create({
+        firstName: role, lastName: "Test",
+        email: `${role}${counter}@test.local`,
+        password: "password123",
+        role,
+        organizationId: ctx.org._id,
+        branchId,
+    });
+    const token = jwt.sign(
+        { id: user._id, role, organizationId: ctx.org._id, branchId },
+        process.env.ACCESS_SECRET,
+        { expiresIn: "1h" }
+    );
+    return { user, token, api: makeApi(token) };
 }
 
 /** Create an item through the API and return it. */
@@ -88,9 +118,9 @@ export async function createItem(ctx, overrides = {}) {
 }
 
 /** Stock in through the API. */
-export async function stockIn(ctx, itemId, quantity, costPrice) {
+export async function stockIn(ctx, itemId, quantity, costPrice, branchId = ctx.branch._id) {
     const res = await ctx.api.post("/stock/add", {
-        itemId, branchId: ctx.branch._id.toString(), quantity,
+        itemId, branchId: branchId.toString(), quantity,
         ...(costPrice !== undefined ? { costPrice } : {}),
     });
     if (res.status !== 201) throw new Error(`stockIn failed: ${res.status} ${res.body.message}`);

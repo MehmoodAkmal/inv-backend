@@ -7,6 +7,8 @@
  * Phase 1 so the database matches the schemas:
  *   - Item: SKU and barcode uniqueness now ignore items without a value
  *   - Sale, LedgerEntry: new Idempotency-Key uniqueness
+ * and (Phase 3A) creates the indexes of the new stock-operation collections:
+ *   - StockTransfer, SaleReturn (Idempotency-Key uniqueness), StockAdjustment, StockCount
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Take a backup before running it on production.
@@ -16,9 +18,13 @@ import mongoose from "mongoose";
 import Item from "../Schemas/item.js";
 import Sale from "../Schemas/sale.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
+import StockTransfer from "../Schemas/stockTransfer.js";
+import StockAdjustment from "../Schemas/stockAdjustment.js";
+import StockCount from "../Schemas/stockCount.js";
+import SaleReturn from "../Schemas/saleReturn.js";
 
 await mongoose.connect(process.env.MONGODB_URI);
-for (const model of [Item, Sale, LedgerEntry]) {
+for (const model of [Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn]) {
     const dropped = await model.syncIndexes();
     console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
 }

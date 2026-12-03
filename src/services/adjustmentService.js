@@ -1,0 +1,167 @@
+import StockAdjustment from "../Schemas/stockAdjustment.js";
+import StockMovement from "../Schemas/stockMovement.js";
+import Organization from "../Schemas/organization.js";
+import Item from "../Schemas/item.js";
+import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { removeStockFIFO, addStockLots, requireActiveBranch, currentQuantity } from "./inventoryCore.js";
+
+/**
+ * Stock adjustments: damaged, expired, stolen, lost or found goods and count
+ * corrections.
+ *
+ *   quantityChange < 0 — removed FIFO; refused if the branch does not have it.
+ *   quantityChange > 0 — added as a new batch at the item's current cost.
+ *
+ * Approval: the owner's adjustments apply at once. Anyone else's adjustment
+ * whose value (|qty| × item cost) is above the organization's
+ * adjustmentApprovalLimit is saved as "pending" and changes no stock until
+ * the owner approves it.
+ */
+
+export const DEFAULT_APPROVAL_LIMIT = 10000;
+
+function movementNote(adj) {
+    const sign = adj.quantityChange > 0 ? "+" : "−";
+    return `Adjustment (${adj.reason}) ${sign}${Math.abs(adj.quantityChange)}${adj.note ? `: ${adj.note}` : ""}`;
+}
+
+/**
+ * Apply an adjustment document's stock change inside the caller's
+ * transaction: change stock, write the movement and fill the applied fields
+ * on `adj` (not saved here). Throws AppError 400 when a removal is larger
+ * than the stock now in the branch.
+ */
+export async function applyAdjustmentStock(adj, item, userId, session) {
+    const qty = Math.abs(adj.quantityChange);
+    let result;
+    let batchId = null;
+
+    if (adj.quantityChange < 0) {
+        const taken = await removeStockFIFO({
+            organizationId: adj.organizationId, branchId: adj.branchId, item, qty, userId, session,
+        });
+        result = { previousQuantity: taken.previousQuantity, newQuantity: taken.newQuantity, totalCost: taken.totalCost };
+        adj.batchAllocations = taken.allocations;
+    } else {
+        const added = await addStockLots({
+            organizationId: adj.organizationId,
+            branchId: adj.branchId,
+            itemId: item._id,
+            lots: [{ quantity: qty, costPrice: adj.unitCost }],
+            batchPrefix: "ADJ",
+            note: movementNote(adj),
+            userId,
+            session,
+        });
+        result = added;
+        batchId = added.batches[0]._id;
+        adj.batchAllocations = added.batches.map((b) => ({
+            batchId: b._id, batchNumber: b.batchNumber, quantity: b.initialQuantity, costPrice: b.costPrice,
+        }));
+    }
+
+    adj.costValue = round2(result.totalCost);
+    adj.previousQuantity = result.previousQuantity;
+    adj.newQuantity = result.newQuantity;
+    adj.appliedAt = new Date();
+
+    await StockMovement.create([{
+        organizationId: adj.organizationId,
+        branchId: adj.branchId,
+        itemId: item._id,
+        type: "adjustment",
+        quantity: qty,
+        previousQuantity: result.previousQuantity,
+        newQuantity: result.newQuantity,
+        refId: adj._id,
+        batchId,
+        costPrice: round2(result.totalCost / qty),
+        note: movementNote(adj),
+        createdBy: userId,
+    }], { session });
+}
+
+/**
+ * input: { organizationId, userId, role, branchId, itemId, quantityChange, reason, note }
+ * Returns the adjustment (status "applied" or "pending").
+ */
+export async function createAdjustment(input) {
+    return runInTransaction(async (session) => {
+        const { organizationId, userId, role, branchId, itemId, quantityChange, reason, note } = input;
+
+        await requireActiveBranch(organizationId, branchId, session);
+        const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session).lean();
+        if (!item) throw new AppError(400, "Item not found or inactive");
+
+        const unitCost = Number(item.costPrice) || 0;
+        const value = round2(Math.abs(quantityChange) * unitCost);
+
+        const org = await Organization.findById(organizationId).session(session).lean();
+        const limit = org?.adjustmentApprovalLimit ?? DEFAULT_APPROVAL_LIMIT;
+        const needsApproval = role !== "admin" && value > limit;
+
+        const [adj] = await StockAdjustment.create([{
+            organizationId, branchId, itemId: item._id, itemName: item.name,
+            quantityChange, reason, note: note || null,
+            status: needsApproval ? "pending" : "applied",
+            unitCost, value,
+            createdBy: userId,
+        }], { session });
+
+        if (needsApproval) {
+            // Fail fast: a removal the branch cannot cover now would be refused anyway.
+            if (quantityChange < 0) {
+                const available = await currentQuantity(organizationId, branchId, item._id, session);
+                if (available < Math.abs(quantityChange)) {
+                    throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`);
+                }
+            }
+            return adj;
+        }
+
+        await applyAdjustmentStock(adj, item, userId, session);
+        await adj.save({ session });
+        return adj;
+    });
+}
+
+/** Owner approves a pending adjustment; the stock is re-checked now. */
+export async function approveAdjustment({ organizationId, userId, adjustmentId }) {
+    return runInTransaction(async (session) => {
+        const adj = await StockAdjustment.findOneAndUpdate(
+            { _id: adjustmentId, organizationId, status: "pending" },
+            { $set: { status: "applied", approvedBy: userId, approvedAt: new Date() } },
+            { returnDocument: "after", session }
+        );
+        if (!adj) {
+            const exists = await StockAdjustment.findOne({ _id: adjustmentId, organizationId }).session(session).lean();
+            if (!exists) throw new AppError(404, "Adjustment not found");
+            throw new AppError(409, `Adjustment is already ${exists.status}`);
+        }
+
+        await requireActiveBranch(organizationId, adj.branchId, session);
+        const item = await Item.findOne({ _id: adj.itemId, organizationId }).session(session).lean();
+        if (!item) throw new AppError(400, "Item not found");
+
+        await applyAdjustmentStock(adj, item, userId, session);
+        await adj.save({ session });
+        return adj;
+    });
+}
+
+/** Owner rejects a pending adjustment. No stock changes. */
+export async function rejectAdjustment({ organizationId, userId, adjustmentId, reason }) {
+    return runInTransaction(async (session) => {
+        const adj = await StockAdjustment.findOneAndUpdate(
+            { _id: adjustmentId, organizationId, status: "pending" },
+            { $set: { status: "rejected", rejectedBy: userId, rejectedAt: new Date(), rejectionReason: reason || null } },
+            { returnDocument: "after", session }
+        );
+        if (!adj) {
+            const exists = await StockAdjustment.findOne({ _id: adjustmentId, organizationId }).session(session).lean();
+            if (!exists) throw new AppError(404, "Adjustment not found");
+            throw new AppError(409, `Adjustment is already ${exists.status}`);
+        }
+        return adj;
+    });
+}

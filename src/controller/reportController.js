@@ -8,6 +8,7 @@ import Customer from "../Schemas/customer.js";
 import Branch from "../Schemas/branch.js";
 import Item from "../Schemas/item.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
+import SaleReturn from "../Schemas/saleReturn.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -68,6 +69,63 @@ async function salePnL(matchStage) {
     };
 }
 
+// ── Returns aggregation helpers ────────────────────────────────────────────
+// Sale returns are netted out of every sales figure in the period in which
+// the return was recorded (SaleReturn.createdAt), in the branch that took the
+// goods back. Response fields keep their names (now net of returns); the
+// return amounts are added alongside.
+
+const RETURN_GROUP_FIELDS = {
+    count:        { $sum: 1 },
+    amount:       { $sum: "$totalRefund" },
+    cashAmount:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalRefund", 0] } },
+    creditAmount: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalRefund", 0] } },
+    cost:         { $sum: "$totalCost" },
+    units:        { $sum: { $sum: "$items.quantity" } },
+};
+
+const emptyReturns = () => ({ count: 0, amount: 0, cashAmount: 0, creditAmount: 0, cost: 0, units: 0 });
+
+function shapeReturns(r) {
+    if (!r) return emptyReturns();
+    return {
+        count:        r.count ?? 0,
+        amount:       r2(r.amount),
+        cashAmount:   r2(r.cashAmount),
+        creditAmount: r2(r.creditAmount),
+        cost:         r2(r.cost),
+        units:        r.units ?? 0,
+    };
+}
+
+/** Returns in `matchStage`, grouped by `groupId` (null = one total). Map key → shaped totals. */
+async function returnsBy(matchStage, groupId = null) {
+    const rows = await SaleReturn.aggregate([
+        { $match: matchStage },
+        { $group: { _id: groupId, ...RETURN_GROUP_FIELDS } },
+    ]);
+    return new Map(rows.map((row) => [row._id === null ? "all" : String(row._id), shapeReturns(row)]));
+}
+
+async function returnTotals(matchStage) {
+    return (await returnsBy(matchStage)).get("all") ?? emptyReturns();
+}
+
+/** Sales P&L for a period with returns subtracted. */
+async function netSalePnL(saleMatch, returnMatch) {
+    const [pnl, returns] = await Promise.all([salePnL(saleMatch), returnTotals(returnMatch)]);
+    return {
+        totalRevenue:      r2(pnl.totalRevenue - returns.amount),
+        totalCashSales:    r2(pnl.totalCashSales - returns.cashAmount),
+        totalCreditSales:  r2(pnl.totalCreditSales - returns.creditAmount),
+        saleCount:         pnl.saleCount,
+        totalCOGS:         r2(pnl.totalCOGS - returns.cost),
+        salesBeforeReturns: pnl.totalRevenue,
+        cogsBeforeReturns:  pnl.totalCOGS,
+        returns,
+    };
+}
+
 // ── Expense aggregation helper ─────────────────────────────────────────────
 async function totalExpensesAgg(matchStage) {
     const result = await Expense.aggregate([
@@ -124,6 +182,7 @@ export const getProfitLoss = async (req, res) => {
             : { organizationId: orgId };
 
         const saleMatcher    = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
+        const returnMatcher  = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
         const expenseMatcher = { ...baseMatch, date:      { $gte: start, $lte: end } };
         const salaryMatcher  = { ...baseMatch, paidOn:    { $gte: start, $lte: end } };
         const creditFilter   = branchId
@@ -132,7 +191,7 @@ export const getProfitLoss = async (req, res) => {
 
         // Run all aggregations in parallel
         const [pnl, totalExpenses, totalSalaries, totalOutstandingCredit] = await Promise.all([
-            salePnL(saleMatcher),
+            netSalePnL(saleMatcher, returnMatcher),
             totalExpensesAgg(expenseMatcher),
             totalSalariesAgg(salaryMatcher),
             outstandingCredit(creditFilter),
@@ -148,7 +207,7 @@ export const getProfitLoss = async (req, res) => {
                 branchId:             branchId ?? null,
                 startDate:            value.startDate,
                 endDate:              value.endDate,
-                // Revenue
+                // Revenue (net of returns recorded in the period)
                 totalRevenue:         pnl.totalRevenue,
                 totalCashSales:       pnl.totalCashSales,
                 totalCreditSales:     pnl.totalCreditSales,
@@ -161,6 +220,11 @@ export const getProfitLoss = async (req, res) => {
                 totalSalaries,
                 // Net
                 netProfit,
+                // Returns in the period (already subtracted above)
+                salesBeforeReturns:   pnl.salesBeforeReturns,
+                cogsBeforeReturns:    pnl.cogsBeforeReturns,
+                totalReturns:         pnl.returns.amount,
+                returns:              pnl.returns,
                 // Snapshot — not period-filtered
                 totalOutstandingCredit,
             },
@@ -207,6 +271,12 @@ export const getBranchComparison = async (req, res) => {
             }},
         ]);
 
+        // ── Returns per branch ────────────────────────────────────────────
+        const returnsByBranch = await returnsBy(
+            { organizationId: orgId, createdAt: { $gte: start, $lte: end } },
+            "$branchId"
+        );
+
         // ── Expenses per branch ───────────────────────────────────────────
         const expensesByBranch = await Expense.aggregate([
             { $match: { organizationId: orgId, date: { $gte: start, $lte: end } } },
@@ -234,8 +304,9 @@ export const getBranchComparison = async (req, res) => {
             const c             = cogsMap[key]     ?? {};
             const e             = expenseMap[key]  ?? {};
             const sal           = salaryMap[key]   ?? {};
-            const totalRevenue  = r2(s.totalRevenue  ?? 0);
-            const totalCOGS     = r2(c.totalCOGS     ?? 0);
+            const ret           = returnsByBranch.get(key) ?? emptyReturns();
+            const totalRevenue  = r2((s.totalRevenue ?? 0) - ret.amount);
+            const totalCOGS     = r2((c.totalCOGS    ?? 0) - ret.cost);
             const grossProfit   = r2(totalRevenue - totalCOGS);
             const totalExpenses = r2(e.totalExpenses ?? 0);
             const totalSalaries = r2(sal.totalSalaries ?? 0);
@@ -245,14 +316,16 @@ export const getBranchComparison = async (req, res) => {
                 branchId:         branch._id,
                 branchName:       branch.name,
                 totalRevenue,
-                totalCashSales:   r2(s.totalCashSales   ?? 0),
-                totalCreditSales: r2(s.totalCreditSales ?? 0),
+                totalCashSales:   r2((s.totalCashSales   ?? 0) - ret.cashAmount),
+                totalCreditSales: r2((s.totalCreditSales ?? 0) - ret.creditAmount),
                 saleCount:        s.saleCount ?? 0,
                 totalCOGS,
                 grossProfit,
                 totalExpenses,
                 totalSalaries,
                 netProfit,
+                totalReturns:     ret.amount,
+                returns:          ret,
             };
         });
 
@@ -450,6 +523,18 @@ export const getDashboardSummary = async (req, res) => {
             ]),
         ]);
 
+        // Returns recorded in the same windows (netted out below)
+        const trendStart = dayStart(new Date(new Date().setDate(new Date().getDate() - 6)).toISOString().slice(0, 10));
+        const [todayReturns, yesterdayReturns, monthReturns, trendReturns] = await Promise.all([
+            returnTotals({ ...baseMatch, createdAt: { $gte: todayStart, $lte: todayEnd } }),
+            returnTotals({ ...baseMatch, createdAt: { $gte: yesterdayStart, $lte: yesterdayEnd } }),
+            returnTotals({ ...baseMatch, createdAt: { $gte: monthStart, $lte: monthEnd } }),
+            returnsBy(
+                { ...baseMatch, createdAt: { $gte: trendStart, $lte: todayEnd } },
+                { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "UTC" } }
+            ),
+        ]);
+
         // Fill all 7 days (including days with zero sales)
         const trendMap = Object.fromEntries(sevenDayAgg.map((d) => [d._id, d]));
         const trend = Array.from({ length: 7 }, (_, i) => {
@@ -457,13 +542,15 @@ export const getDashboardSummary = async (req, res) => {
             d.setDate(d.getDate() - (6 - i));
             const key = d.toISOString().slice(0, 10);
             const day = trendMap[key] ?? {};
+            const ret = trendReturns.get(key) ?? emptyReturns();
             return {
-                date:   key,
-                label:  d.toLocaleDateString("en-US", { weekday: "short" }),
-                total:  r2(day.total  ?? 0),
-                cash:   r2(day.cash   ?? 0),
-                credit: r2(day.credit ?? 0),
-                count:  day.count ?? 0,
+                date:    key,
+                label:   d.toLocaleDateString("en-US", { weekday: "short" }),
+                total:   r2((day.total  ?? 0) - ret.amount),
+                cash:    r2((day.cash   ?? 0) - ret.cashAmount),
+                credit:  r2((day.credit ?? 0) - ret.creditAmount),
+                count:   day.count ?? 0,
+                returns: ret.amount,
             };
         });
 
@@ -476,21 +563,25 @@ export const getDashboardSummary = async (req, res) => {
             message: "Dashboard summary fetched",
             data: {
                 branchId: branchId ?? null,
+                // Amounts are net of returns recorded in the same window.
                 today: {
                     saleCount:        today.count        ?? 0,
-                    totalAmount:      r2(today.totalAmount  ?? 0),
-                    cashSales:        r2(today.cashAmount   ?? 0),
-                    creditSales:      r2(today.creditAmount ?? 0),
+                    totalAmount:      r2((today.totalAmount  ?? 0) - todayReturns.amount),
+                    cashSales:        r2((today.cashAmount   ?? 0) - todayReturns.cashAmount),
+                    creditSales:      r2((today.creditAmount ?? 0) - todayReturns.creditAmount),
+                    returns:          todayReturns,
                 },
                 yesterday: {
                     saleCount:        yesterdayData.count        ?? 0,
-                    totalAmount:      r2(yesterdayData.totalAmount  ?? 0),
-                    cashSales:        r2(yesterdayData.cashAmount   ?? 0),
-                    creditSales:      r2(yesterdayData.creditAmount ?? 0),
+                    totalAmount:      r2((yesterdayData.totalAmount  ?? 0) - yesterdayReturns.amount),
+                    cashSales:        r2((yesterdayData.cashAmount   ?? 0) - yesterdayReturns.cashAmount),
+                    creditSales:      r2((yesterdayData.creditAmount ?? 0) - yesterdayReturns.creditAmount),
+                    returns:          yesterdayReturns,
                 },
                 thisMonth: {
                     saleCount:   month.count       ?? 0,
-                    totalAmount: r2(month.totalAmount ?? 0),
+                    totalAmount: r2((month.totalAmount ?? 0) - monthReturns.amount),
+                    returns:     monthReturns,
                 },
                 trend7Days:            trend,
                 lowStockItemCount:      lowStockCount[0]?.total  ?? 0,
@@ -602,6 +693,7 @@ export const getComprehensiveReport = async (req, res) => {
             : { organizationId: orgId };
 
         const saleMatch     = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
+        const returnMatch   = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
         const expenseMatch  = { ...baseMatch, date:      { $gte: start, $lte: end } };
         const salaryMatch   = { ...baseMatch, paidOn:    { $gte: start, $lte: end } };
         const ledgerMatch   = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
@@ -627,6 +719,11 @@ export const getComprehensiveReport = async (req, res) => {
             branchSalesAgg,
             branchExpensesAgg,
             branchSalariesAgg,
+            periodReturns,
+            returnsByItemAgg,
+            returnsByCategoryAgg,
+            returnsTimeline,
+            returnsByBranch,
         ] = await Promise.all([
             // Sales Summary, COGS & Top 5 items
             Sale.aggregate([
@@ -650,29 +747,13 @@ export const getComprehensiveReport = async (req, res) => {
                             totalUnitsSold: { $sum: "$items.quantity" },
                         }},
                     ],
+                    // Per-item totals; returns are netted and the top 5 picked below.
                     topItems: [
                         { $unwind: "$items" },
                         { $group: {
                             _id: "$items.itemId",
                             quantitySold:     { $sum: "$items.quantity" },
                             revenueGenerated: { $sum: "$items.lineTotal" },
-                        }},
-                        { $sort: { revenueGenerated: -1 } },
-                        { $limit: 5 },
-                        { $lookup: {
-                            from: "items",
-                            localField: "_id",
-                            foreignField: "_id",
-                            as: "itemDoc",
-                        }},
-                        { $unwind: { path: "$itemDoc", preserveNullAndEmptyArrays: true } },
-                        { $project: {
-                            itemId: "$_id",
-                            name: { $ifNull: ["$itemDoc.name", "Unknown Item"] },
-                            sku:  { $ifNull: ["$itemDoc.sku", "—"] },
-                            unit: { $ifNull: ["$itemDoc.unit", "pcs"] },
-                            quantitySold: 1,
-                            revenueGenerated: 1,
                         }},
                     ],
                 }},
@@ -835,23 +916,79 @@ export const getComprehensiveReport = async (req, res) => {
                     { $group: { _id: "$branchId", salaries: { $sum: "$amount" } } },
                 ])
                 : Promise.resolve([]),
+
+            // ── Returns in the period (netted out of the sales figures) ──
+            returnTotals(returnMatch),
+
+            SaleReturn.aggregate([
+                { $match: returnMatch },
+                { $unwind: "$items" },
+                { $group: {
+                    _id: "$items.itemId",
+                    quantity: { $sum: "$items.quantity" },
+                    revenue:  { $sum: "$items.grossAmount" },
+                }},
+            ]),
+
+            SaleReturn.aggregate([
+                { $match: returnMatch },
+                { $unwind: "$items" },
+                { $lookup: { from: "items", localField: "items.itemId", foreignField: "_id", as: "itemDoc" } },
+                { $unwind: { path: "$itemDoc", preserveNullAndEmptyArrays: true } },
+                { $lookup: { from: "categories", localField: "itemDoc.categoryId", foreignField: "_id", as: "catDoc" } },
+                { $unwind: { path: "$catDoc", preserveNullAndEmptyArrays: true } },
+                { $group: {
+                    _id: { $ifNull: ["$catDoc.name", "Uncategorized"] },
+                    revenue: { $sum: "$items.grossAmount" },
+                    units:   { $sum: "$items.quantity" },
+                }},
+            ]),
+
+            returnsBy(returnMatch, { $dateToString: { format: groupFormat, date: "$createdAt", timezone: "UTC" } }),
+
+            !targetBranchId
+                ? returnsBy({ organizationId: orgId, createdAt: { $gte: start, $lte: end } }, "$branchId")
+                : Promise.resolve(new Map()),
         ]);
 
         // 4. Synthesize financial metrics
         const saleSummary = salesAgg[0]?.summary[0] ?? {};
         const saleCOGS    = salesAgg[0]?.cogs[0] ?? {};
-        const topItems    = (salesAgg[0]?.topItems ?? []).map((t) => ({
-            ...t,
-            revenueGenerated: r2(t.revenueGenerated),
-        }));
 
-        const totalRevenue       = r2(saleSummary.totalRevenue ?? 0);
-        const totalCashSales     = r2(saleSummary.totalCashSales ?? 0);
-        const totalCreditSales   = r2(saleSummary.totalCreditSales ?? 0);
+        // Top items, net of returned quantities and revenue
+        const returnedByItem = new Map(returnsByItemAgg.map((r) => [String(r._id), r]));
+        const netItems = (salesAgg[0]?.topItems ?? []).map((t) => {
+            const ret = returnedByItem.get(String(t._id)) ?? {};
+            return {
+                itemId: t._id,
+                quantitySold: t.quantitySold - (ret.quantity ?? 0),
+                revenueGenerated: r2(t.revenueGenerated - (ret.revenue ?? 0)),
+            };
+        }).sort((a, b) => b.revenueGenerated - a.revenueGenerated).slice(0, 5);
+        const topItemDocs = await Item.find({ _id: { $in: netItems.map((t) => t.itemId) } })
+            .select("name sku unit").lean();
+        const topItemMap = new Map(topItemDocs.map((d) => [d._id.toString(), d]));
+        const topItems = netItems.map((t) => {
+            const doc = topItemMap.get(String(t.itemId));
+            return {
+                _id: t.itemId,
+                itemId: t.itemId,
+                name: doc?.name ?? "Unknown Item",
+                sku:  doc?.sku ?? "—",
+                unit: doc?.unit ?? "pcs",
+                quantitySold: t.quantitySold,
+                revenueGenerated: t.revenueGenerated,
+            };
+        });
+
+        // Sales figures are net of returns recorded in the period.
+        const totalRevenue       = r2((saleSummary.totalRevenue ?? 0) - periodReturns.amount);
+        const totalCashSales     = r2((saleSummary.totalCashSales ?? 0) - periodReturns.cashAmount);
+        const totalCreditSales   = r2((saleSummary.totalCreditSales ?? 0) - periodReturns.creditAmount);
         const totalDiscount      = r2(saleSummary.totalDiscount ?? 0);
         const saleCount          = saleSummary.saleCount ?? 0;
-        const totalUnitsSold     = saleCOGS.totalUnitsSold ?? 0;
-        const totalCOGS          = r2(saleCOGS.totalCOGS ?? 0);
+        const totalUnitsSold     = (saleCOGS.totalUnitsSold ?? 0) - periodReturns.units;
+        const totalCOGS          = r2((saleCOGS.totalCOGS ?? 0) - periodReturns.cost);
         const averageTicketSize  = saleCount > 0 ? r2(totalRevenue / saleCount) : 0;
 
         const grossProfit        = r2(totalRevenue - totalCOGS);
@@ -882,15 +1019,21 @@ export const getComprehensiveReport = async (req, res) => {
             debtorCount:           receivablesAgg[0]?.debtorCount ?? 0,
             creditIssuedInPeriod:  r2(ledgerMap["sale"]?.totalAmount ?? 0),
             debtCollectedInPeriod: r2(ledgerMap["payment"]?.totalAmount ?? 0),
+            returnsCreditedInPeriod: r2(ledgerMap["return"]?.totalAmount ?? 0),
         };
 
-        // Category breakdown
-        const categoryBreakdown = categorySalesAgg.map((c) => ({
-            name: c._id,
-            revenue: r2(c.revenue),
-            units: c.units,
-            percentage: totalRevenue > 0 ? r2((c.revenue / totalRevenue) * 100) : 0,
-        }));
+        // Category breakdown (net of returns)
+        const returnedByCategory = new Map(returnsByCategoryAgg.map((r) => [r._id, r]));
+        const categoryBreakdown = categorySalesAgg.map((c) => {
+            const ret = returnedByCategory.get(c._id) ?? {};
+            const revenue = r2(c.revenue - (ret.revenue ?? 0));
+            return {
+                name: c._id,
+                revenue,
+                units: c.units - (ret.units ?? 0),
+                percentage: totalRevenue > 0 ? r2((revenue / totalRevenue) * 100) : 0,
+            };
+        }).sort((a, b) => b.revenue - a.revenue);
 
         // Expense category breakdown
         const expenseBreakdown = expensesAgg.map((e) => ({
@@ -904,13 +1047,14 @@ export const getComprehensiveReport = async (req, res) => {
         const dateKeySet = new Set([
             ...salesTimelineAgg.map((s) => s._id),
             ...expenseTimelineAgg.map((e) => e._id),
+            ...returnsTimeline.keys(),
         ]);
         const sortedDateKeys = Array.from(dateKeySet).sort();
         const salesMap = Object.fromEntries(salesTimelineAgg.map((s) => [s._id, s.revenue]));
         const expMap   = Object.fromEntries(expenseTimelineAgg.map((e) => [e._id, e.expenses]));
 
         const timelineTrend = sortedDateKeys.map((key) => {
-            const rev = r2(salesMap[key] ?? 0);
+            const rev = r2((salesMap[key] ?? 0) - (returnsTimeline.get(key)?.amount ?? 0));
             const exp = r2(expMap[key] ?? 0);
             return {
                 date: key,
@@ -932,8 +1076,9 @@ export const getComprehensiveReport = async (req, res) => {
                 const bId   = branch._id.toString();
                 const s     = bSumMap[bId] ?? {};
                 const c     = bCogsMap[bId] ?? {};
-                const bRev  = r2(s.revenue ?? 0);
-                const bCogs = r2(c.totalCOGS ?? 0);
+                const bRet  = returnsByBranch.get(bId) ?? emptyReturns();
+                const bRev  = r2((s.revenue ?? 0) - bRet.amount);
+                const bCogs = r2((c.totalCOGS ?? 0) - bRet.cost);
                 const bGross = r2(bRev - bCogs);
                 const bExp  = r2(bExpMap[bId] ?? 0);
                 const bSal  = r2(bSalMap[bId] ?? 0);
@@ -949,6 +1094,7 @@ export const getComprehensiveReport = async (req, res) => {
                     salaries:        bSal,
                     netProfit:       bNet,
                     saleCount:       s.saleCount ?? 0,
+                    returns:         bRet.amount,
                     contributionPct: totalRevenue > 0 ? r2((bRev / totalRevenue) * 100) : 0,
                 };
             });
@@ -977,6 +1123,8 @@ export const getComprehensiveReport = async (req, res) => {
                     totalOperatingCost,
                     netProfit,
                     netMarginPct,
+                    totalReturns:       periodReturns.amount,
+                    salesBeforeReturns: r2(saleSummary.totalRevenue ?? 0),
                 },
                 sales: {
                     saleCount,
@@ -985,6 +1133,7 @@ export const getComprehensiveReport = async (req, res) => {
                     totalCashSales,
                     totalCreditSales,
                     totalDiscount,
+                    returns:        periodReturns,
                     cashSalesPct: totalRevenue > 0 ? r2((totalCashSales / totalRevenue) * 100) : 0,
                     creditSalesPct: totalRevenue > 0 ? r2((totalCreditSales / totalRevenue) * 100) : 0,
                 },

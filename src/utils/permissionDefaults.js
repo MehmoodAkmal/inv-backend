@@ -15,6 +15,10 @@ export const SYSTEM_DEFAULTS = {
         categories: { view: true,  create: true,  edit: false, deactivate: false },
         items:      { view: true,  create: true,  edit: false, deactivate: false },
         branches:   { view: false, create: false, edit: false, deactivate: false },
+        transfers:   { view: true,  send: true,  receive: true },
+        adjustments: { view: true,  create: true, approve: false },
+        stockCounts: { view: true,  create: true, approve: false },
+        returns:     { create: true },
     },
     cashier: {
         sales:      { view: true,  create: true  },
@@ -27,6 +31,10 @@ export const SYSTEM_DEFAULTS = {
         categories: { view: true,  create: false, edit: false, deactivate: false },
         items:      { view: true,  create: false, edit: false, deactivate: false },
         branches:   { view: false, create: false, edit: false, deactivate: false },
+        transfers:   { view: false, send: false, receive: false },
+        adjustments: { view: false, create: false, approve: false },
+        stockCounts: { view: false, create: false, approve: false },
+        returns:     { create: false },
     },
 };
 
@@ -41,6 +49,10 @@ export const PERMISSION_CATALOG = {
     categories: ["view", "create", "edit", "deactivate"],
     items:      ["view", "create", "edit", "deactivate"],
     branches:   ["view", "create", "edit", "deactivate"],
+    transfers:   ["view", "send", "receive"],
+    adjustments: ["view", "create", "approve"],
+    stockCounts: ["view", "create", "approve"],
+    returns:     ["create"],
 };
 
 // Drop unknown modules/actions and non-boolean values before persistence.

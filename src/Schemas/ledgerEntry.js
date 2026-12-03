@@ -19,9 +19,10 @@ const ledgerEntrySchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["sale", "payment"],
+        enum: ["sale", "payment", "return"],
         // "sale"    — customer received goods on credit; their balance increases
         // "payment" — customer paid some or all of what they owe; balance decreases
+        // "return"  — customer returned goods from a credit sale; balance decreases
     },
     amount: {
         type: Number,
@@ -55,6 +56,12 @@ const ledgerEntrySchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",
         required: true,
+    },
+    referenceReturnId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "SaleReturn",
+        default: null,
+        // Set when type is "return".
     },
     clientRequestId: {
         type: String,

@@ -4,10 +4,9 @@ import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
-import Stock from "../Schemas/stock.js";
-import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { removeStockFIFO } from "./inventoryCore.js";
 
 /**
  * Record a sale. Everything (stock, batches, movements, sale, customer
@@ -88,61 +87,13 @@ async function createSaleInSession(input, session) {
         const item = itemMap.get(line.itemId.toString());
         const qty = line.quantity;
 
-        // ── Take stock only if enough is left (atomic, no oversell) ──────
-        const stockDoc = await Stock.findOneAndUpdate(
-            { organizationId, branchId, itemId: item._id, quantity: { $gte: qty } },
-            { $inc: { quantity: -qty } },
-            { returnDocument: "after", session }
-        );
-        if (!stockDoc) {
-            const current = await Stock.findOne({ organizationId, branchId, itemId: item._id })
-                .session(session).lean();
-            throw new AppError(
-                400,
-                `Insufficient stock for "${item.name}" (available: ${current?.quantity ?? 0})`
-            );
-        }
-
-        // ── Allocate from batches, oldest first (FIFO) ───────────────────
-        const batches = await StockBatch.find({
-            organizationId, branchId, itemId: item._id,
-            status: "active", remainingQuantity: { $gt: 0 },
-        }).sort({ createdAt: 1 }).session(session);
-
-        // Legacy stock that was added before batches existed: cover the gap
-        // with an opening batch at the item's cost price.
-        const batchQty = batches.reduce((s, b) => s + b.remainingQuantity, 0);
-        if (batchQty < qty) {
-            const missingQty = qty - batchQty;
-            const [openingBatch] = await StockBatch.create([{
-                organizationId, branchId, itemId: item._id,
-                batchNumber: `OPENING-${Date.now().toString(36).toUpperCase()}`,
-                costPrice: item.costPrice,
-                initialQuantity: missingQty,
-                remainingQuantity: missingQty,
-                status: "active",
-                note: "Auto-created opening batch for legacy unbatched stock",
-                createdBy: userId,
-            }], { session });
-            batches.push(openingBatch);
-        }
-
-        let needed = qty;
-        let lineCost = 0;
-        const batchAllocations = [];
-        for (const b of batches) {
-            if (needed <= 0) break;
-            const take = Math.min(b.remainingQuantity, needed);
-            b.remainingQuantity -= take;
-            if (b.remainingQuantity <= 0) {
-                b.remainingQuantity = 0;
-                b.status = "depleted";
-            }
-            await b.save({ session });
-            batchAllocations.push({ batchId: b._id, batchNumber: b.batchNumber, quantity: take, costPrice: b.costPrice });
-            lineCost += take * b.costPrice;
-            needed -= take;
-        }
+        // ── Take stock only if enough is left (atomic, no oversell), ─────
+        // ── then allocate from batches oldest first (FIFO) ───────────────
+        const taken = await removeStockFIFO({
+            organizationId, branchId, item, qty, userId, session,
+        });
+        const batchAllocations = taken.allocations;
+        const lineCost = taken.totalCost;
 
         saleItems.push({
             itemId: item._id,
@@ -159,8 +110,8 @@ async function createSaleInSession(input, session) {
             itemId: item._id,
             type: "sale",
             quantity: qty,
-            previousQuantity: stockDoc.quantity + qty,
-            newQuantity: stockDoc.quantity,
+            previousQuantity: taken.previousQuantity,
+            newQuantity: taken.newQuantity,
             refId: saleId,
             note: note || null,
             createdBy: userId,

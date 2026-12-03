@@ -30,10 +30,11 @@ export const createBranch = async (req, res) => {
             isActive: true,
         });
 
-        if (activeBranchCount >= organization.maxBranches) {
-            return res.status(403).json({
+        const maxBranches = organization.maxBranches ?? 1;
+        if (activeBranchCount >= maxBranches) {
+            return res.status(400).json({
                 success: false,
-                message: "Branch limit reached for your plan",
+                message: `Your plan allows ${maxBranches} active branch${maxBranches === 1 ? "" : "es"} and you already have ${activeBranchCount}. Deactivate a branch or upgrade your plan to add another.`,
             });
         }
 

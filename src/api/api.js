@@ -16,6 +16,9 @@ import reportRouter    from "../routes/reportRoutes.js";
 import organizationRouter from "../routes/organizationRoutes.js";
 import superAdminRouter   from "../routes/superAdminRoutes.js";
 import permissionRouter   from "../routes/permissionRoutes.js";
+import transferRouter     from "../routes/transferRoutes.js";
+import adjustmentRouter   from "../routes/adjustmentRoutes.js";
+import stockCountRouter   from "../routes/stockCountRoutes.js";
 
 const prepareRoutes = (app) => {
     const prefix = "/api/v1"
@@ -27,6 +30,9 @@ const prepareRoutes = (app) => {
     app.use(`${prefix}`, categoryRouter)
     app.use(`${prefix}`, itemRouter)
     app.use(`${prefix}`, stockRouter)
+    app.use(`${prefix}`, adjustmentRouter)
+    app.use(`${prefix}`, transferRouter)
+    app.use(`${prefix}`, stockCountRouter)
     app.use(`${prefix}`, customerRouter)
     app.use(`${prefix}`, saleRouter)
     app.use(`${prefix}`, paymentRouter)

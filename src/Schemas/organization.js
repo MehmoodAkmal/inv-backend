@@ -24,6 +24,13 @@ const organizationSchema = new mongoose.Schema({
         type: Number,
         default: 1, // free tier limit, for example
     },
+    adjustmentApprovalLimit: {
+        type: Number,
+        default: 10000,
+        min: 0,
+        // Stock adjustments by non-owners whose value (|qty| × cost) is above
+        // this amount wait for the owner's approval before stock changes.
+    },
     currency: {
         code: {
             type: String,

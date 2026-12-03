@@ -1,0 +1,68 @@
+import joi from "joi";
+import Sale from "../Schemas/sale.js";
+import SaleReturn from "../Schemas/saleReturn.js";
+import * as returnService from "../services/returnService.js";
+import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
+import { objectId, fail, assertId, resolveBranch } from "../utils/controllerHelpers.js";
+
+const createSchema = joi.object({
+    items: joi.array().items(joi.object({
+        itemId:   objectId().required(),
+        quantity: joi.number().integer().min(1).required(),
+    })).min(1).unique("itemId").required()
+        .messages({ "array.unique": "Each item can appear only once in a return" }),
+    reason: joi.string().trim().max(200).optional().allow("", null),
+    note:   joi.string().trim().max(500).optional().allow("", null),
+});
+
+const ownBranch = (req) => (req.user.role === "admin" ? null : resolveBranch(req, null));
+
+// POST /sales/:id/returns
+export const createSaleReturn = async (req, res) => {
+    try {
+        assertId(req.params.id, "Sale");
+        const { error, value } = createSchema.validate(req.body);
+        if (error) return fail(res, 400, error.message);
+
+        const { saleReturn, replayed } = await returnService.createReturn({
+            organizationId: req.user.organizationId,
+            userId: req.user.id,
+            saleId: req.params.id,
+            items: value.items,
+            reason: value.reason,
+            note: value.note,
+            idempotencyKey: getIdempotencyKey(req),
+            allowedBranchId: ownBranch(req),
+        });
+
+        return res.status(replayed ? 200 : 201).json({
+            success: true,
+            message: replayed ? "Return already recorded" : "Return recorded",
+            data: saleReturn,
+        });
+    } catch (err) {
+        return sendError(res, err, "createSaleReturn");
+    }
+};
+
+// GET /sales/:id/returns
+export const getSaleReturns = async (req, res) => {
+    try {
+        assertId(req.params.id, "Sale");
+        const saleFilter = { _id: req.params.id, organizationId: req.user.organizationId };
+        const own = ownBranch(req);
+        if (own) saleFilter.branchId = own;
+
+        const sale = await Sale.findOne(saleFilter).select("_id").lean();
+        if (!sale) throw new AppError(404, "Sale not found");
+
+        const returns = await SaleReturn.find({ organizationId: req.user.organizationId, saleId: sale._id })
+            .populate("createdBy", "firstName lastName")
+            .sort({ createdAt: 1 })
+            .lean();
+
+        return res.status(200).json({ success: true, message: "Returns fetched successfully", data: returns });
+    } catch (err) {
+        return sendError(res, err, "getSaleReturns");
+    }
+};

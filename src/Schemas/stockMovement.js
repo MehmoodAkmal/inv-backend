@@ -19,7 +19,8 @@ const stockMovementSchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment"],
+        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return"],
+        // sale_return — goods a customer brought back (SaleReturn), stock goes up
     },
     quantity: {
         type: Number,

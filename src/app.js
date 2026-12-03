@@ -33,7 +33,7 @@ const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "x-branch-id"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-branch-id", "Idempotency-Key"],
 };
 
 app.use(helmet());

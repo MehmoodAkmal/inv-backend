@@ -62,6 +62,7 @@ export const getAccountProfile = async (req, res) => {
               subscriptionPlan: organization.subscriptionPlan,
               subscriptionStatus: organization.subscriptionStatus,
               maxBranches: organization.maxBranches,
+              adjustmentApprovalLimit: organization.adjustmentApprovalLimit ?? 10000,
             }
           : null,
         employee: employee
@@ -220,7 +221,7 @@ export const updateOrganizationSettings = async (req, res) => {
       return res.status(400).json({ success: false, message: error.message });
     }
 
-    const { name, currency, currencyCode, currencySymbol } = value;
+    const { name, currency, currencyCode, currencySymbol, adjustmentApprovalLimit } = value;
     const resolvedCurrency = {
       code: (currency?.code || currencyCode || "PKR").toUpperCase().trim(),
       symbol: (currency?.symbol || currencySymbol || "Rs.").trim(),
@@ -231,6 +232,7 @@ export const updateOrganizationSettings = async (req, res) => {
       {
         name: name.trim(),
         currency: resolvedCurrency,
+        ...(adjustmentApprovalLimit !== undefined ? { adjustmentApprovalLimit } : {}),
       },
       { new: true }
     ).lean();
@@ -249,6 +251,7 @@ export const updateOrganizationSettings = async (req, res) => {
         subscriptionPlan: updatedOrg.subscriptionPlan,
         subscriptionStatus: updatedOrg.subscriptionStatus,
         maxBranches: updatedOrg.maxBranches,
+        adjustmentApprovalLimit: updatedOrg.adjustmentApprovalLimit ?? 10000,
       },
     });
   } catch (error) {

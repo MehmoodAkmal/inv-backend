@@ -1,0 +1,61 @@
+import mongoose from "mongoose";
+
+const returnLineSchema = new mongoose.Schema({
+    itemId:     { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
+    itemName:   { type: String, required: true, trim: true },
+    saleLineId: { type: mongoose.Schema.Types.ObjectId, required: true }, // Sale.items[]._id
+    quantity:   { type: Number, required: true, min: 1 },
+    sellingPrice:  { type: Number, required: true, min: 0 },  // from the sale line
+    grossAmount:   { type: Number, required: true },          // quantity × sellingPrice
+    discountShare: { type: Number, default: 0 },              // proportional share of the sale discount
+    refundAmount:  { type: Number, required: true },          // grossAmount − discountShare
+    costValue:     { type: Number, required: true, min: 0 },  // cost of the returned units
+    // New batches the returned units were booked into, at the sale's cost.
+    batchAllocations: [{
+        _id: false,
+        batchId:     { type: mongoose.Schema.Types.ObjectId, ref: "StockBatch" },
+        batchNumber: { type: String },
+        quantity:    { type: Number, required: true },
+        costPrice:   { type: Number, required: true },
+    }],
+}, { _id: true });
+
+const saleReturnSchema = new mongoose.Schema({
+    organizationId: { type: mongoose.Schema.Types.ObjectId, ref: "Organization", required: true },
+    branchId:       { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true },
+    saleId:         { type: mongoose.Schema.Types.ObjectId, ref: "Sale", required: true },
+    customerId:     { type: mongoose.Schema.Types.ObjectId, ref: "Customer", default: null },
+    paymentType:    { type: String, enum: ["cash", "credit"], required: true }, // of the sale
+
+    items: {
+        type: [returnLineSchema],
+        validate: {
+            validator: (arr) => Array.isArray(arr) && arr.length > 0,
+            message: "A return must contain at least one item",
+        },
+    },
+    subtotal:      { type: Number, required: true }, // sum of grossAmount
+    discountShare: { type: Number, default: 0 },
+    totalRefund:   { type: Number, required: true }, // subtotal − discountShare
+    totalCost:     { type: Number, required: true }, // cost of goods returned
+
+    // How the refund was settled:
+    creditApplied: { type: Number, default: 0 }, // taken off the customer's balance (credit sales)
+    cashRefund:    { type: Number, default: 0 }, // paid back in cash (record only)
+
+    reason:    { type: String, trim: true, default: null },
+    note:      { type: String, trim: true, default: null },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+
+    clientRequestId: { type: String, trim: true },
+}, { timestamps: true });
+
+saleReturnSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
+saleReturnSchema.index({ organizationId: 1, saleId: 1, createdAt: 1 });
+saleReturnSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
+
+const SaleReturn = mongoose.model("SaleReturn", saleReturnSchema);
+export default SaleReturn;

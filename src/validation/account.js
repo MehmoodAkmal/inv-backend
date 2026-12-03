@@ -38,4 +38,5 @@ export const updateOrganizationSchema = joi.object({
     .optional(),
   currencyCode: joi.string().max(10).trim().uppercase().optional(),
   currencySymbol: joi.string().max(10).trim().optional(),
+  adjustmentApprovalLimit: joi.number().min(0).optional(),
 });

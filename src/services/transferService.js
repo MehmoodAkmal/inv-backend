@@ -1,0 +1,325 @@
+import mongoose from "mongoose";
+import StockTransfer from "../Schemas/stockTransfer.js";
+import StockMovement from "../Schemas/stockMovement.js";
+import Item from "../Schemas/item.js";
+import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
+
+/**
+ * Stock transfers between branches of one organization.
+ *
+ *   send    — stock leaves the sending branch (FIFO), status "sent"; while in
+ *             transit it belongs to no branch.
+ *   receive — the receiving branch books in what arrived as new batches at
+ *             the original costs; any shortfall is recorded on the transfer.
+ *   cancel  — only while "sent": the stock goes back to the sending branch.
+ *
+ * Every step is one transaction, and receive/cancel flip the status with a
+ * conditional update, so a transfer can be received or cancelled only once.
+ */
+
+const shortCode = (id) => id.toString().slice(-6).toUpperCase();
+
+function makeTransferNumber() {
+    const d = new Date();
+    const ymd = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
+    return `TRF-${ymd}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+}
+
+// ── Send ───────────────────────────────────────────────────────────────────
+
+/** Returns { transfer, replayed }. */
+export async function sendTransfer(input) {
+    const { organizationId, idempotencyKey } = input;
+
+    if (idempotencyKey) {
+        const existing = await StockTransfer.findOne({ organizationId, clientRequestId: idempotencyKey });
+        if (existing) return { transfer: existing, replayed: true };
+    }
+
+    try {
+        const transfer = await runInTransaction((session) => sendInSession(input, session));
+        return { transfer, replayed: false };
+    } catch (err) {
+        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
+            const existing = await StockTransfer.findOne({ organizationId, clientRequestId: idempotencyKey });
+            if (existing) return { transfer: existing, replayed: true };
+        }
+        throw err;
+    }
+}
+
+async function sendInSession(input, session) {
+    const { organizationId, userId, fromBranchId, toBranchId, items, note, idempotencyKey } = input;
+
+    if (fromBranchId.toString() === toBranchId.toString()) {
+        throw new AppError(400, "Sending and receiving branch must be different");
+    }
+    const fromBranch = await requireActiveBranch(organizationId, fromBranchId, session, "Sending branch");
+    const toBranch = await requireActiveBranch(organizationId, toBranchId, session, "Receiving branch");
+
+    const itemIds = items.map((l) => l.itemId.toString());
+    const itemDocs = await Item.find({ _id: { $in: itemIds }, organizationId, isActive: true })
+        .session(session).lean();
+    const itemMap = new Map(itemDocs.map((i) => [i._id.toString(), i]));
+    const missing = itemIds.find((id) => !itemMap.has(id));
+    if (missing) throw new AppError(400, `Item not found or inactive: ${missing}`);
+
+    const transferId = new mongoose.Types.ObjectId();
+    const transferNumber = makeTransferNumber();
+    const lines = [];
+    const movements = [];
+
+    for (const line of items) {
+        const item = itemMap.get(line.itemId.toString());
+        const qty = line.quantity;
+
+        const taken = await removeStockFIFO({
+            organizationId, branchId: fromBranch._id, item, qty, userId, session,
+        });
+
+        lines.push({
+            itemId: item._id,
+            itemName: item.name,
+            quantity: qty,
+            costValue: round2(taken.totalCost),
+            batchAllocations: taken.allocations,
+        });
+
+        movements.push({
+            organizationId,
+            branchId: fromBranch._id,
+            itemId: item._id,
+            type: "transfer_out",
+            quantity: qty,
+            previousQuantity: taken.previousQuantity,
+            newQuantity: taken.newQuantity,
+            refId: transferId,
+            costPrice: round2(taken.totalCost / qty),
+            note: `Transfer ${transferNumber} sent to ${toBranch.name}${note ? ` — ${note}` : ""}`,
+            createdBy: userId,
+        });
+    }
+
+    const [transfer] = await StockTransfer.create([{
+        _id: transferId,
+        organizationId,
+        transferNumber,
+        fromBranchId: fromBranch._id,
+        toBranchId: toBranch._id,
+        status: "sent",
+        items: lines,
+        totalQuantity: lines.reduce((s, l) => s + l.quantity, 0),
+        totalValue: round2(lines.reduce((s, l) => s + l.costValue, 0)),
+        note: note || null,
+        sentBy: userId,
+        sentAt: new Date(),
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+    }], { session });
+
+    await StockMovement.create(movements, { session, ordered: true });
+    return transfer;
+}
+
+// ── Receive ────────────────────────────────────────────────────────────────
+
+/**
+ * Split a line's sent lots into what arrived and what is missing. The units
+ * that arrived are taken from the oldest lots first; the shortfall comes off
+ * the newest lots.
+ */
+function splitLots(allocations, receivedQty, fallbackCost) {
+    const lots = allocations.length
+        ? allocations.map((a) => ({ quantity: a.quantity, costPrice: a.costPrice }))
+        : [{ quantity: receivedQty, costPrice: fallbackCost }];
+    const received = [];
+    let shortfallValue = 0;
+    let left = receivedQty;
+    for (const lot of lots) {
+        const take = Math.min(lot.quantity, left);
+        if (take > 0) received.push({ quantity: take, costPrice: lot.costPrice });
+        shortfallValue += (lot.quantity - take) * lot.costPrice;
+        left -= take;
+    }
+    return { received, shortfallValue: round2(shortfallValue) };
+}
+
+/**
+ * input: { organizationId, userId, transferId, items?: [{itemId, receivedQuantity}],
+ *          note?, allowedBranchId? (manager: must be the receiving branch) }
+ */
+export async function receiveTransfer(input) {
+    return runInTransaction((session) => receiveInSession(input, session));
+}
+
+async function receiveInSession(input, session) {
+    const { organizationId, userId, transferId, items = [], note, allowedBranchId } = input;
+
+    const transfer = await StockTransfer.findOne({ _id: transferId, organizationId }).session(session);
+    if (!transfer) throw new AppError(404, "Transfer not found");
+    if (allowedBranchId && transfer.toBranchId.toString() !== allowedBranchId.toString()) {
+        throw new AppError(403, "You can only receive transfers sent to your branch");
+    }
+    if (transfer.status !== "sent") {
+        throw new AppError(409, `Transfer is already ${transfer.status}`);
+    }
+
+    const toBranch = await requireActiveBranch(organizationId, transfer.toBranchId, session, "Receiving branch");
+
+    // Received quantity per item (default: everything that was sent).
+    const lineByItem = new Map(transfer.items.map((l) => [l.itemId.toString(), l]));
+    const receivedByItem = new Map();
+    for (const r of items) {
+        const key = r.itemId.toString();
+        const line = lineByItem.get(key);
+        if (!line) throw new AppError(400, `Item ${key} is not part of this transfer`);
+        if (r.receivedQuantity > line.quantity) {
+            throw new AppError(400, `Received quantity for "${line.itemName}" cannot be more than sent (${line.quantity})`);
+        }
+        receivedByItem.set(key, r.receivedQuantity);
+    }
+
+    const itemDocs = await Item.find({ _id: { $in: [...lineByItem.keys()] }, organizationId })
+        .session(session).lean();
+    const itemMap = new Map(itemDocs.map((i) => [i._id.toString(), i]));
+
+    const movements = [];
+    const lineUpdates = [];
+    let totalReceived = 0;
+    let totalShortfall = 0;
+    let totalShortfallValue = 0;
+
+    for (const line of transfer.items) {
+        const key = line.itemId.toString();
+        const receivedQty = receivedByItem.has(key) ? receivedByItem.get(key) : line.quantity;
+        const fallbackCost = line.quantity > 0 ? line.costValue / line.quantity : (itemMap.get(key)?.costPrice ?? 0);
+        const { received, shortfallValue } = splitLots(line.batchAllocations ?? [], receivedQty, fallbackCost);
+        const shortfall = line.quantity - receivedQty;
+
+        if (receivedQty > 0) {
+            const added = await addStockLots({
+                organizationId,
+                branchId: toBranch._id,
+                itemId: line.itemId,
+                lots: received,
+                batchPrefix: `TRF-${shortCode(transfer._id)}`,
+                note: `Received from transfer ${transfer.transferNumber}`,
+                userId,
+                session,
+            });
+            movements.push({
+                organizationId,
+                branchId: toBranch._id,
+                itemId: line.itemId,
+                type: "transfer_in",
+                quantity: receivedQty,
+                previousQuantity: added.previousQuantity,
+                newQuantity: added.newQuantity,
+                refId: transfer._id,
+                batchId: added.batches.length === 1 ? added.batches[0]._id : null,
+                costPrice: round2(added.totalCost / receivedQty),
+                note: `Transfer ${transfer.transferNumber} received`
+                    + (shortfall > 0 ? ` (short by ${shortfall} of ${line.quantity})` : "")
+                    + (note ? ` — ${note}` : ""),
+                createdBy: userId,
+            });
+        }
+
+        lineUpdates.push({ receivedQty, shortfall, shortfallValue });
+        totalReceived += receivedQty;
+        totalShortfall += shortfall;
+        totalShortfallValue += shortfallValue;
+    }
+
+    // Flip the status only if it is still "sent" (a parallel receive/cancel
+    // makes this update match nothing, or conflict and retry).
+    const set = {
+        status: "received",
+        receivedBy: userId,
+        receivedAt: new Date(),
+        receiveNote: note || null,
+        totalReceivedQuantity: totalReceived,
+        totalShortfallQuantity: totalShortfall,
+        totalShortfallValue: round2(totalShortfallValue),
+    };
+    lineUpdates.forEach((u, i) => {
+        set[`items.${i}.receivedQuantity`] = u.receivedQty;
+        set[`items.${i}.shortfallQuantity`] = u.shortfall;
+        set[`items.${i}.shortfallValue`] = u.shortfallValue;
+    });
+    const updated = await StockTransfer.findOneAndUpdate(
+        { _id: transfer._id, organizationId, status: "sent" },
+        { $set: set },
+        { returnDocument: "after", session }
+    );
+    if (!updated) throw new AppError(409, "Transfer was already received or cancelled");
+
+    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
+    return updated;
+}
+
+// ── Cancel ─────────────────────────────────────────────────────────────────
+
+/**
+ * input: { organizationId, userId, transferId, reason?, allowedBranchId? (manager:
+ *          must be the sending branch) }
+ */
+export async function cancelTransfer(input) {
+    return runInTransaction((session) => cancelInSession(input, session));
+}
+
+async function cancelInSession(input, session) {
+    const { organizationId, userId, transferId, reason, allowedBranchId } = input;
+
+    const transfer = await StockTransfer.findOne({ _id: transferId, organizationId }).session(session);
+    if (!transfer) throw new AppError(404, "Transfer not found");
+    if (allowedBranchId && transfer.fromBranchId.toString() !== allowedBranchId.toString()) {
+        throw new AppError(403, "You can only cancel transfers sent from your branch");
+    }
+    if (transfer.status !== "sent") {
+        throw new AppError(409, `Only transfers in transit can be cancelled (this one is ${transfer.status})`);
+    }
+
+    const updated = await StockTransfer.findOneAndUpdate(
+        { _id: transfer._id, organizationId, status: "sent" },
+        { $set: { status: "cancelled", cancelledBy: userId, cancelledAt: new Date(), cancelReason: reason || null } },
+        { returnDocument: "after", session }
+    );
+    if (!updated) throw new AppError(409, "Transfer was already received or cancelled");
+
+    // The stock goes back to the sending branch even if it was deactivated
+    // meanwhile: it was taken from there and must not disappear.
+    const movements = [];
+    for (const line of transfer.items) {
+        const lots = line.batchAllocations?.length
+            ? line.batchAllocations.map((a) => ({ quantity: a.quantity, costPrice: a.costPrice }))
+            : [{ quantity: line.quantity, costPrice: line.costValue / line.quantity }];
+        const added = await addStockLots({
+            organizationId,
+            branchId: transfer.fromBranchId,
+            itemId: line.itemId,
+            lots,
+            batchPrefix: `TRF-${shortCode(transfer._id)}-RET`,
+            note: `Returned: transfer ${transfer.transferNumber} cancelled`,
+            userId,
+            session,
+        });
+        movements.push({
+            organizationId,
+            branchId: transfer.fromBranchId,
+            itemId: line.itemId,
+            type: "transfer_in",
+            quantity: line.quantity,
+            previousQuantity: added.previousQuantity,
+            newQuantity: added.newQuantity,
+            refId: transfer._id,
+            batchId: added.batches.length === 1 ? added.batches[0]._id : null,
+            costPrice: round2(added.totalCost / line.quantity),
+            note: `Transfer ${transfer.transferNumber} cancelled — stock returned to sending branch`
+                + (reason ? ` (${reason})` : ""),
+            createdBy: userId,
+        });
+    }
+    await StockMovement.create(movements, { session, ordered: true });
+    return updated;
+}
