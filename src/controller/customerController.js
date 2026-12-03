@@ -2,6 +2,7 @@ import Customer from "../Schemas/customer.js";
 import Branch from "../Schemas/branch.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import { createCustomerSchema, updateCustomerSchema } from "../validation/customer.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
@@ -70,12 +71,25 @@ export const getCustomers = async (req, res) => {
             filter.name = { $regex: `^${req.query.search}`, $options: "i" };
         }
 
-        const customers = await Customer.find(filter)
-            .populate("branchId", "name")
-            .sort({ name: 1 })
-            .lean();
+        const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
 
-        // Attach last transaction date for each customer
+        let query = Customer.find(filter)
+            .populate("branchId", "name")
+            .sort({ name: 1 });
+
+        let customers;
+        let total = 0;
+
+        if (isPaginated) {
+            [customers, total] = await Promise.all([
+                query.skip(skip).limit(limit).lean(),
+                Customer.countDocuments(filter),
+            ]);
+        } else {
+            customers = await query.lean();
+        }
+
+        // Attach last transaction date for each customer on current page
         const customerIds = customers.map((c) => c._id);
         const latestEntries = await LedgerEntry.aggregate([
             { $match: { customerId: { $in: customerIds } } },
@@ -90,11 +104,17 @@ export const getCustomers = async (req, res) => {
             lastTransactionDate: dateMap.get(c._id.toString()) || c.updatedAt || c.createdAt,
         }));
 
-        return res.status(200).json({
+        const response = {
             success: true,
             message: "Customers fetched successfully",
             data,
-        });
+        };
+
+        if (isPaginated) {
+            response.pagination = formatPagination(total, page, limit);
+        }
+
+        return res.status(200).json(response);
     } catch (err) {
         console.error("getCustomers error:", err);
         return fail(res, 500, "An unexpected error occurred");

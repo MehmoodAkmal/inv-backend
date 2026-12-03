@@ -5,6 +5,9 @@ import StockMovement from "../Schemas/stockMovement.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import * as stockService from "../services/stockService.js";
+import { sendError } from "../utils/transaction.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -29,102 +32,34 @@ const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
 
 // ── 1. addStock (purchase entry with FIFO batch tracking) ─────────────────
-// POST /stock/add — admin, manager
+// POST /stock/add — one transaction in services/stockService.js
 export const addStock = async (req, res) => {
     try {
         const { error, value } = addStockSchema.validate(req.body);
         if (error) return fail(res, 400, error.message);
 
-        const { itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note } = value;
         const { organizationId, role, id: userId } = req.user;
 
-        if (role === "manager") {
+        if (role === "manager" || role === "cashier") {
             const allowed = req.allowedBranchId?.toString();
-            if (!allowed || allowed !== branchId) {
+            if (!allowed || allowed !== value.branchId) {
                 return fail(res, 403, "You can only add stock to your assigned branch");
             }
         }
 
-        const item = await Item.findOne({ _id: itemId, organizationId, isActive: true });
-        if (!item) return fail(res, 400, "Invalid item");
-
-        const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true });
-        if (!branch) return fail(res, 400, "Invalid branch");
-
-        // Determine effective cost price for this batch
-        const costPriceToUse = costPrice !== undefined ? Number(costPrice) : item.costPrice;
-
-        // Auto-generate batch code if not provided
-        const batchCode = batchNumber && batchNumber.trim()
-            ? batchNumber.trim().toUpperCase()
-            : `BATCH-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
-
-        // Create new inventory batch (FIFO lot)
-        const [batch] = await StockBatch.create([{
-            organizationId,
-            branchId,
-            itemId,
-            batchNumber:       batchCode,
-            costPrice:         costPriceToUse,
-            initialQuantity:   quantity,
-            remainingQuantity: quantity,
-            status:            "active",
-            note:              note || null,
-            createdBy:         userId,
-        }]);
-
-        // Find-or-create total stock document
-        let stock = await Stock.findOne({ organizationId, branchId, itemId });
-        if (!stock) {
-            stock = await Stock.create({ organizationId, branchId, itemId, quantity: 0 });
-        }
-
-        const previousQuantity = stock.quantity;
-        const newQuantity      = previousQuantity + quantity;
-
-        stock.quantity = newQuantity;
-        await stock.save();
-
-        // Update item default cost and selling price if provided
-        let priceUpdated = false;
-        if (costPrice !== undefined) {
-            item.costPrice = costPriceToUse;
-            priceUpdated = true;
-        }
-        if (sellingPrice !== undefined) {
-            item.sellingPrice = Number(sellingPrice);
-            priceUpdated = true;
-        }
-        if (priceUpdated) {
-            await item.save();
-        }
-
-        // Write immutable movement record
-        const [movement] = await StockMovement.create([{
-            organizationId,
-            branchId,
-            itemId,
-            type:             "purchase",
-            quantity,
-            previousQuantity,
-            newQuantity,
-            refId:            batch._id,
-            batchId:          batch._id,
-            costPrice:        costPriceToUse,
-            note:             note || null,
-            createdBy:        userId,
-        }]);
+        const data = await stockService.addStock({ ...value, organizationId, userId });
 
         return res.status(201).json({
             success: true,
             message: "Stock added successfully with batch tracking",
-            data: { stock, batch, movement },
+            data,
         });
     } catch (err) {
-        console.error("addStock error:", err);
-        return fail(res, 500, "An unexpected error occurred");
+        return sendError(res, err, "addStock");
     }
 };
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 // ── 2. getStockByBranch ────────────────────────────────────────────────────
 // GET /stock — admin, manager, cashier
@@ -147,7 +82,23 @@ export const getStockByBranch = async (req, res) => {
             filter.branchId = branchId;
         }
 
-        const stockDocs = await Stock.find(filter)
+        if (req.query.categoryId || (req.query.search && req.query.search.trim())) {
+            const itemFilter = { organizationId, isActive: true };
+            if (req.query.categoryId) {
+                itemFilter.categoryId = req.query.categoryId;
+            }
+            if (req.query.search && req.query.search.trim()) {
+                const escaped = req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const reg = new RegExp(escaped, "i");
+                itemFilter.$or = [{ name: reg }, { sku: reg }];
+            }
+            const matchingItemIds = await Item.find(itemFilter).distinct("_id");
+            filter.itemId = { $in: matchingItemIds };
+        }
+
+        const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
+
+        let query = Stock.find(filter)
             .populate({
                 path: "itemId",
                 select: "name sku unit costPrice sellingPrice reorderLevel isActive categoryId",
@@ -157,8 +108,106 @@ export const getStockByBranch = async (req, res) => {
                 },
             })
             .populate("branchId", "name")
-            .sort({ updatedAt: -1 })
-            .lean();
+            .sort({ updatedAt: -1 });
+
+        let stockDocs;
+        let total = 0;
+
+        if (isPaginated) {
+            const aggMatch = {};
+            if (organizationId) aggMatch.organizationId = new mongoose.Types.ObjectId(organizationId);
+            if (filter.branchId) aggMatch.branchId = new mongoose.Types.ObjectId(filter.branchId);
+            if (filter.itemId?.$in) aggMatch.itemId = { $in: filter.itemId.$in.map((id) => new mongoose.Types.ObjectId(id)) };
+
+            const [stockDocsResult, count, statsAgg] = await Promise.all([
+                query.skip(skip).limit(limit).lean(),
+                Stock.countDocuments(filter),
+                Stock.aggregate([
+                    { $match: aggMatch },
+                    {
+                        $lookup: {
+                            from: "items",
+                            localField: "itemId",
+                            foreignField: "_id",
+                            as: "item",
+                        },
+                    },
+                    { $unwind: "$item" },
+                    {
+                        $group: {
+                            _id: null,
+                            totalSKUs: { $sum: 1 },
+                            totalStockValue: { $sum: { $multiply: ["$quantity", { $ifNull: ["$item.costPrice", 0] }] } },
+                            criticalCount: {
+                                $sum: {
+                                    $cond: [
+                                        {
+                                            $or: [
+                                                { $lte: ["$quantity", 0] },
+                                                {
+                                                    $and: [
+                                                        { $gt: ["$item.reorderLevel", 0] },
+                                                        { $lte: ["$quantity", { $multiply: ["$item.reorderLevel", 0.5] }] },
+                                                    ],
+                                                },
+                                            ],
+                                        },
+                                        1,
+                                        0,
+                                    ],
+                                },
+                            },
+                            lowCount: {
+                                $sum: {
+                                    $cond: [
+                                        {
+                                            $and: [
+                                                { $gt: ["$quantity", 0] },
+                                                { $gt: ["$item.reorderLevel", 0] },
+                                                { $gt: ["$quantity", { $multiply: ["$item.reorderLevel", 0.5] }] },
+                                                { $lte: ["$quantity", "$item.reorderLevel"] },
+                                            ],
+                                        },
+                                        1,
+                                        0,
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                ]),
+            ]);
+
+            stockDocs = stockDocsResult;
+            total = count;
+            const stats = statsAgg[0] || null;
+            const totalSKUs = stats?.totalSKUs ?? total;
+            const criticalCount = stats?.criticalCount ?? 0;
+            const lowCount = stats?.lowCount ?? 0;
+
+            const data = stockDocs
+                .filter((s) => s.itemId)
+                .map((s) => ({
+                    ...s,
+                    isLowStock: s.quantity <= (s.itemId.reorderLevel ?? 0),
+                }));
+
+            return res.status(200).json({
+                success: true,
+                message: "Stock fetched successfully",
+                data,
+                pagination: formatPagination(total, page, limit),
+                summary: {
+                    totalSKUs,
+                    totalStockValue: round2(stats?.totalStockValue ?? 0),
+                    criticalCount,
+                    lowCount,
+                    healthyCount: Math.max(0, totalSKUs - criticalCount - lowCount),
+                },
+            });
+        }
+
+        stockDocs = await query.lean();
 
         const data = stockDocs
             .filter((s) => s.itemId)

@@ -61,11 +61,19 @@ const itemSchema = new mongoose.Schema({
 // Compound index — primary access pattern is listing items by org + category
 itemSchema.index({ organizationId: 1, categoryId: 1 });
 
-// Ensure SKU is unique within each organization (sparse allows null/undefined for legacy items)
-itemSchema.index({ organizationId: 1, sku: 1 }, { unique: true, sparse: true });
-
-// Ensure Barcode is unique within each organization if provided
-itemSchema.index({ organizationId: 1, barcode: 1 }, { unique: true, sparse: true });
+// SKU and barcode are unique within an organization, but only when set.
+// These must be partial indexes: a compound *sparse* index still indexes
+// every item (organizationId is always present), so two items without a
+// barcode collided and the second could not be saved.
+// Existing databases: run `npm run migrate:indexes` once to replace the old indexes.
+itemSchema.index(
+    { organizationId: 1, sku: 1 },
+    { unique: true, partialFilterExpression: { sku: { $type: "string" } } }
+);
+itemSchema.index(
+    { organizationId: 1, barcode: 1 },
+    { unique: true, partialFilterExpression: { barcode: { $type: "string" } } }
+);
 
 // Pre-save hook — intentionally left with no sellingPrice > costPrice enforcement.
 // If you want to emit a warning (not an error) in application logs when an item

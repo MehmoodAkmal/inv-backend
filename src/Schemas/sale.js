@@ -137,7 +137,21 @@ const saleSchema = new mongoose.Schema({
         trim: true,
         default: null,
     },
+    clientRequestId: {
+        type: String,
+        trim: true,
+        // From the Idempotency-Key header. A retried or offline-synced request
+        // with the same key returns the original sale instead of selling twice.
+    },
 }, { timestamps: true });
+
+// One sale per idempotency key per organization. Partial (not sparse): a
+// compound sparse index would still index every sale by organizationId and
+// make all key-less sales collide.
+saleSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
 
 // Daily/range sales reports and branch-level listing — most frequent query
 saleSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });

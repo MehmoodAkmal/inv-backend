@@ -5,15 +5,21 @@ export const authentication = async (req, res, next) => {
     try {
         const authHead = req.headers.authorization;
         if (!authHead) {
-            return res.status(400).json({ success: false, message: "Authentication token is required" });
+            return res.status(401).json({ success: false, message: "Authentication token is required" });
         }
 
         const token = authHead.startsWith("Bearer ") ? authHead.split(" ")[1] : null;
         if (!token) {
-            return res.status(400).json({ success: false, message: "Invalid authentication token" });
+            return res.status(401).json({ success: false, message: "Invalid authentication token" });
         }
 
-        const decode = jwt.verify(token, process.env.ACCESS_SECRET);
+        let decode;
+        try {
+            decode = jwt.verify(token, process.env.ACCESS_SECRET);
+        } catch (jwtError) {
+            // Expired, malformed or wrongly signed token → the client must log in again
+            return res.status(401).json({ success: false, message: jwtError.message });
+        }
         req.user = {
             id:             decode.id,
             role:           decode.role,
@@ -43,6 +49,8 @@ export const authentication = async (req, res, next) => {
 
         next();
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        // A database problem is not the user's fault; don't log them out for it
+        console.error("authentication error:", error);
+        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
     }
 };

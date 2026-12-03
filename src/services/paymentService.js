@@ -1,0 +1,86 @@
+import Customer from "../Schemas/customer.js";
+import LedgerEntry from "../Schemas/ledgerEntry.js";
+import Sale from "../Schemas/sale.js";
+import Branch from "../Schemas/branch.js";
+import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { incrementBalance } from "./saleService.js";
+
+/**
+ * Record a payment received from a customer. The balance check and the
+ * decrement are one atomic operation, so two payments arriving together can
+ * never take a balance below zero.
+ *
+ * Returns { entry, currentBalance, replayed }.
+ */
+export async function recordPayment(input) {
+    const { organizationId, idempotencyKey } = input;
+
+    const replay = async () => {
+        const entry = await LedgerEntry.findOne({ organizationId, clientRequestId: idempotencyKey });
+        if (!entry) return null;
+        const customer = await Customer.findById(entry.customerId).lean();
+        return { entry, currentBalance: round2(customer?.currentBalance ?? entry.balanceAfter), replayed: true };
+    };
+
+    if (idempotencyKey) {
+        const existing = await replay();
+        if (existing) return existing;
+    }
+
+    try {
+        const result = await runInTransaction((session) => recordPaymentInSession(input, session));
+        return { ...result, replayed: false };
+    } catch (err) {
+        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
+            const existing = await replay();
+            if (existing) return existing;
+        }
+        throw err;
+    }
+}
+
+async function recordPaymentInSession(input, session) {
+    const { organizationId, userId, branchId, customerId, amount, referenceSaleId, note, idempotencyKey } = input;
+    const paymentAmount = round2(amount);
+
+    const branch = await Branch.findOne({ _id: branchId, organizationId }).session(session).lean();
+    if (!branch) throw new AppError(400, "Branch not found");
+
+    const customer = await Customer.findOne({ _id: customerId, organizationId }).session(session).lean();
+    if (!customer) throw new AppError(404, "Customer not found");
+
+    if (referenceSaleId) {
+        const sale = await Sale.findOne({ _id: referenceSaleId, customerId, organizationId })
+            .session(session).lean();
+        if (!sale) throw new AppError(400, "Invalid sale reference");
+    }
+
+    // Only succeeds if the balance still covers the payment at this moment.
+    // (0.001 tolerance absorbs float noise in older, unrounded balances.)
+    const newBalance = await incrementBalance(
+        customerId, organizationId, -paymentAmount, session,
+        { currentBalance: { $gte: paymentAmount - 0.001 } }
+    );
+    if (newBalance === null) {
+        const fresh = await Customer.findById(customerId).session(session).lean();
+        throw new AppError(
+            400,
+            `Payment exceeds outstanding balance (balance: ${round2(fresh?.currentBalance).toFixed(2)})`
+        );
+    }
+
+    const [entry] = await LedgerEntry.create([{
+        organizationId,
+        branchId,
+        customerId,
+        type: "payment",
+        amount: paymentAmount,
+        balanceAfter: newBalance,
+        referenceSaleId: referenceSaleId || null,
+        note: note || null,
+        createdBy: userId,
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+    }], { session });
+
+    return { entry, currentBalance: newBalance };
+}

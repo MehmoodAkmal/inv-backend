@@ -56,10 +56,21 @@ const ledgerEntrySchema = new mongoose.Schema({
         ref: "User",
         required: true,
     },
+    clientRequestId: {
+        type: String,
+        trim: true,
+        // From the Idempotency-Key header on POST /payments, so a retried
+        // payment is recorded once.
+    },
 }, { timestamps: true }); // createdAt is the canonical transaction timestamp
 
 // Customer statement query: "show full ledger for customer X, newest first"
 ledgerEntrySchema.index({ organizationId: 1, customerId: 1, createdAt: -1 });
+
+ledgerEntrySchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
 
 // ── Immutability guards ────────────────────────────────────────────────────
 // LedgerEntry is a permanent financial audit trail. Any post-creation

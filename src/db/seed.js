@@ -46,9 +46,46 @@ function monthStr(monthsBack = 0) {
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────
+/**
+ * Safety guard. This script DELETES all business data in the target database,
+ * so it never picks a database by default:
+ *   - the target must be given in MONGODB_URI (MONGO_URI is still accepted)
+ *   - it must be passed --yes to run at all
+ *   - a non-local host (e.g. Atlas) also needs --allow-remote
+ *
+ *   MONGODB_URI=mongodb://127.0.0.1:27018/inventory_demo npm run seed -- --yes
+ */
+function resolveTarget() {
+    const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
+    if (!uri) {
+        console.error("❌  Set MONGODB_URI to the database to seed. Nothing was changed.");
+        process.exit(1);
+    }
+
+    // Show host and database only, never the credentials
+    const match = uri.match(/^mongodb(?:\+srv)?:\/\/(?:[^@/]*@)?([^/?]+)\/?([^?]*)/);
+    const host = match?.[1] ?? "unknown host";
+    const dbName = match?.[2] || "(default database)";
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(,|$)/.test(host);
+
+    console.log(`\n🎯  Target: ${host} / ${dbName}`);
+    console.log("⚠️   This deletes ALL organizations, users (except superAdmin), branches, items, stock,");
+    console.log("    sales, customers, ledgers, expenses and payroll in that database.\n");
+
+    if (!process.argv.includes("--yes")) {
+        console.error("❌  Not run. Re-run with --yes if this is the right database:  npm run seed -- --yes");
+        process.exit(1);
+    }
+    if (!isLocal && !process.argv.includes("--allow-remote")) {
+        console.error("❌  Not run: the target is not on this computer. Add --allow-remote only if you are sure.");
+        process.exit(1);
+    }
+    return uri;
+}
+
 async function seed() {
-    const uri = process.env.MONGO_URI || "mongodb://localhost:27017/inventory";
-    console.log(`\n🌱  Connecting to ${uri} …`);
+    const uri = resolveTarget();
+    console.log("🌱  Connecting …");
     await mongoose.connect(uri);
     console.log("✅  Connected.\n");
 

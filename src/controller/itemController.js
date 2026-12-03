@@ -1,6 +1,7 @@
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
 import { createItemSchema, updateItemSchema } from "../validation/item.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -133,7 +134,9 @@ export const createItem = async (req, res) => {
             sku = await generateItemSku(organizationId, value.name, category.name);
         }
 
-        if (value.barcode) {
+        if (!value.barcode || !value.barcode.trim()) {
+            delete value.barcode; // blank = no barcode, not an empty-string barcode
+        } else {
             const barcode = value.barcode.trim();
             const existingBarcode = await Item.findOne({ organizationId, barcode });
             if (existingBarcode) {
@@ -199,9 +202,27 @@ export const getItems = async (req, res) => {
             ];
         }
 
-        const items = await Item.find(filter)
+        const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
+
+        let query = Item.find(filter)
             .populate("categoryId", "name")   // attach category name for display
             .sort({ name: 1 });
+
+        if (isPaginated) {
+            const [items, total] = await Promise.all([
+                query.skip(skip).limit(limit).lean(),
+                Item.countDocuments(filter),
+            ]);
+
+            return res.status(200).json({
+                success: true,
+                message: "Items fetched successfully",
+                data: items,
+                pagination: formatPagination(total, page, limit),
+            });
+        }
+
+        const items = await query.lean();
 
         return res.status(200).json({
             success: true,
@@ -244,6 +265,10 @@ export const updateItem = async (req, res) => {
                     message: "Category not found or does not belong to your organization",
                 });
             }
+        }
+
+        if (value.sku !== undefined && !value.sku.trim()) {
+            delete value.sku; // blank SKU on edit keeps the current one
         }
 
         if (value.sku) {

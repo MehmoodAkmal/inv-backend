@@ -2,6 +2,9 @@ import joi from "joi";
 import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Sale from "../Schemas/sale.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import * as paymentService from "../services/paymentService.js";
+import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -24,6 +27,7 @@ const fail   = (res, status, message) => res.status(status).json({ success: fals
 const round2 = (n) => Math.round(n * 100) / 100;
 
 // ── 1. recordPayment ───────────────────────────────────────────────────────
+// POST /payments — balance check and update are atomic (services/paymentService.js)
 export const recordPayment = async (req, res) => {
     try {
         const { error, value } = recordPaymentSchema.validate(req.body);
@@ -37,52 +41,24 @@ export const recordPayment = async (req, res) => {
             branchId = req.allowedBranchId.toString();
         }
 
-        const { customerId, amount, referenceSaleId, note } = value;
-        const paymentAmount = round2(amount);
-
-        // Verify customer
-        const customer = await Customer.findOne({ _id: customerId, organizationId });
-        if (!customer) return fail(res, 404, "Customer not found");
-
-        // Verify sale reference if provided
-        if (referenceSaleId) {
-            const sale = await Sale.findOne({ _id: referenceSaleId, customerId, organizationId }).lean();
-            if (!sale) return fail(res, 400, "Invalid sale reference");
-        }
-
-        // Block overpayment
-        if (round2(paymentAmount) > round2(customer.currentBalance)) {
-            return fail(res, 400,
-                `Payment exceeds outstanding balance (balance: ${round2(customer.currentBalance).toFixed(2)})`
-            );
-        }
-
-        const newBalance = round2(customer.currentBalance - paymentAmount);
-
-        // Create ledger entry (create is always allowed — immutability only blocks update/delete)
-        const entry = await LedgerEntry.create({
+        const { entry, currentBalance, replayed } = await paymentService.recordPayment({
             organizationId,
+            userId,
             branchId,
-            customerId,
-            type:            "payment",
-            amount:          paymentAmount,
-            balanceAfter:    newBalance,
-            referenceSaleId: referenceSaleId || null,
-            note:            note || null,
-            createdBy:       userId,
+            customerId:      value.customerId,
+            amount:          value.amount,
+            referenceSaleId: value.referenceSaleId || null,
+            note:            value.note,
+            idempotencyKey:  getIdempotencyKey(req),
         });
 
-        // Update customer balance
-        await Customer.findByIdAndUpdate(customerId, { $set: { currentBalance: newBalance } });
-
-        return res.status(201).json({
+        return res.status(replayed ? 200 : 201).json({
             success: true,
-            message: "Payment recorded successfully",
-            data:    { entry, currentBalance: newBalance },
+            message: replayed ? "Payment already recorded" : "Payment recorded successfully",
+            data:    { entry, currentBalance },
         });
     } catch (err) {
-        console.error("recordPayment error:", err);
-        return fail(res, 500, "An unexpected error occurred");
+        return sendError(res, err, "recordPayment");
     }
 };
 
@@ -168,6 +144,12 @@ export const getCustomersWithBalance = async (req, res) => {
             filter.branchId = req.query.branchId;
         }
 
+        if (req.query.search && req.query.search.trim()) {
+            const escaped = req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const reg = new RegExp(escaped, "i");
+            filter.$or = [{ name: reg }, { phone: reg }];
+        }
+
         const now = new Date();
         const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 
@@ -180,11 +162,49 @@ export const getCustomersWithBalance = async (req, res) => {
             paymentFilter.branchId = filter.branchId;
         }
 
-        const [customers, collectedAgg] = await Promise.all([
-            Customer.find(filter)
-                .populate("branchId", "name")
-                .sort({ currentBalance: -1 })
-                .lean(),
+        const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
+
+        let query = Customer.find(filter)
+            .populate("branchId", "name")
+            .sort({ currentBalance: -1 });
+
+        let customers;
+        let totalCount = 0;
+
+        if (isPaginated) {
+            const [pageCustomers, count, totalsAgg, collectedAgg] = await Promise.all([
+                query.skip(skip).limit(limit).lean(),
+                Customer.countDocuments(filter),
+                Customer.aggregate([
+                    { $match: filter },
+                    { $group: { _id: null, totalOutstanding: { $sum: "$currentBalance" } } },
+                ]),
+                LedgerEntry.aggregate([
+                    { $match: paymentFilter },
+                    { $group: { _id: null, total: { $sum: "$amount" } } },
+                ]),
+            ]);
+
+            customers = pageCustomers;
+            totalCount = count;
+            const totalCollectedThisMonth = round2(collectedAgg[0]?.total ?? 0);
+            const totalOutstanding = round2(totalsAgg[0]?.totalOutstanding ?? 0);
+
+            return res.status(200).json({
+                success: true,
+                message: "Outstanding balances fetched successfully",
+                data: customers,
+                summary: {
+                    totalOutstanding,
+                    customerCount: totalCount,
+                    totalCollectedThisMonth,
+                },
+                pagination: formatPagination(totalCount, page, limit),
+            });
+        }
+
+        const [allCustomers, collectedAgg] = await Promise.all([
+            query.lean(),
             LedgerEntry.aggregate([
                 { $match: paymentFilter },
                 { $group: { _id: null, total: { $sum: "$amount" } } },
@@ -192,15 +212,15 @@ export const getCustomersWithBalance = async (req, res) => {
         ]);
 
         const totalCollectedThisMonth = round2(collectedAgg[0]?.total ?? 0);
-        const totalOutstanding = round2(customers.reduce((sum, c) => sum + (c.currentBalance || 0), 0));
+        const totalOutstanding = round2(allCustomers.reduce((sum, c) => sum + (c.currentBalance || 0), 0));
 
         return res.status(200).json({
             success: true,
             message: "Outstanding balances fetched successfully",
-            data:    customers,
+            data:    allCustomers,
             summary: {
                 totalOutstanding,
-                customerCount: customers.length,
+                customerCount: allCustomers.length,
                 totalCollectedThisMonth,
             },
         });
