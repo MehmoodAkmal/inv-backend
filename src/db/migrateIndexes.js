@@ -9,6 +9,8 @@
  *   - Sale, LedgerEntry: new Idempotency-Key uniqueness
  * and (Phase 3A) creates the indexes of the new stock-operation collections:
  *   - StockTransfer, SaleReturn (Idempotency-Key uniqueness), StockAdjustment, StockCount
+ * and (Phase 4A) the closed-month snapshots:
+ *   - MonthClose (one snapshot per organization, month and branch)
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Take a backup before running it on production.
@@ -22,9 +24,10 @@ import StockTransfer from "../Schemas/stockTransfer.js";
 import StockAdjustment from "../Schemas/stockAdjustment.js";
 import StockCount from "../Schemas/stockCount.js";
 import SaleReturn from "../Schemas/saleReturn.js";
+import MonthClose from "../Schemas/monthClose.js";
 
 await mongoose.connect(process.env.MONGODB_URI);
-for (const model of [Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn]) {
+for (const model of [Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose]) {
     const dropped = await model.syncIndexes();
     console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
 }

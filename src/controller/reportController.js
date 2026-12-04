@@ -9,6 +9,7 @@ import Branch from "../Schemas/branch.js";
 import Item from "../Schemas/item.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
+import { emptyReturns, returnsBy, returnTotals } from "../services/reportCore.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -70,46 +71,11 @@ async function salePnL(matchStage) {
 }
 
 // ── Returns aggregation helpers ────────────────────────────────────────────
+// Shared with the period reports: services/reportCore.js (moved unchanged).
 // Sale returns are netted out of every sales figure in the period in which
 // the return was recorded (SaleReturn.createdAt), in the branch that took the
 // goods back. Response fields keep their names (now net of returns); the
 // return amounts are added alongside.
-
-const RETURN_GROUP_FIELDS = {
-    count:        { $sum: 1 },
-    amount:       { $sum: "$totalRefund" },
-    cashAmount:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalRefund", 0] } },
-    creditAmount: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalRefund", 0] } },
-    cost:         { $sum: "$totalCost" },
-    units:        { $sum: { $sum: "$items.quantity" } },
-};
-
-const emptyReturns = () => ({ count: 0, amount: 0, cashAmount: 0, creditAmount: 0, cost: 0, units: 0 });
-
-function shapeReturns(r) {
-    if (!r) return emptyReturns();
-    return {
-        count:        r.count ?? 0,
-        amount:       r2(r.amount),
-        cashAmount:   r2(r.cashAmount),
-        creditAmount: r2(r.creditAmount),
-        cost:         r2(r.cost),
-        units:        r.units ?? 0,
-    };
-}
-
-/** Returns in `matchStage`, grouped by `groupId` (null = one total). Map key → shaped totals. */
-async function returnsBy(matchStage, groupId = null) {
-    const rows = await SaleReturn.aggregate([
-        { $match: matchStage },
-        { $group: { _id: groupId, ...RETURN_GROUP_FIELDS } },
-    ]);
-    return new Map(rows.map((row) => [row._id === null ? "all" : String(row._id), shapeReturns(row)]));
-}
-
-async function returnTotals(matchStage) {
-    return (await returnsBy(matchStage)).get("all") ?? emptyReturns();
-}
 
 /** Sales P&L for a period with returns subtracted. */
 async function netSalePnL(saleMatch, returnMatch) {
