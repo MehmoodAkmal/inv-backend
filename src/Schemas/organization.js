@@ -31,6 +31,12 @@ const organizationSchema = new mongoose.Schema({
         // Stock adjustments by non-owners whose value (|qty| × cost) is above
         // this amount wait for the owner's approval before stock changes.
     },
+    setupSkippedSteps: {
+        type: [{ type: String, enum: ["team", "firstSale"] }],
+        default: [],
+        // Optional setup steps the owner chose to skip for now
+        // (see services/setupService.js). Required steps can't be skipped.
+    },
     currency: {
         code: {
             type: String,

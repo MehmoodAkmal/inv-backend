@@ -40,3 +40,10 @@ export const updateOrganizationSchema = joi.object({
   currencySymbol: joi.string().max(10).trim().optional(),
   adjustmentApprovalLimit: joi.number().min(0).optional(),
 });
+
+export const skipSetupStepSchema = joi.object({
+  step: joi.string().valid("team", "firstSale").required().messages({
+    "any.only": "Only the team and first sale steps can be skipped",
+    "any.required": "Choose which step to skip",
+  }),
+});

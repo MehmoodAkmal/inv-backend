@@ -4,6 +4,8 @@ import {
   updateAccountProfile,
   changePassword,
   updateOrganizationSettings,
+  getSetupStatus,
+  skipSetupStep,
 } from "../controller/accountController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -19,5 +21,7 @@ accountRouter.put(
   authorization("admin"),
   updateOrganizationSettings
 );
+accountRouter.get("/account/setup-status", authentication, authorization("admin"), getSetupStatus);
+accountRouter.put("/account/setup-status/skip", authentication, authorization("admin"), skipSetupStep);
 
 export default accountRouter;

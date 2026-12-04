@@ -6,7 +6,10 @@ import {
   updateProfileSchema,
   changePasswordSchema,
   updateOrganizationSchema,
+  skipSetupStepSchema,
 } from "../validation/account.js";
+import * as setupService from "../services/setupService.js";
+import { sendError } from "../utils/transaction.js";
 
 /**
  * GET /account/profile
@@ -260,5 +263,35 @@ export const updateOrganizationSettings = async (req, res) => {
       success: false,
       message: "Failed to update organization settings",
     });
+  }
+};
+
+/**
+ * GET /account/setup-status — owner only.
+ * What the guided setup still needs, worked out from the data.
+ */
+export const getSetupStatus = async (req, res) => {
+  try {
+    const data = await setupService.getSetupStatus(req.user.organizationId);
+    return res.status(200).json({ success: true, message: "Setup status fetched", data });
+  } catch (err) {
+    return sendError(res, err, "getSetupStatus");
+  }
+};
+
+/**
+ * PUT /account/setup-status/skip — owner only. Body: { step: "team" | "firstSale" }.
+ * Returns the new setup status.
+ */
+export const skipSetupStep = async (req, res) => {
+  try {
+    const { error, value } = skipSetupStepSchema.validate(req.body);
+    if (error) {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+    const data = await setupService.skipSetupStep(req.user.organizationId, value.step);
+    return res.status(200).json({ success: true, message: "Step skipped", data });
+  } catch (err) {
+    return sendError(res, err, "skipSetupStep");
   }
 };
