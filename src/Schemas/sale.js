@@ -49,6 +49,13 @@ const saleItemSchema = new mongoose.Schema({
         min: 0,
         // Units of this line already returned (SaleReturn). Never above quantity.
     },
+    listPrice: {
+        type: Number,
+        default: null,
+        // Offline sales only: the product's price on the server when the sale
+        // synced, stored when the counter charged a different price and the
+        // seller had no right to change prices (sale flagged for review).
+    },
     shortQuantity: {
         type: Number,
         default: 0,
@@ -179,8 +186,10 @@ const saleSchema = new mongoose.Schema({
     soldAtOriginal: { type: Date, default: null },
     offlineNote:    { type: String, trim: true, default: null },
 
-    // Offline sales that sold more than the branch had (items[].shortQuantity > 0).
+    // Offline sales to check: sold more than the branch had (short_stock) or
+    // charged a price the seller may not set (price_changed).
     needsReview:  { type: Boolean, default: false },
+    reviewReasons: { type: [{ type: String, enum: ["short_stock", "price_changed"] }], default: undefined },
     reviewStatus: {
         type: String,
         enum: ["pending", "stock_corrected", "accepted", null],

@@ -77,6 +77,9 @@ export const createSale = async (req, res) => {
             idempotencyKey: getIdempotencyKey(req),
             offline:        value.offline,
             soldAt:         value.soldAt || null,
+            // Only the owner and people with sales.editPrice may charge a
+            // price other than the product's price (discounts are separate).
+            canEditPrice:   role === "admin" || Boolean(req.permissions?.sales?.editPrice),
         });
 
         return res.status(replayed ? 200 : 201).json({

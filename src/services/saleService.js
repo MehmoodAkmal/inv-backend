@@ -92,7 +92,7 @@ async function createSaleInSession(input, session) {
     const {
         organizationId, userId, branchId, paymentType, customerId,
         items, amountPaid, discount = 0, note, idempotencyKey,
-        offline = false, timing = null,
+        offline = false, timing = null, canEditPrice = true,
     } = input;
     // Offline: the effective time of every record (null = now, set by Mongoose).
     const at = timing?.createdAt ? { createdAt: timing.createdAt } : {};
@@ -141,10 +141,23 @@ async function createSaleInSession(input, session) {
     const movements = [];
 
     let anyShort = false;
+    let anyPriceChanged = false;
 
     for (const line of items) {
         const item = itemMap.get(line.itemId.toString());
         const qty = line.quantity;
+
+        // Price rights: online, a different price is refused; offline the
+        // counter may have charged an older cached price, so the sale is kept
+        // and flagged with the server's current price for review.
+        const priceChanged = !canEditPrice && round2(line.sellingPrice) !== round2(item.sellingPrice);
+        if (priceChanged && !offline) {
+            throw new AppError(
+                403,
+                `You can't change the price of "${item.name}". Its price is ${round2(item.sellingPrice)}.`
+            );
+        }
+        if (priceChanged) anyPriceChanged = true;
 
         // Online: take stock only if enough is left (atomic, no oversell).
         // Offline: take what the branch has (never below zero); the rest is
@@ -166,6 +179,7 @@ async function createSaleInSession(input, session) {
             lineTotal: round2(qty * line.sellingPrice),
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
+            ...(priceChanged ? { listPrice: round2(item.sellingPrice) } : {}),
         });
 
         if (taken.taken > 0) {
@@ -206,7 +220,14 @@ async function createSaleInSession(input, session) {
             soldAtOriginal: timing?.soldAtOriginal ?? null,
             offlineNote: timing?.offlineNote ?? null,
         } : {}),
-        ...(anyShort ? { needsReview: true, reviewStatus: "pending" } : {}),
+        ...(anyShort || anyPriceChanged ? {
+            needsReview: true,
+            reviewStatus: "pending",
+            reviewReasons: [
+                ...(anyShort ? ["short_stock"] : []),
+                ...(anyPriceChanged ? ["price_changed"] : []),
+            ],
+        } : {}),
         ...at,
     }], { session });
 

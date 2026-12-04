@@ -5,7 +5,7 @@
  */
 export const SYSTEM_DEFAULTS = {
     manager: {
-        sales:      { view: true,  create: true, review: true },
+        sales:      { view: true,  create: true, review: true,  editPrice: true },
         stock:      { view: true,  addPurchase: true },
         customers:  { view: true,  create: true, edit: true, deactivate: true },
         payments:   { record: true, viewLedger: true },
@@ -23,7 +23,7 @@ export const SYSTEM_DEFAULTS = {
         suppliers:   { view: true,  create: true, edit: false, pay: true },
     },
     cashier: {
-        sales:      { view: true,  create: true, review: false },
+        sales:      { view: true,  create: true, review: false, editPrice: false },
         stock:      { view: true,  addPurchase: false },
         customers:  { view: true,  create: false, edit: false, deactivate: false },
         payments:   { record: true, viewLedger: true },
@@ -43,7 +43,7 @@ export const SYSTEM_DEFAULTS = {
 };
 
 export const PERMISSION_CATALOG = {
-    sales:      ["view", "create", "review"],
+    sales:      ["view", "create", "review", "editPrice"],
     stock:      ["view", "addPurchase"],
     customers:  ["view", "create", "edit", "deactivate"],
     payments:   ["record", "viewLedger"],
