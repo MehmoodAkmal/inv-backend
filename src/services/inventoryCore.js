@@ -55,6 +55,23 @@ export async function removeStockFIFO({ organizationId, branchId, item, qty, use
         );
     }
 
+    const { allocations, totalCost } = await allocateFIFO({ organizationId, branchId, item, qty, userId, session });
+
+    return {
+        previousQuantity: stockDoc.quantity + qty,
+        newQuantity: stockDoc.quantity,
+        allocations,
+        totalCost,
+    };
+}
+
+/**
+ * Allocate `qty` units (already taken off the stock total) over the branch's
+ * active batches, oldest first. Stock that predates batches is covered by an
+ * auto-created opening batch at the item's cost price.
+ * Returns { allocations, totalCost }.
+ */
+async function allocateFIFO({ organizationId, branchId, item, qty, userId, session }) {
     const batches = await StockBatch.find({
         organizationId, branchId, itemId: item._id,
         status: "active", remainingQuantity: { $gt: 0 },
@@ -95,12 +112,44 @@ export async function removeStockFIFO({ organizationId, branchId, item, qty, use
         needed -= take;
     }
 
-    return {
-        previousQuantity: stockDoc.quantity + qty,
-        newQuantity: stockDoc.quantity,
-        allocations,
-        totalCost,
-    };
+    return { allocations, totalCost };
+}
+
+/**
+ * Offline sales: take as many of `qty` units as the branch has (never below
+ * zero), FIFO. The decrement is a compare-and-set on the quantity just read,
+ * so a concurrent change makes it retry with the new figure; inside a
+ * transaction a write conflict also retries the whole transaction.
+ *
+ * Returns { taken, short, previousQuantity, newQuantity, allocations, totalCost }
+ * (allocations/totalCost cover only the `taken` units).
+ */
+export async function removeAvailableStockFIFO({ organizationId, branchId, item, qty, userId, session }) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const current = await Stock.findOne({ organizationId, branchId, itemId: item._id })
+            .session(session).lean();
+        const available = Math.max(0, current?.quantity ?? 0);
+        const take = Math.min(qty, available);
+        if (take <= 0) {
+            return { taken: 0, short: qty, previousQuantity: available, newQuantity: available, allocations: [], totalCost: 0 };
+        }
+        const stockDoc = await Stock.findOneAndUpdate(
+            { _id: current._id, quantity: current.quantity },
+            { $inc: { quantity: -take } },
+            { returnDocument: "after", session }
+        );
+        if (!stockDoc) continue; // changed meanwhile: read again
+        const { allocations, totalCost } = await allocateFIFO({ organizationId, branchId, item, qty: take, userId, session });
+        return {
+            taken: take,
+            short: qty - take,
+            previousQuantity: stockDoc.quantity + take,
+            newQuantity: stockDoc.quantity,
+            allocations,
+            totalCost,
+        };
+    }
+    throw new AppError(409, `Stock of "${item.name}" is changing too fast, please retry`);
 }
 
 /**

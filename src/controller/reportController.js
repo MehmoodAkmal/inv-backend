@@ -10,6 +10,7 @@ import Item from "../Schemas/item.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import { emptyReturns, returnsBy, returnTotals } from "../services/reportCore.js";
+import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -404,22 +405,23 @@ export const getDashboardSummary = async (req, res) => {
             ? { organizationId: orgId, branchId }
             : { organizationId: orgId };
 
-        // Today's boundaries (UTC)
-        const now       = new Date();
-        const todayStr  = now.toISOString().slice(0, 10);
-        const todayStart = dayStart(todayStr);
-        const todayEnd   = dayEnd(todayStr);
+        // Days are cut at local midnight in the business time zone
+        // (utils/period.js), not UTC: a sale at 20:30 UTC is the next day in
+        // Karachi. All ranges are [start, end) with an exclusive end.
+        const tz         = businessTimeZone();
+        const todayStr   = todayLocal();
+        const todayStart = localMidnight(todayStr, tz);
+        const todayEnd   = localMidnight(addDays(todayStr, 1), tz); // exclusive
 
-        // This month's boundaries
-        const monthStr  = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-        const monthStart = dayStart(`${monthStr}-01`);
-        const monthEnd   = todayEnd; // up to end of today
+        // This month (local) up to the end of today
+        const monthStart = localMidnight(`${todayStr.slice(0, 7)}-01`, tz);
+        const monthEnd   = todayEnd;
 
         // Run all summary queries in parallel — no P&L unwind needed, just counts/sums
         const [todaySalesAgg, monthSalesAgg, lowStockCount, outstandingTotal] = await Promise.all([
             // Today's sales
             Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: todayStart, $lte: todayEnd } } },
+                { $match: { ...baseMatch, createdAt: { $gte: todayStart, $lt: todayEnd } } },
                 { $group: {
                     _id:          null,
                     count:        { $sum: 1 },
@@ -431,7 +433,7 @@ export const getDashboardSummary = async (req, res) => {
 
             // This month's sales
             Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: monthStart, $lte: monthEnd } } },
+                { $match: { ...baseMatch, createdAt: { $gte: monthStart, $lt: monthEnd } } },
                 { $group: {
                     _id:         null,
                     count:       { $sum: 1 },
@@ -455,17 +457,20 @@ export const getDashboardSummary = async (req, res) => {
             ]),
         ]);
 
-        // Yesterday's boundaries
-        const yesterdayDate = new Date(now);
-        yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-        const yStr          = yesterdayDate.toISOString().slice(0, 10);
-        const yesterdayStart = dayStart(yStr);
-        const yesterdayEnd   = dayEnd(yStr);
+        // Yesterday (local)
+        const yStr           = addDays(todayStr, -1);
+        const yesterdayStart = localMidnight(yStr, tz);
+        const yesterdayEnd   = todayStart; // exclusive
+
+        // First day of the 7-day trend (today + 6 prior local days)
+        const trendStartStr = addDays(todayStr, -6);
+        const trendStart    = localMidnight(trendStartStr, tz);
+        const localDay = (field) => ({ $dateToString: { format: "%Y-%m-%d", date: field, timezone: tz } });
 
         // 7-day daily trend (today + 6 prior days)
         const [yesterdaySalesAgg, sevenDayAgg] = await Promise.all([
             Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: yesterdayStart, $lte: yesterdayEnd } } },
+                { $match: { ...baseMatch, createdAt: { $gte: yesterdayStart, $lt: yesterdayEnd } } },
                 { $group: {
                     _id:          null,
                     count:        { $sum: 1 },
@@ -475,11 +480,9 @@ export const getDashboardSummary = async (req, res) => {
                 }},
             ]),
             Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: dayStart(new Date(new Date().setDate(new Date().getDate() - 6)).toISOString().slice(0,10)), $lte: todayEnd } } },
+                { $match: { ...baseMatch, createdAt: { $gte: trendStart, $lt: todayEnd } } },
                 { $group: {
-                    _id: {
-                        $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "UTC" }
-                    },
+                    _id: localDay("$createdAt"),
                     total:  { $sum: "$totalAmount" },
                     cash:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalAmount", 0] } },
                     credit: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalAmount", 0] } },
@@ -490,28 +493,26 @@ export const getDashboardSummary = async (req, res) => {
         ]);
 
         // Returns recorded in the same windows (netted out below)
-        const trendStart = dayStart(new Date(new Date().setDate(new Date().getDate() - 6)).toISOString().slice(0, 10));
         const [todayReturns, yesterdayReturns, monthReturns, trendReturns] = await Promise.all([
-            returnTotals({ ...baseMatch, createdAt: { $gte: todayStart, $lte: todayEnd } }),
-            returnTotals({ ...baseMatch, createdAt: { $gte: yesterdayStart, $lte: yesterdayEnd } }),
-            returnTotals({ ...baseMatch, createdAt: { $gte: monthStart, $lte: monthEnd } }),
+            returnTotals({ ...baseMatch, createdAt: { $gte: todayStart, $lt: todayEnd } }),
+            returnTotals({ ...baseMatch, createdAt: { $gte: yesterdayStart, $lt: yesterdayEnd } }),
+            returnTotals({ ...baseMatch, createdAt: { $gte: monthStart, $lt: monthEnd } }),
             returnsBy(
-                { ...baseMatch, createdAt: { $gte: trendStart, $lte: todayEnd } },
-                { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "UTC" } }
+                { ...baseMatch, createdAt: { $gte: trendStart, $lt: todayEnd } },
+                localDay("$createdAt")
             ),
         ]);
 
         // Fill all 7 days (including days with zero sales)
         const trendMap = Object.fromEntries(sevenDayAgg.map((d) => [d._id, d]));
         const trend = Array.from({ length: 7 }, (_, i) => {
-            const d   = new Date(now);
-            d.setDate(d.getDate() - (6 - i));
-            const key = d.toISOString().slice(0, 10);
+            const key = addDays(trendStartStr, i);
+            const d   = new Date(`${key}T12:00:00.000Z`); // only for the weekday label
             const day = trendMap[key] ?? {};
             const ret = trendReturns.get(key) ?? emptyReturns();
             return {
                 date:    key,
-                label:   d.toLocaleDateString("en-US", { weekday: "short" }),
+                label:   d.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" }),
                 total:   r2((day.total  ?? 0) - ret.amount),
                 cash:    r2((day.cash   ?? 0) - ret.cashAmount),
                 credit:  r2((day.credit ?? 0) - ret.creditAmount),

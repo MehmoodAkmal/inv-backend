@@ -1,0 +1,187 @@
+import Supplier from "../Schemas/supplier.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
+import Branch from "../Schemas/branch.js";
+import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+
+/**
+ * Suppliers and what the business owes them. The balance only moves with an
+ * atomic $inc, always together with a SupplierLedger entry in the same
+ * transaction (stock in = purchase, POST /suppliers/:id/payments = payment).
+ */
+
+/** Atomically add `delta` to a supplier's balance; returns the new (rounded) balance or null. */
+export async function incrementSupplierBalance(supplierId, organizationId, delta, session, extraFilter = {}) {
+    const updated = await Supplier.findOneAndUpdate(
+        { _id: supplierId, organizationId, ...extraFilter },
+        { $inc: { currentBalance: delta } },
+        { returnDocument: "after", session }
+    );
+    if (!updated) return null;
+    const rounded = round2(updated.currentBalance);
+    if (rounded !== updated.currentBalance) {
+        await Supplier.updateOne({ _id: supplierId }, { $set: { currentBalance: rounded } }, { session });
+    }
+    return rounded;
+}
+
+export async function createSupplier({ organizationId, userId, name, phone, address, openingBalance = 0 }) {
+    return runInTransaction(async (session) => {
+        const opening = round2(openingBalance);
+        const [supplier] = await Supplier.create([{
+            organizationId, name,
+            phone: phone || null,
+            address: address || null,
+            openingBalance: opening,
+            currentBalance: opening,
+        }], { session });
+        if (opening > 0) {
+            await SupplierLedger.create([{
+                organizationId, supplierId: supplier._id, branchId: null,
+                type: "opening", amount: opening, balanceAfter: opening,
+                refType: null, refId: null, note: "Opening balance", createdBy: userId,
+            }], { session });
+        }
+        return supplier;
+    });
+}
+
+/**
+ * Stock bought from a supplier (called inside the stock-in transaction).
+ * Balance goes up by value − paidAmount, with a "purchase" entry for the full
+ * value and a "payment" entry for paidAmount when it is > 0.
+ */
+export async function recordPurchase({ organizationId, supplierId, branchId, value, paidAmount = 0, refType, refId, note, userId, session }) {
+    const amount = round2(value);
+    const paid = round2(paidAmount);
+    if (paid < 0 || paid > amount) {
+        throw new AppError(400, `paidAmount must be between 0 and the stock value (${amount})`);
+    }
+    const finalBalance = await incrementSupplierBalance(supplierId, organizationId, round2(amount - paid), session, { isActive: true });
+    if (finalBalance === null) throw new AppError(400, "Supplier not found or inactive");
+    const before = round2(finalBalance - (amount - paid));
+
+    const entries = [{
+        organizationId, supplierId, branchId,
+        type: "purchase", amount, balanceAfter: round2(before + amount),
+        refType, refId, note: note || null, createdBy: userId,
+    }];
+    if (paid > 0) {
+        entries.push({
+            organizationId, supplierId, branchId,
+            type: "payment", amount: paid, balanceAfter: finalBalance,
+            refType, refId, note: "Paid at stock in", createdBy: userId,
+        });
+    }
+    await SupplierLedger.create(entries, { session, ordered: true });
+    return { balance: finalBalance };
+}
+
+/**
+ * Pay a supplier. Can't pay more than owed unless allowAdvance (the check and
+ * the decrement are one atomic update). Idempotency-Key supported.
+ * Returns { entry, currentBalance, replayed }.
+ */
+export async function paySupplier(input) {
+    const { organizationId, idempotencyKey } = input;
+
+    const replay = async () => {
+        const entry = await SupplierLedger.findOne({ organizationId, clientRequestId: idempotencyKey });
+        if (!entry) return null;
+        const supplier = await Supplier.findById(entry.supplierId).lean();
+        return { entry, currentBalance: round2(supplier?.currentBalance ?? entry.balanceAfter), replayed: true };
+    };
+
+    if (idempotencyKey) {
+        const existing = await replay();
+        if (existing) return existing;
+    }
+
+    try {
+        const result = await runInTransaction((session) => paySupplierInSession(input, session));
+        return { ...result, replayed: false };
+    } catch (err) {
+        // A parallel request with the same key won the race. Our transaction
+        // then fails either on the unique key or, after the driver retried it,
+        // on the balance check (the winner already took the balance down):
+        // either way, return the winner's payment.
+        if (idempotencyKey) {
+            const existing = await replay();
+            if (existing) return existing;
+        }
+        throw err;
+    }
+}
+
+async function paySupplierInSession(input, session) {
+    const { organizationId, userId, supplierId, branchId, amount, note, allowAdvance = false, idempotencyKey } = input;
+    const payment = round2(amount);
+
+    const branch = await Branch.findOne({ _id: branchId, organizationId }).session(session).lean();
+    if (!branch) throw new AppError(400, "Branch not found");
+
+    const supplier = await Supplier.findOne({ _id: supplierId, organizationId }).session(session).lean();
+    if (!supplier) throw new AppError(404, "Supplier not found");
+
+    const guard = allowAdvance ? {} : { currentBalance: { $gte: payment - 0.001 } };
+    const newBalance = await incrementSupplierBalance(supplierId, organizationId, -payment, session, guard);
+    if (newBalance === null) {
+        const fresh = await Supplier.findById(supplierId).session(session).lean();
+        throw new AppError(
+            400,
+            `Payment exceeds what you owe this supplier (balance: ${round2(fresh?.currentBalance).toFixed(2)}). Send allowAdvance: true to pay in advance.`
+        );
+    }
+
+    const [entry] = await SupplierLedger.create([{
+        organizationId, supplierId, branchId,
+        type: "payment", amount: payment, balanceAfter: newBalance,
+        refType: null, refId: null,
+        note: note || null,
+        createdBy: userId,
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+    }], { session });
+
+    return { entry, currentBalance: newBalance };
+}
+
+/** Total owed to suppliers right now (positive balances; advances are not netted off). */
+export async function owedToSuppliers(organizationId) {
+    const [row] = await Supplier.aggregate([
+        { $match: { organizationId, currentBalance: { $gt: 0 } } },
+        { $group: { _id: null, total: { $sum: "$currentBalance" } } },
+    ]);
+    return round2(row?.total ?? 0);
+}
+
+/**
+ * Suppliers with a balance (≠ 0), largest first. Deactivated suppliers are
+ * included (the debt is still there). Advances show as negative balances at
+ * the end and are not part of totalOwed.
+ * organizationId must be an ObjectId (aggregate).
+ */
+export async function supplierDues(organizationId) {
+    const suppliers = await Supplier.find({ organizationId, currentBalance: { $ne: 0 } })
+        .select("name phone isActive currentBalance").sort({ currentBalance: -1, name: 1 }).lean();
+    const lastRows = suppliers.length
+        ? await SupplierLedger.aggregate([
+            { $match: { organizationId, supplierId: { $in: suppliers.map((x) => x._id) }, type: { $in: ["purchase", "payment"] } } },
+            { $group: { _id: { s: "$supplierId", t: "$type" }, last: { $max: "$createdAt" } } },
+        ])
+        : [];
+    const last = new Map(lastRows.map((r) => [`${r._id.s}|${r._id.t}`, r.last]));
+    const rows = suppliers.map((x) => ({
+        supplierId: String(x._id),
+        name: x.name,
+        phone: x.phone ?? null,
+        isActive: x.isActive,
+        balance: round2(x.currentBalance),
+        lastPurchaseAt: last.get(`${x._id}|purchase`) ?? null,
+        lastPaymentAt: last.get(`${x._id}|payment`) ?? null,
+    }));
+    return {
+        supplierCount: rows.filter((r) => r.balance > 0).length,
+        totalOwed: round2(rows.filter((r) => r.balance > 0).reduce((t, r) => t + r.balance, 0)),
+        totalAdvance: round2(-rows.filter((r) => r.balance < 0).reduce((t, r) => t + r.balance, 0)),
+        suppliers: rows,
+    };
+}

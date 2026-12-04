@@ -3,20 +3,34 @@ import StockMovement from "../Schemas/stockMovement.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
-import { AppError, runInTransaction } from "../utils/transaction.js";
+import Supplier from "../Schemas/supplier.js";
+import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { recordPurchase } from "./supplierService.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
  * stock total and writes the movement record, all in one transaction.
  * The total is updated with $inc, so two purchases saved at the same moment
  * both count.
+ *
+ * Optional supplierId (+ paidAmount, 0..quantity × cost): in the same
+ * transaction the supplier's balance goes up by value − paidAmount, with a
+ * "purchase" ledger entry (and a "payment" entry when paidAmount > 0). The
+ * batch and the movement keep the supplierId. Any failure rolls back all of it.
  */
 export async function addStock(input) {
     return runInTransaction((session) => addStockInSession(input, session));
 }
 
 async function addStockInSession(input, session) {
-    const { organizationId, userId, itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note } = input;
+    const {
+        organizationId, userId, itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note,
+        supplierId = null, paidAmount,
+    } = input;
+
+    if (paidAmount !== undefined && paidAmount !== null && !supplierId) {
+        throw new AppError(400, "paidAmount needs a supplierId");
+    }
 
     const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session);
     if (!item) throw new AppError(400, "Invalid item");
@@ -25,6 +39,16 @@ async function addStockInSession(input, session) {
     if (!branch) throw new AppError(400, "Invalid branch");
 
     const batchCost = costPrice !== undefined ? Number(costPrice) : item.costPrice;
+
+    let supplier = null;
+    if (supplierId) {
+        supplier = await Supplier.findOne({ _id: supplierId, organizationId, isActive: true }).session(session).lean();
+        if (!supplier) throw new AppError(400, "Supplier not found or inactive");
+        const value = round2(quantity * batchCost);
+        if ((paidAmount ?? 0) > value) {
+            throw new AppError(400, `paidAmount cannot be more than the stock value (${value})`);
+        }
+    }
     const batchCode = batchNumber && batchNumber.trim()
         ? batchNumber.trim().toUpperCase()
         : `BATCH-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
@@ -37,6 +61,7 @@ async function addStockInSession(input, session) {
         remainingQuantity: quantity,
         status: "active",
         note: note || null,
+        supplierId: supplier?._id ?? null,
         createdBy: userId,
     }], { session });
 
@@ -52,6 +77,22 @@ async function addStockInSession(input, session) {
         await item.save({ session });
     }
 
+    let supplierBalance = null;
+    if (supplier) {
+        ({ balance: supplierBalance } = await recordPurchase({
+            organizationId,
+            supplierId: supplier._id,
+            branchId,
+            value: quantity * batchCost,
+            paidAmount: paidAmount ?? 0,
+            refType: "StockBatch",
+            refId: batch._id,
+            note: note || `Stock in: ${quantity} × ${item.name} @ ${batchCost}`,
+            userId,
+            session,
+        }));
+    }
+
     const [movement] = await StockMovement.create([{
         organizationId, branchId, itemId,
         type: "purchase",
@@ -62,8 +103,12 @@ async function addStockInSession(input, session) {
         batchId: batch._id,
         costPrice: batchCost,
         note: note || null,
+        supplierId: supplier?._id ?? null,
         createdBy: userId,
     }], { session });
 
-    return { stock, batch, movement };
+    return {
+        stock, batch, movement,
+        ...(supplier ? { supplier: { id: supplier._id, name: supplier.name, currentBalance: supplierBalance } } : {}),
+    };
 }

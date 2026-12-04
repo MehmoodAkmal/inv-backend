@@ -7,7 +7,8 @@ import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
-import { getIdempotencyKey, sendError } from "../utils/transaction.js";
+import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -25,6 +26,10 @@ const createSaleSchema = joi.object({
     amountPaid: joi.number().min(0).required(),
     discount:   joi.number().min(0).default(0),
     note:       joi.string().max(500).optional().allow("", null),
+    // Offline Counter sales (see services/saleService.js): Idempotency-Key
+    // header required; soldAt = when the sale really happened.
+    offline:    joi.boolean().default(false),
+    soldAt:     joi.date().iso().optional().allow(null),
 });
 
 const getSalesQuerySchema = joi.object({
@@ -70,6 +75,8 @@ export const createSale = async (req, res) => {
             discount:       value.discount || 0,
             note:           value.note,
             idempotencyKey: getIdempotencyKey(req),
+            offline:        value.offline,
+            soldAt:         value.soldAt || null,
         });
 
         return res.status(replayed ? 200 : 201).json({
@@ -161,5 +168,91 @@ export const getSaleById = async (req, res) => {
     } catch (err) {
         console.error("getSaleById error:", err);
         return fail(res, 500, "An unexpected error occurred");
+    }
+};
+
+// ── 4. Review queue (offline sales that sold more than the branch had) ─────
+const reviewListSchema = joi.object({
+    branchId: objectId().optional(),
+    status:   joi.string().valid("pending", "reviewed", "all").default("pending"),
+    page:     joi.any().optional(),
+    limit:    joi.any().optional(),
+});
+
+const reviewSchema = joi.object({
+    resolution: joi.string().valid(...saleService.REVIEW_RESOLUTIONS).required(),
+    note:       joi.string().max(500).optional().allow("", null),
+});
+
+// GET /sales/review — owner (any branch, optional branchId) or managers (own branch)
+export const getSalesForReview = async (req, res) => {
+    try {
+        const { error, value } = reviewListSchema.validate(req.query);
+        if (error) return fail(res, 400, error.message);
+        const { organizationId, role } = req.user;
+
+        const filter = { organizationId, needsReview: true };
+        if (role === "admin") {
+            if (value.branchId) filter.branchId = value.branchId;
+        } else {
+            if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
+            filter.branchId = req.allowedBranchId;
+        }
+        if (value.status === "pending") filter.reviewStatus = "pending";
+        else if (value.status === "reviewed") filter.reviewStatus = { $in: saleService.REVIEW_RESOLUTIONS };
+
+        const { page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 50, maxLimit: 200, paginateByDefault: true });
+        const [sales, total] = await Promise.all([
+            Sale.find(filter)
+                .populate("branchId", "name")
+                .populate("createdBy", "firstName lastName")
+                .populate("reviewedBy", "firstName lastName")
+                .populate("customerId", "name phone")
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            Sale.countDocuments(filter),
+        ]);
+
+        const data = sales.map((s) => ({
+            ...s,
+            shortLines: s.items
+                .filter((l) => l.shortQuantity > 0)
+                .map((l) => ({ itemId: l.itemId, itemName: l.itemName, quantity: l.quantity, shortQuantity: l.shortQuantity })),
+        }));
+
+        return res.status(200).json({
+            success: true,
+            message: "Sales needing review fetched",
+            data,
+            pagination: formatPagination(total, page, limit),
+        });
+    } catch (err) {
+        return sendError(res, err, "getSalesForReview");
+    }
+};
+
+// POST /sales/:id/review { resolution: "stock_corrected" | "accepted", note }
+export const reviewSale = async (req, res) => {
+    try {
+        const { error, value } = reviewSchema.validate(req.body ?? {});
+        if (error) return fail(res, 400, error.message);
+        if (!/^[a-f0-9]{24}$/i.test(req.params.id)) throw new AppError(404, "Sale not found");
+
+        const { organizationId, role, id: userId } = req.user;
+        let allowedBranchId = null;
+        if (role !== "admin") {
+            if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
+            allowedBranchId = req.allowedBranchId;
+        }
+
+        const sale = await saleService.reviewSale({
+            organizationId, saleId: req.params.id, allowedBranchId, userId,
+            resolution: value.resolution, note: value.note,
+        });
+        return res.status(200).json({ success: true, message: "Sale review recorded", data: sale });
+    } catch (err) {
+        return sendError(res, err, "reviewSale");
     }
 };

@@ -42,6 +42,11 @@ const stockBatchSchema = new mongoose.Schema({
         enum: ["active", "depleted"],
         default: "active",
     },
+    supplierId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Supplier",
+        default: null, // stock in (purchase) from a supplier
+    },
     note: {
         type: String,
         trim: true,

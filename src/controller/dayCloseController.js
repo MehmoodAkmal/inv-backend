@@ -1,0 +1,85 @@
+import joi from "joi";
+import { AppError, sendError } from "../utils/transaction.js";
+import { objectId, resolveBranch } from "../utils/controllerHelpers.js";
+import { todayLocal } from "../utils/period.js";
+import * as dayClose from "../services/dayCloseService.js";
+
+const dateString = () => joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/)
+    .messages({ "string.pattern.base": "{#label} must be a date in YYYY-MM-DD format" });
+
+const expectedSchema = joi.object({
+    branchId: objectId().optional(),
+    date:     dateString().optional(),
+});
+
+const closeSchema = joi.object({
+    branchId:    objectId().optional(),
+    date:        dateString().optional(),
+    countedCash: joi.number().min(0).required(),
+    note:        joi.string().max(500).optional().allow("", null),
+});
+
+const listSchema = joi.object({
+    branchId: objectId().optional(),
+    month:    joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).optional()
+        .messages({ "string.pattern.base": "month must be in YYYY-MM format" }),
+});
+
+// GET /day-close/expected?branchId&date
+export const getExpectedCash = async (req, res) => {
+    try {
+        const { error, value } = expectedSchema.validate(req.query);
+        if (error) throw new AppError(400, error.message);
+        const organizationId = req.user.organizationId;
+        const branchId = resolveBranch(req, value.branchId, "see the cash of");
+        await dayClose.requireBranch(organizationId, branchId);
+        const date = dayClose.resolveDay(value.date);
+        const data = await dayClose.expectedCash({ organizationId, branchId, date });
+        return res.status(200).json({ success: true, message: "Expected cash calculated", data });
+    } catch (err) {
+        return sendError(res, err, "getExpectedCash");
+    }
+};
+
+// POST /day-close { branchId, date, countedCash, note }
+export const postDayClose = async (req, res) => {
+    try {
+        const { error, value } = closeSchema.validate(req.body ?? {});
+        if (error) throw new AppError(400, error.message);
+        const branchId = resolveBranch(req, value.branchId, "close the day of");
+        const date = dayClose.resolveDay(value.date);
+        const data = await dayClose.closeDay({
+            organizationId: req.user.organizationId,
+            branchId, date,
+            countedCash: value.countedCash,
+            note: value.note,
+            userId: req.user.id,
+        });
+        return res.status(201).json({ success: true, message: `Day ${date} closed`, data });
+    } catch (err) {
+        return sendError(res, err, "postDayClose");
+    }
+};
+
+// GET /day-close?branchId&month=YYYY-MM
+export const getDayCloses = async (req, res) => {
+    try {
+        const { error, value } = listSchema.validate(req.query);
+        if (error) throw new AppError(400, error.message);
+        const organizationId = req.user.organizationId;
+        let branchId = null;
+        if (req.user.role === "admin") {
+            if (value.branchId) {
+                await dayClose.requireBranch(organizationId, value.branchId);
+                branchId = value.branchId;
+            }
+        } else {
+            branchId = resolveBranch(req, value.branchId, "see the day closes of");
+        }
+        const month = value.month || todayLocal().slice(0, 7);
+        const data = await dayClose.listMonth({ organizationId, branchId, month });
+        return res.status(200).json({ success: true, message: "Day closes fetched", data });
+    } catch (err) {
+        return sendError(res, err, "getDayCloses");
+    }
+};

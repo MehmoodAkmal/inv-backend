@@ -19,6 +19,10 @@ const addStockSchema = joi.object({
     sellingPrice: joi.number().min(0).optional(),
     batchNumber:  joi.string().trim().max(50).optional().allow(""),
     note:         joi.string().max(500).optional().allow(""),
+    // Stock bought from a supplier: balance owed goes up by
+    // quantity × costPrice − paidAmount (services/stockService.js).
+    supplierId:   objectId().optional().allow(null, ""),
+    paidAmount:   joi.number().min(0).optional(),
 });
 
 const movementQuerySchema = joi.object({
@@ -47,7 +51,7 @@ export const addStock = async (req, res) => {
             }
         }
 
-        const data = await stockService.addStock({ ...value, organizationId, userId });
+        const data = await stockService.addStock({ ...value, supplierId: value.supplierId || null, organizationId, userId });
 
         return res.status(201).json({
             success: true,

@@ -5,8 +5,14 @@ import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import StockMovement from "../Schemas/stockMovement.js";
+import MonthClose from "../Schemas/monthClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
-import { removeStockFIFO } from "./inventoryCore.js";
+import { localDateString } from "../utils/period.js";
+import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
+
+/** How far an offline sale's soldAt may be from the server clock. */
+export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
+export const SOLD_AT_MAX_PAST_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Record a sale. Everything (stock, batches, movements, sale, customer
@@ -17,19 +23,31 @@ import { removeStockFIFO } from "./inventoryCore.js";
  * already used and the original sale is returned instead of selling twice.
  */
 export async function createSale(input) {
-    const { organizationId, idempotencyKey } = input;
+    const { organizationId, idempotencyKey, offline = false, soldAt = null } = input;
+
+    if (offline && !idempotencyKey) {
+        throw new AppError(400, "Offline sales require an Idempotency-Key header");
+    }
+    if (soldAt && !offline) {
+        throw new AppError(400, "soldAt is only accepted for offline sales (offline: true)");
+    }
 
     if (idempotencyKey) {
         const existing = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey });
         if (existing) return { sale: existing, replayed: true };
     }
 
+    // Checked after the replay lookup: a retry of an old offline sale must
+    // still return the original even when its soldAt is now out of range.
+    const timing = offline ? await offlineTiming(organizationId, soldAt) : null;
+
     try {
-        const sale = await runInTransaction((session) => createSaleInSession(input, session));
+        const sale = await runInTransaction((session) => createSaleInSession({ ...input, timing }, session));
         return { sale, replayed: false };
     } catch (err) {
-        // A parallel request with the same key won the race.
-        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
+        // A parallel request with the same key won the race (our transaction
+        // failed on the unique key, or on stock after the driver retried it).
+        if (idempotencyKey) {
             const existing = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey });
             if (existing) return { sale: existing, replayed: true };
         }
@@ -37,11 +55,47 @@ export async function createSale(input) {
     }
 }
 
+/**
+ * When an offline sale is recorded.
+ *  - soldAt (when the sale really happened) must be within 5 minutes ahead
+ *    of and 7 days before the server clock, else 400;
+ *  - it becomes createdAt of the sale and of its movements and ledger
+ *    entries, unless its business-local month is closed (MonthClose): then the
+ *    sale is recorded at server time and soldAt is kept in soldAtOriginal.
+ * Returns { createdAt (Date|null = server time), soldAtOriginal, offlineNote, syncedAt }.
+ */
+async function offlineTiming(organizationId, soldAt, now = new Date()) {
+    const timing = { createdAt: null, soldAtOriginal: null, offlineNote: null, syncedAt: now };
+    if (!soldAt) return timing;
+
+    const when = new Date(soldAt);
+    if (Number.isNaN(when.getTime())) throw new AppError(400, "soldAt must be a valid date");
+    if (when.getTime() - now.getTime() > SOLD_AT_MAX_FUTURE_MS) {
+        throw new AppError(400, "soldAt cannot be more than 5 minutes in the future");
+    }
+    if (now.getTime() - when.getTime() > SOLD_AT_MAX_PAST_MS) {
+        throw new AppError(400, "soldAt cannot be more than 7 days in the past");
+    }
+
+    const monthKey = localDateString(when).slice(0, 7);
+    const closed = await MonthClose.exists({ organizationId, monthKey, branchId: null });
+    if (closed) {
+        timing.soldAtOriginal = when;
+        timing.offlineNote = `Sold offline at ${when.toISOString()}, inside closed month ${monthKey}; recorded at sync time instead`;
+        return timing;
+    }
+    timing.createdAt = when;
+    return timing;
+}
+
 async function createSaleInSession(input, session) {
     const {
         organizationId, userId, branchId, paymentType, customerId,
         items, amountPaid, discount = 0, note, idempotencyKey,
+        offline = false, timing = null,
     } = input;
+    // Offline: the effective time of every record (null = now, set by Mongoose).
+    const at = timing?.createdAt ? { createdAt: timing.createdAt } : {};
 
     if (paymentType === "credit" && !customerId) {
         throw new AppError(400, "Credit sales require a customer");
@@ -53,7 +107,10 @@ async function createSaleInSession(input, session) {
 
     // ── Items ──────────────────────────────────────────────────────────────
     const requestedIds = items.map((l) => l.itemId.toString());
-    const itemDocs = await Item.find({ _id: { $in: requestedIds }, organizationId, isActive: true })
+    // An offline sale already happened at the counter: an item or customer
+    // deactivated since the Counter last synced is still accepted.
+    const activeOnly = offline ? {} : { isActive: true };
+    const itemDocs = await Item.find({ _id: { $in: requestedIds }, organizationId, ...activeOnly })
         .session(session).lean();
     const itemMap = new Map(itemDocs.map((i) => [i._id.toString(), i]));
     const missing = requestedIds.find((id) => !itemMap.has(id));
@@ -61,7 +118,7 @@ async function createSaleInSession(input, session) {
 
     // ── Customer ───────────────────────────────────────────────────────────
     if (customerId) {
-        const customer = await Customer.findOne({ _id: customerId, organizationId, isActive: true })
+        const customer = await Customer.findOne({ _id: customerId, organizationId, ...activeOnly })
             .session(session).lean();
         if (!customer) {
             throw new AppError(400, "Customer not found or does not belong to your organization");
@@ -83,17 +140,22 @@ async function createSaleInSession(input, session) {
     const saleItems = [];
     const movements = [];
 
+    let anyShort = false;
+
     for (const line of items) {
         const item = itemMap.get(line.itemId.toString());
         const qty = line.quantity;
 
-        // ── Take stock only if enough is left (atomic, no oversell), ─────
-        // ── then allocate from batches oldest first (FIFO) ───────────────
-        const taken = await removeStockFIFO({
-            organizationId, branchId, item, qty, userId, session,
-        });
-        const batchAllocations = taken.allocations;
-        const lineCost = taken.totalCost;
+        // Online: take stock only if enough is left (atomic, no oversell).
+        // Offline: take what the branch has (never below zero); the rest is
+        // "short", costed at the item's cost price, and the sale is flagged.
+        // Either way batches are consumed oldest first (FIFO).
+        const taken = offline
+            ? await removeAvailableStockFIFO({ organizationId, branchId, item, qty, userId, session })
+            : { ...(await removeStockFIFO({ organizationId, branchId, item, qty, userId, session })), taken: qty, short: 0 };
+        const shortQty = taken.short;
+        if (shortQty > 0) anyShort = true;
+        const lineCost = taken.totalCost + shortQty * item.costPrice;
 
         saleItems.push({
             itemId: item._id,
@@ -102,20 +164,24 @@ async function createSaleInSession(input, session) {
             sellingPrice: line.sellingPrice,
             costPriceAtSale: round2(lineCost / qty),
             lineTotal: round2(qty * line.sellingPrice),
-            batchAllocations,
+            batchAllocations: taken.allocations,
+            ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
         });
 
-        movements.push({
-            organizationId, branchId,
-            itemId: item._id,
-            type: "sale",
-            quantity: qty,
-            previousQuantity: taken.previousQuantity,
-            newQuantity: taken.newQuantity,
-            refId: saleId,
-            note: note || null,
-            createdBy: userId,
-        });
+        if (taken.taken > 0) {
+            movements.push({
+                organizationId, branchId,
+                itemId: item._id,
+                type: "sale",
+                quantity: taken.taken,
+                previousQuantity: taken.previousQuantity,
+                newQuantity: taken.newQuantity,
+                refId: saleId,
+                note: note || null,
+                createdBy: userId,
+                ...at,
+            });
+        }
     }
 
     const balanceDue = round2(totalAmount - paid);
@@ -134,9 +200,17 @@ async function createSaleInSession(input, session) {
         createdBy: userId,
         note: note || null,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(offline ? {
+            offline: true,
+            syncedAt: timing?.syncedAt ?? new Date(),
+            soldAtOriginal: timing?.soldAtOriginal ?? null,
+            offlineNote: timing?.offlineNote ?? null,
+        } : {}),
+        ...(anyShort ? { needsReview: true, reviewStatus: "pending" } : {}),
+        ...at,
     }], { session });
 
-    await StockMovement.create(movements, { session, ordered: true });
+    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
 
     // ── Customer ledger (credit sales) ─────────────────────────────────────
     if (paymentType === "credit") {
@@ -151,6 +225,7 @@ async function createSaleInSession(input, session) {
             referenceSaleId: saleId,
             note: note || null,
             createdBy: userId,
+            ...at,
         }];
         if (paid > 0) {
             entries.push({
@@ -160,7 +235,9 @@ async function createSaleInSession(input, session) {
                 balanceAfter: finalBalance,
                 referenceSaleId: saleId,
                 note: "Partial payment at time of sale",
+                atSale: true,
                 createdBy: userId,
+                ...at,
             });
         }
         await LedgerEntry.create(entries, { session, ordered: true });
@@ -186,4 +263,30 @@ export async function incrementBalance(customerId, organizationId, delta, sessio
         await Customer.updateOne({ _id: customerId }, { $set: { currentBalance: rounded } }, { session });
     }
     return rounded;
+}
+
+// ── Review of offline sales that sold more than the branch had ─────────────
+
+export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted"];
+
+/**
+ * Record the review decision on a sale flagged needsReview. Only a pending
+ * sale can be reviewed (atomic: two reviewers can't both decide). Nothing is
+ * adjusted automatically: "stock_corrected" says someone fixed the stock
+ * (e.g. a stock adjustment or count), "accepted" says the shortage is accepted.
+ */
+export async function reviewSale({ organizationId, saleId, allowedBranchId, userId, resolution, note }) {
+    const filter = { _id: saleId, organizationId, needsReview: true };
+    if (allowedBranchId) filter.branchId = allowedBranchId;
+
+    const updated = await Sale.findOneAndUpdate(
+        { ...filter, reviewStatus: "pending" },
+        { $set: { reviewStatus: resolution, reviewedBy: userId, reviewedAt: new Date(), reviewNote: note || null } },
+        { returnDocument: "after" }
+    );
+    if (updated) return updated;
+
+    const existing = await Sale.findOne(filter).select("reviewStatus").lean();
+    if (!existing) throw new AppError(404, "Sale not found or does not need review");
+    throw new AppError(409, `This sale was already reviewed (${existing.reviewStatus})`);
 }

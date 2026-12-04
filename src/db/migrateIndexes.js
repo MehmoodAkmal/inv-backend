@@ -25,9 +25,17 @@ import StockAdjustment from "../Schemas/stockAdjustment.js";
 import StockCount from "../Schemas/stockCount.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import MonthClose from "../Schemas/monthClose.js";
+import StockBatch from "../Schemas/stockBatch.js";
+import StockMovement from "../Schemas/stockMovement.js";
+import DayClose from "../Schemas/dayClose.js";
+import Supplier from "../Schemas/supplier.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
 
 await mongoose.connect(process.env.MONGODB_URI);
-for (const model of [Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose]) {
+for (const model of [
+    Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose,
+    StockBatch, StockMovement, DayClose, Supplier, SupplierLedger,
+]) {
     const dropped = await model.syncIndexes();
     console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
 }

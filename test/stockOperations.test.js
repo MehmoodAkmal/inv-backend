@@ -6,6 +6,7 @@ import mongoose from "mongoose";
 import {
     startApp, stopApp, seedOrg, createItem, stockIn, cashSale, addBranch, staffUser,
 } from "./helpers.js";
+import { todayLocal } from "../src/utils/period.js";
 
 before(async () => { await startApp(); });
 after(async () => { await stopApp(); });
@@ -604,7 +605,9 @@ describe("reports subtract returns", () => {
         assert.equal(dash.body.data.today.cashSales, 450);
         assert.equal(dash.body.data.today.returns.amount, 150);
         assert.equal(dash.body.data.thisMonth.totalAmount, 450);
-        assert.equal(dash.body.data.trend7Days.find((d) => d.date === today)?.total, 450);
+        // The dashboard cuts days in the business time zone (Phase 5A); the
+        // other endpoints here still use UTC days.
+        assert.equal(dash.body.data.trend7Days.find((d) => d.date === todayLocal())?.total, 450);
 
         const cmp = await ctx.api.get(`/reports/branch-comparison?startDate=${today}&endDate=${today}`);
         assert.equal(cmp.status, 200);

@@ -1,5 +1,5 @@
 import express from "express";
-import { createSale, getSales, getSaleById } from "../controller/saleController.js";
+import { createSale, getSales, getSaleById, getSalesForReview, reviewSale } from "../controller/saleController.js";
 import { createSaleReturn, getSaleReturns } from "../controller/returnController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -9,6 +9,12 @@ import { checkPermission } from "../middleware/checkPermission.js";
 const saleRouter = express.Router();
 
 // POST /api/v1/sales — admin, manager, cashier
+// Offline Counter sales add { offline: true, soldAt? } and must send an
+// Idempotency-Key header. soldAt: ≤ 5 min ahead, ≤ 7 days back (else 400);
+// becomes createdAt (or server time + soldAtOriginal when its month is
+// closed). Offline sales are never refused for stock: what the branch lacks
+// is recorded as items[].shortQuantity and the sale gets needsReview: true,
+// reviewStatus "pending". Online sales still get 400 when stock is short.
 saleRouter.post(
     "/sales",
     authentication,
@@ -26,6 +32,30 @@ saleRouter.get(
     checkPermission("sales", "view"),
     branchScope,
     getSales
+);
+
+// GET /api/v1/sales/review — offline sales that sold more than the branch had
+// (items[].shortQuantity > 0). Query: status pending (default) | reviewed | all,
+// branchId (owner only), page, limit. Owner, or staff with sales.review (own branch).
+// Must be declared before /sales/:id.
+saleRouter.get(
+    "/sales/review",
+    authentication,
+    authorization("admin", "manager", "cashier"),
+    checkPermission("sales", "review"),
+    branchScope,
+    getSalesForReview
+);
+
+// POST /api/v1/sales/:id/review { resolution: "stock_corrected" | "accepted", note }
+// Records who decided and when; does not adjust stock. 409 if already reviewed.
+saleRouter.post(
+    "/sales/:id/review",
+    authentication,
+    authorization("admin", "manager", "cashier"),
+    checkPermission("sales", "review"),
+    branchScope,
+    reviewSale
 );
 
 // GET /api/v1/sales/:id — admin, manager, cashier

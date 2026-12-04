@@ -31,7 +31,10 @@ export async function recordPayment(input) {
         const result = await runInTransaction((session) => recordPaymentInSession(input, session));
         return { ...result, replayed: false };
     } catch (err) {
-        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
+        // Whatever the failure, a request with a key may have lost a race to an
+        // identical one (the loser can fail the balance check before reaching
+        // the duplicate key), so answer with the original when it exists.
+        if (idempotencyKey) {
             const existing = await replay();
             if (existing) return existing;
         }

@@ -1,0 +1,192 @@
+import joi from "joi";
+import Supplier from "../Schemas/supplier.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
+import { AppError, getIdempotencyKey, sendError, round2 } from "../utils/transaction.js";
+import { objectId, assertId, resolveBranch } from "../utils/controllerHelpers.js";
+import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import * as supplierService from "../services/supplierService.js";
+
+const createSchema = joi.object({
+    name:           joi.string().trim().min(1).max(120).required(),
+    phone:          joi.string().trim().max(30).optional().allow("", null),
+    address:        joi.string().trim().max(300).optional().allow("", null),
+    openingBalance: joi.number().min(0).default(0),
+});
+
+// Balances are never edited directly (only purchases and payments move them).
+const updateSchema = joi.object({
+    name:    joi.string().trim().min(1).max(120),
+    phone:   joi.string().trim().max(30).allow("", null),
+    address: joi.string().trim().max(300).allow("", null),
+}).min(1);
+
+const paymentSchema = joi.object({
+    amount:       joi.number().min(0.01).required(),
+    branchId:     objectId().optional(),
+    note:         joi.string().max(500).optional().allow("", null),
+    allowAdvance: joi.boolean().default(false),
+});
+
+const listSchema = joi.object({
+    search:          joi.string().trim().max(100).optional().allow(""),
+    includeInactive: joi.string().valid("true", "false").optional(),
+    page:            joi.any().optional(),
+    limit:           joi.any().optional(),
+    paginate:        joi.any().optional(),
+    all:             joi.any().optional(),
+});
+
+const shape = (s) => ({
+    ...s,
+    currentBalance: round2(s.currentBalance),
+});
+
+async function findSupplier(organizationId, id) {
+    assertId(id, "Supplier");
+    const supplier = await Supplier.findOne({ _id: id, organizationId }).lean();
+    if (!supplier) throw new AppError(404, "Supplier not found");
+    return supplier;
+}
+
+// POST /suppliers
+export const createSupplier = async (req, res) => {
+    try {
+        const { error, value } = createSchema.validate(req.body ?? {});
+        if (error) throw new AppError(400, error.message);
+        const supplier = await supplierService.createSupplier({
+            organizationId: req.user.organizationId,
+            userId: req.user.id,
+            ...value,
+        });
+        return res.status(201).json({ success: true, message: "Supplier created", data: supplier });
+    } catch (err) {
+        return sendError(res, err, "createSupplier");
+    }
+};
+
+// GET /suppliers
+export const getSuppliers = async (req, res) => {
+    try {
+        const { error, value } = listSchema.validate(req.query);
+        if (error) throw new AppError(400, error.message);
+        const filter = { organizationId: req.user.organizationId };
+        if (value.includeInactive !== "true") filter.isActive = true;
+        if (value.search) {
+            const escaped = value.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            filter.$or = [{ name: new RegExp(escaped, "i") }, { phone: new RegExp(escaped, "i") }];
+        }
+
+        const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
+        const query = Supplier.find(filter).sort({ name: 1 });
+        if (isPaginated) {
+            const [rows, total] = await Promise.all([
+                query.skip(skip).limit(limit).lean(),
+                Supplier.countDocuments(filter),
+            ]);
+            return res.status(200).json({
+                success: true, message: "Suppliers fetched",
+                data: rows.map(shape), pagination: formatPagination(total, page, limit),
+            });
+        }
+        const rows = await query.lean();
+        return res.status(200).json({ success: true, message: "Suppliers fetched", data: rows.map(shape) });
+    } catch (err) {
+        return sendError(res, err, "getSuppliers");
+    }
+};
+
+// GET /suppliers/:id
+export const getSupplier = async (req, res) => {
+    try {
+        const supplier = await findSupplier(req.user.organizationId, req.params.id);
+        return res.status(200).json({ success: true, message: "Supplier fetched", data: shape(supplier) });
+    } catch (err) {
+        return sendError(res, err, "getSupplier");
+    }
+};
+
+// PUT /suppliers/:id
+export const updateSupplier = async (req, res) => {
+    try {
+        const { error, value } = updateSchema.validate(req.body ?? {});
+        if (error) throw new AppError(400, error.message);
+        await findSupplier(req.user.organizationId, req.params.id);
+        const set = { ...value };
+        for (const k of ["phone", "address"]) if (k in set && !set[k]) set[k] = null;
+        const updated = await Supplier.findOneAndUpdate(
+            { _id: req.params.id, organizationId: req.user.organizationId },
+            { $set: set },
+            { returnDocument: "after", runValidators: true }
+        ).lean();
+        return res.status(200).json({ success: true, message: "Supplier updated", data: shape(updated) });
+    } catch (err) {
+        return sendError(res, err, "updateSupplier");
+    }
+};
+
+// DELETE /suppliers/:id — deactivate (soft). The balance and ledger stay.
+export const deactivateSupplier = async (req, res) => {
+    try {
+        const supplier = await findSupplier(req.user.organizationId, req.params.id);
+        if (!supplier.isActive) throw new AppError(400, "Supplier is already inactive");
+        await Supplier.updateOne({ _id: supplier._id }, { $set: { isActive: false } });
+        return res.status(200).json({ success: true, message: "Supplier deactivated", data: null });
+    } catch (err) {
+        return sendError(res, err, "deactivateSupplier");
+    }
+};
+
+// GET /suppliers/:id/ledger — newest first, paginated (default 20 per page)
+export const getSupplierLedger = async (req, res) => {
+    try {
+        const supplier = await findSupplier(req.user.organizationId, req.params.id);
+        const { page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20, maxLimit: 200, paginateByDefault: true });
+        const filter = { organizationId: req.user.organizationId, supplierId: supplier._id };
+        const [entries, total] = await Promise.all([
+            SupplierLedger.find(filter)
+                .populate("branchId", "name")
+                .populate("createdBy", "firstName lastName")
+                .sort({ createdAt: -1, _id: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            SupplierLedger.countDocuments(filter),
+        ]);
+        return res.status(200).json({
+            success: true,
+            message: "Supplier ledger fetched",
+            data: { supplier: shape(supplier), entries },
+            pagination: formatPagination(total, page, limit),
+        });
+    } catch (err) {
+        return sendError(res, err, "getSupplierLedger");
+    }
+};
+
+// POST /suppliers/:id/payments { amount, branchId, note, allowAdvance }
+export const paySupplier = async (req, res) => {
+    try {
+        const { error, value } = paymentSchema.validate(req.body ?? {});
+        if (error) throw new AppError(400, error.message);
+        assertId(req.params.id, "Supplier");
+        const branchId = resolveBranch(req, value.branchId, "pay suppliers from");
+
+        const { entry, currentBalance, replayed } = await supplierService.paySupplier({
+            organizationId: req.user.organizationId,
+            userId: req.user.id,
+            supplierId: req.params.id,
+            branchId,
+            amount: value.amount,
+            note: value.note,
+            allowAdvance: value.allowAdvance,
+            idempotencyKey: getIdempotencyKey(req),
+        });
+        return res.status(replayed ? 200 : 201).json({
+            success: true,
+            message: replayed ? "Payment already recorded" : "Supplier payment recorded",
+            data: { entry, currentBalance },
+        });
+    } catch (err) {
+        return sendError(res, err, "paySupplier");
+    }
+};

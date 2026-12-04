@@ -1,0 +1,212 @@
+import mongoose from "mongoose";
+import Sale from "../Schemas/sale.js";
+import SaleReturn from "../Schemas/saleReturn.js";
+import LedgerEntry from "../Schemas/ledgerEntry.js";
+import DayClose from "../Schemas/dayClose.js";
+import Branch from "../Schemas/branch.js";
+import { AppError, round2 } from "../utils/transaction.js";
+import {
+    addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
+} from "../utils/period.js";
+
+/**
+ * Day close: count the cash drawer of one branch for one business-local day.
+ *
+ * Expected cash for branch B on local day D (D = [local midnight, next local midnight)):
+ *   cashSales            Σ Sale.amountPaid of B's sales on D — the full amount of
+ *                        cash sales plus the part paid up front on credit sales
+ *   − cashRefunds        Σ SaleReturn.cashRefund of returns recorded at B on D
+ *   + customerPaymentsCash  Σ LedgerEntry.amount, type "payment", recorded at B on D,
+ *                        EXCLUDING the up-front payment entry a credit sale writes
+ *                        (that cash is already in cashSales).
+ *
+ * Telling the two kinds of payment entry apart: credit sales now mark their
+ * up-front entry `atSale: true`. Entries written before that field existed are
+ * recognised by what the sale wrote: referenceSaleId set, note exactly
+ * "Partial payment at time of sale", and no clientRequestId (POST /payments
+ * never writes that note itself; it is only there if a user typed it).
+ * All customer payments are assumed to be cash: LedgerEntry has no payment method.
+ *
+ * Expenses are NOT subtracted: Expense has no "paid from the drawer / paid by
+ * bank" field, so cash expenses can't be told apart (expensesIncluded: false).
+ */
+
+const AT_SALE_NOTE = "Partial payment at time of sale";
+
+/** Payment entries that were NOT written by a sale (= customer payments). */
+const NOT_AT_SALE = {
+    atSale: { $ne: true },
+    $nor: [{ referenceSaleId: { $ne: null }, note: AT_SALE_NOTE, clientRequestId: { $exists: false } }],
+};
+
+function dayRange(date) {
+    const tz = businessTimeZone();
+    return { start: localMidnight(date, tz), end: localMidnight(addDays(date, 1), tz) };
+}
+
+/** Validate a "YYYY-MM-DD" date (default today, business time) that is not in the future. */
+export function resolveDay(date) {
+    const today = todayLocal();
+    const d = date || today;
+    try {
+        parseDateString(d, "date");
+    } catch (err) {
+        throw new AppError(400, err.message);
+    }
+    if (d > today) throw new AppError(400, `date cannot be after today (${today})`);
+    return d;
+}
+
+export async function requireBranch(organizationId, branchId) {
+    const branch = await Branch.findOne({ _id: branchId, organizationId }).select("name isActive").lean();
+    if (!branch) throw new AppError(400, "Branch not found in your organization");
+    return branch;
+}
+
+/** Expected cash in the drawer of `branchId` on local day `date`. */
+export async function expectedCash({ organizationId, branchId, date }) {
+    const { start, end } = dayRange(date);
+    const base = { organizationId, branchId, createdAt: { $gte: start, $lt: end } };
+
+    const [sales, returns, payments] = await Promise.all([
+        Sale.find(base).select("paymentType amountPaid").lean(),
+        SaleReturn.find(base).select("cashRefund").lean(),
+        LedgerEntry.find({ ...base, type: "payment", ...NOT_AT_SALE }).select("amount").lean(),
+    ]);
+
+    let cashSalesFull = 0;
+    let creditUpfront = 0;
+    let cashSaleCount = 0;
+    let creditSaleCount = 0;
+    for (const s of sales) {
+        if (s.paymentType === "cash") { cashSalesFull += s.amountPaid; cashSaleCount += 1; }
+        else { creditUpfront += s.amountPaid || 0; creditSaleCount += 1; }
+    }
+    const cashRefunds = round2(returns.reduce((t, r) => t + (r.cashRefund || 0), 0));
+    const customerPaymentsCash = round2(payments.reduce((t, p) => t + p.amount, 0));
+    const cashSales = round2(cashSalesFull + creditUpfront);
+
+    return {
+        branchId: String(branchId),
+        date,
+        timeZone: businessTimeZone(),
+        from: start,
+        to: end,
+        expectedCash: round2(cashSales - cashRefunds + customerPaymentsCash),
+        breakdown: { cashSales, cashRefunds, customerPaymentsCash, expensesPaidCash: null },
+        expensesIncluded: false,
+        expensesNote: "Expenses are not subtracted: an expense does not record whether it was paid from the cash drawer.",
+        detail: {
+            cashSaleCount,
+            creditSaleCount,
+            cashSalesFull: round2(cashSalesFull),
+            creditSalesUpfront: round2(creditUpfront),
+            refundCount: returns.filter((r) => r.cashRefund > 0).length,
+            customerPaymentCount: payments.length,
+        },
+    };
+}
+
+function shape(doc) {
+    const by = doc.closedBy && typeof doc.closedBy === "object" && doc.closedBy.firstName !== undefined
+        ? { id: String(doc.closedBy._id), name: `${doc.closedBy.firstName ?? ""} ${doc.closedBy.lastName ?? ""}`.trim() }
+        : doc.closedBy;
+    return {
+        id: String(doc._id),
+        branchId: String(doc.branchId?._id ?? doc.branchId),
+        branchName: doc.branchId?.name,
+        date: doc.date,
+        expectedCash: doc.expectedCash,
+        countedCash: doc.countedCash,
+        difference: doc.difference,
+        breakdown: doc.breakdown,
+        expensesIncluded: doc.expensesIncluded,
+        detail: doc.detail,
+        note: doc.note,
+        closedBy: by,
+        closedAt: doc.closedAt,
+    };
+}
+
+/** Close the drawer of `branchId` for `date`. 409 when already closed. */
+export async function closeDay({ organizationId, branchId, date, countedCash, note, userId }) {
+    const branch = await requireBranch(organizationId, branchId);
+    if (!branch.isActive) throw new AppError(400, "Branch is inactive");
+
+    if (await DayClose.exists({ organizationId, branchId, date })) {
+        throw new AppError(409, `${date} is already closed for this branch`);
+    }
+
+    const exp = await expectedCash({ organizationId, branchId, date });
+    const counted = round2(countedCash);
+    try {
+        const [doc] = await DayClose.create([{
+            organizationId, branchId, date,
+            expectedCash: exp.expectedCash,
+            countedCash: counted,
+            difference: round2(counted - exp.expectedCash),
+            breakdown: exp.breakdown,
+            expensesIncluded: false,
+            detail: exp.detail,
+            note: note || null,
+            closedBy: userId,
+            closedAt: new Date(),
+        }]);
+        return { ...shape(doc.toObject()), branchName: branch.name };
+    } catch (err) {
+        if (err?.code === 11000) throw new AppError(409, `${date} is already closed for this branch`);
+        throw err;
+    }
+}
+
+/**
+ * Closed days of a month (one branch, or every branch when branchId is null)
+ * and the past days of that month (before today) that had sales but were not
+ * closed.
+ */
+export async function listMonth({ organizationId, branchId = null, month }) {
+    const first = `${month}-01`;
+    const nextFirst = addMonthsToFirst(first, 1);
+    const today = todayLocal();
+    const tz = businessTimeZone();
+    // ObjectIds, not strings: aggregate() does not cast.
+    const toId = (v) => new mongoose.Types.ObjectId(String(v));
+    const scope = branchId
+        ? { organizationId: toId(organizationId), branchId: toId(branchId) }
+        : { organizationId: toId(organizationId) };
+
+    const closes = await DayClose.find({ ...scope, date: { $gte: first, $lt: nextFirst } })
+        .populate("branchId", "name")
+        .populate("closedBy", "firstName lastName")
+        .sort({ date: 1 })
+        .lean();
+
+    // Days with sales, before today, in this month
+    const lastPast = today < nextFirst ? today : nextFirst; // exclusive
+    let unclosedDays = [];
+    if (first < lastPast) {
+        const rows = await Sale.aggregate([
+            { $match: { ...scope, createdAt: { $gte: localMidnight(first, tz), $lt: localMidnight(lastPast, tz) } } },
+            { $group: {
+                _id: { b: "$branchId", d: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: tz } } },
+                saleCount: { $sum: 1 },
+            } },
+        ]);
+        const closed = new Set(closes.map((c) => `${String(c.branchId?._id ?? c.branchId)}|${c.date}`));
+        const branches = await Branch.find({ organizationId }).select("name").lean();
+        const names = new Map(branches.map((b) => [String(b._id), b.name]));
+        unclosedDays = rows
+            .filter((r) => !closed.has(`${String(r._id.b)}|${r._id.d}`))
+            .map((r) => ({ date: r._id.d, branchId: String(r._id.b), branchName: names.get(String(r._id.b)) ?? null, saleCount: r.saleCount }))
+            .sort((a, b) => a.date.localeCompare(b.date) || String(a.branchName).localeCompare(String(b.branchName)));
+    }
+
+    return {
+        month,
+        branchId: branchId ? String(branchId) : null,
+        today,
+        timeZone: tz,
+        closes: closes.map(shape),
+        unclosedDays,
+    };
+}

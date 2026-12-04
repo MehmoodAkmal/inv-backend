@@ -53,6 +53,11 @@ const stockMovementSchema = new mongoose.Schema({
         type: Number,
         default: null,
     },
+    supplierId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Supplier",
+        default: null, // stock in (purchase) from a supplier
+    },
     note: {
         type: String,
         trim: true,

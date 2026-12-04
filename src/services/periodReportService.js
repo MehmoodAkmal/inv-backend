@@ -15,6 +15,7 @@ import {
     loadPeriodTotals, moneyOwedByBranch, seriesList, isZeroTotals,
 } from "./reportCore.js";
 import { localDateString, daysBetween, businessTimeZone } from "../utils/period.js";
+import { owedToSuppliers, supplierDues as supplierDuesData } from "./supplierService.js";
 
 /**
  * Period reports (/api/v1/reports/period/...). Each function takes
@@ -72,15 +73,19 @@ async function businessSummaryData(orgId, branchId, period, names, owed) {
 }
 
 export async function businessSummary({ orgId, branchId, period, compareTo }) {
-    const [names, owed] = await Promise.all([branchNames(orgId), moneyOwedByBranch(orgId, branchId)]);
+    const [names, owed, supplierOwed] = await Promise.all([
+        branchNames(orgId), moneyOwedByBranch(orgId, branchId), owedToSuppliers(orgId),
+    ]);
     const cur = await businessSummaryData(orgId, branchId, period, names, owed);
     const cmp = compareTo ? await businessSummaryData(orgId, branchId, compareTo, names, owed) : null;
+    // owedToSuppliers: snapshot of now, whole organization (suppliers have no
+    // branch), same value in `compare`. Profit viewers only (controller).
     return {
         source: cur.source,
         closedMonths: cur.closedMonths,
         compareSource: cmp?.source ?? null,
-        data: cur.data,
-        compare: cmp?.data ?? null,
+        data: { ...cur.data, owedToSuppliers: supplierOwed },
+        compare: cmp ? { ...cmp.data, owedToSuppliers: supplierOwed } : null,
     };
 }
 
@@ -627,6 +632,17 @@ export async function customerDues({ orgId, branchId, now = new Date() }) {
             totals,
             customers: rows,
         },
+        compare: null,
+    };
+}
+
+// ── Supplier dues ──────────────────────────────────────────────────────────
+
+/** What the business owes its suppliers now (period params are ignored). */
+export async function supplierDues({ orgId, now = new Date() }) {
+    const dues = await supplierDuesData(orgId);
+    return {
+        data: { asOf: localDateString(now, businessTimeZone()), ...dues },
         compare: null,
     };
 }

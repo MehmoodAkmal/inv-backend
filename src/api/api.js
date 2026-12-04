@@ -19,6 +19,9 @@ import permissionRouter   from "../routes/permissionRoutes.js";
 import transferRouter     from "../routes/transferRoutes.js";
 import adjustmentRouter   from "../routes/adjustmentRoutes.js";
 import stockCountRouter   from "../routes/stockCountRoutes.js";
+import posRouter          from "../routes/posRoutes.js";
+import dayCloseRouter     from "../routes/dayCloseRoutes.js";
+import supplierRouter     from "../routes/supplierRoutes.js";
 
 const prepareRoutes = (app) => {
     const prefix = "/api/v1"
@@ -35,6 +38,9 @@ const prepareRoutes = (app) => {
     app.use(`${prefix}`, stockCountRouter)
     app.use(`${prefix}`, customerRouter)
     app.use(`${prefix}`, saleRouter)
+    app.use(`${prefix}`, posRouter)
+    app.use(`${prefix}`, dayCloseRouter)
+    app.use(`${prefix}`, supplierRouter)
     app.use(`${prefix}`, paymentRouter)
     app.use(`${prefix}`, expenseRouter)
     app.use(`${prefix}`, employeeRouter)

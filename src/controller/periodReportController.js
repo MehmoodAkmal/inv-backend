@@ -84,7 +84,7 @@ function respond(res, message, q, result) {
 const PROFIT_KEYS = new Set([
     "costOfGoods", "grossProfit", "grossMarginPct", "netProfit", "netMarginPct",
     "expenses", "salaries", "marginPct", "cost", "bestBranch", "worstBranch",
-    "topByProfit", "bottomByProfit",
+    "topByProfit", "bottomByProfit", "owedToSuppliers",
 ]);
 
 export function canSeeProfit(req) {
@@ -159,6 +159,14 @@ export const getCustomerDues = handle("getCustomerDues", async (req, res) => {
     const q = await readQuery(req);
     const result = await reports.customerDues(q);
     return respond(res, "Customer dues generated", { ...q, period: null, compareTo: null }, result);
+});
+
+// What the business owes suppliers (owner, or suppliers.view). Organization
+// wide: period and branchId are ignored; period/compareTo/branchId are null.
+export const getSupplierDues = handle("getSupplierDues", async (req, res) => {
+    const orgId = toId(req.user.organizationId);
+    const result = await reports.supplierDues({ orgId });
+    return respond(res, "Supplier dues generated", { period: null, compareTo: null, branchId: null }, result);
 });
 
 // ── Month close (owner only) ───────────────────────────────────────────────

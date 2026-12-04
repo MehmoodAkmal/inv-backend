@@ -49,6 +49,15 @@ const saleItemSchema = new mongoose.Schema({
         min: 0,
         // Units of this line already returned (SaleReturn). Never above quantity.
     },
+    shortQuantity: {
+        type: Number,
+        default: 0,
+        min: 0,
+        // Offline sales only: units sold at the counter while the branch had
+        // no stock for them on the server. No stock or batch was taken for
+        // these units (stock never goes below zero); they are costed at the
+        // item's cost price and the sale is flagged for review.
+    },
     batchAllocations: [{
         batchId: {
             type: mongoose.Schema.Types.ObjectId,
@@ -160,6 +169,26 @@ const saleSchema = new mongoose.Schema({
         // From the Idempotency-Key header. A retried or offline-synced request
         // with the same key returns the original sale instead of selling twice.
     },
+
+    // ── Offline sales (Counter synced later) ──────────────────────────────
+    // createdAt is when the sale really happened (body.soldAt), unless that
+    // falls inside a closed month: then createdAt is the sync time and the
+    // real time is kept in soldAtOriginal (see offlineNote).
+    offline:        { type: Boolean, default: false },
+    syncedAt:       { type: Date, default: null },   // when the server received it
+    soldAtOriginal: { type: Date, default: null },
+    offlineNote:    { type: String, trim: true, default: null },
+
+    // Offline sales that sold more than the branch had (items[].shortQuantity > 0).
+    needsReview:  { type: Boolean, default: false },
+    reviewStatus: {
+        type: String,
+        enum: ["pending", "stock_corrected", "accepted", null],
+        default: null,
+    },
+    reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    reviewedAt: { type: Date, default: null },
+    reviewNote: { type: String, trim: true, default: null },
 }, { timestamps: true });
 
 // One sale per idempotency key per organization. Partial (not sparse): a
@@ -172,6 +201,12 @@ saleSchema.index(
 
 // Daily/range sales reports and branch-level listing — most frequent query
 saleSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
+
+// Review queue: "offline sales that sold more than the branch had"
+saleSchema.index(
+    { organizationId: 1, branchId: 1, reviewStatus: 1, createdAt: -1 },
+    { partialFilterExpression: { needsReview: true } }
+);
 
 // Customer statement view — "show all sales for customer X in this org"
 saleSchema.index({ organizationId: 1, customerId: 1 });

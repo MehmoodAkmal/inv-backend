@@ -5,7 +5,7 @@
  */
 export const SYSTEM_DEFAULTS = {
     manager: {
-        sales:      { view: true,  create: true  },
+        sales:      { view: true,  create: true, review: true },
         stock:      { view: true,  addPurchase: true },
         customers:  { view: true,  create: true, edit: true, deactivate: true },
         payments:   { record: true, viewLedger: true },
@@ -19,9 +19,11 @@ export const SYSTEM_DEFAULTS = {
         adjustments: { view: true,  create: true, approve: false },
         stockCounts: { view: true,  create: true, approve: false },
         returns:     { create: true },
+        dayClose:    { view: true,  close: true },
+        suppliers:   { view: true,  create: true, edit: false, pay: true },
     },
     cashier: {
-        sales:      { view: true,  create: true  },
+        sales:      { view: true,  create: true, review: false },
         stock:      { view: true,  addPurchase: false },
         customers:  { view: true,  create: false, edit: false, deactivate: false },
         payments:   { record: true, viewLedger: true },
@@ -35,11 +37,13 @@ export const SYSTEM_DEFAULTS = {
         adjustments: { view: false, create: false, approve: false },
         stockCounts: { view: false, create: false, approve: false },
         returns:     { create: false },
+        dayClose:    { view: true,  close: true },   // own branch only (branchScope)
+        suppliers:   { view: false, create: false, edit: false, pay: false },
     },
 };
 
 export const PERMISSION_CATALOG = {
-    sales:      ["view", "create"],
+    sales:      ["view", "create", "review"],
     stock:      ["view", "addPurchase"],
     customers:  ["view", "create", "edit", "deactivate"],
     payments:   ["record", "viewLedger"],
@@ -53,6 +57,8 @@ export const PERMISSION_CATALOG = {
     adjustments: ["view", "create", "approve"],
     stockCounts: ["view", "create", "approve"],
     returns:     ["create"],
+    dayClose:    ["view", "close"],
+    suppliers:   ["view", "create", "edit", "pay"],
 };
 
 // Drop unknown modules/actions and non-boolean values before persistence.

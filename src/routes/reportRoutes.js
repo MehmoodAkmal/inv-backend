@@ -21,6 +21,7 @@ import {
     postMonthClose,
     getClosedMonths,
     getMonthCloseStatus,
+    getSupplierDues,
 } from "../controller/periodReportController.js";
 
 // ── Date range validator middleware ────────────────────────────────────────
@@ -168,6 +169,8 @@ const periodReport = (permission, handler) => [
 //   seriesUnit "day"|"month",                  (day for day/week/month and custom ≤ 62 days)
 //   series [{ date, netSales, costOfGoods, grossProfit, saleCount }],   (every bucket, zero-filled)
 //   bestBranch, worstBranch { branchId, branchName, netSales, netProfit } | null  (all-branch view, by net profit)
+//   owedToSuppliers   Σ positive supplier balances now, whole organization whatever the branch
+//                     (snapshot; same in `compare`). Owner / reports.profitLoss only.
 // }
 reportRouter.get("/reports/period/business-summary", ...periodReport(["reports", "dashboard"], getBusinessSummary));
 
@@ -248,6 +251,17 @@ reportRouter.get("/reports/period/product-sales", ...periodReport(["reports", "d
 // Payments and returns are applied to the oldest debt first; the opening
 // balance is the oldest debt, dated when the customer was created.
 reportRouter.get("/reports/period/customer-dues", ...periodReport(["payments", "viewLedger"], getCustomerDues));
+
+// GET /reports/period/supplier-dues — owner, or permission suppliers.view
+// PERIOD AND BRANCH PARAMS ARE IGNORED (suppliers belong to the organization;
+// balances are as of now). period, compareTo, branchId and compare are null.
+// data: {
+//   asOf "YYYY-MM-DD", supplierCount (balance > 0), totalOwed (Σ positive balances),
+//   totalAdvance (Σ advances paid, as a positive number),
+//   suppliers [{ supplierId, name, phone, isActive, balance, lastPurchaseAt, lastPaymentAt }]
+//             (balance ≠ 0, deactivated included; sorted by balance desc, advances last)
+// }
+reportRouter.get("/reports/period/supplier-dues", ...periodReport(["suppliers", "view"], getSupplierDues));
 
 // ── Month close (owner only) ───────────────────────────────────────────────
 // POST /reports/month-close  body { year, month }

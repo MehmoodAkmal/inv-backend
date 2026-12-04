@@ -69,6 +69,16 @@ const ledgerEntrySchema = new mongoose.Schema({
         // From the Idempotency-Key header on POST /payments, so a retried
         // payment is recorded once.
     },
+    atSale: {
+        type: Boolean,
+        default: undefined,
+        // true on the "payment" entry written by a credit sale for the amount
+        // paid up front. That cash is already in Sale.amountPaid, so the day
+        // close counts it with the sales, not as a customer payment.
+        // Entries written before this field existed are recognised by
+        // referenceSaleId + note "Partial payment at time of sale" + no
+        // clientRequestId (see services/dayCloseService.js).
+    },
 }, { timestamps: true }); // createdAt is the canonical transaction timestamp
 
 // Customer statement query: "show full ledger for customer X, newest first"
