@@ -12,7 +12,14 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { serverTiming, timed } from "./middleware/serverTiming.js";
 const app = express();
-dotenv.config();
+dotenv.config({ quiet: true });
+
+// Vercel sits in front as one proxy hop. Trusting it gives req.ip the real
+// client address, so the rate limit counts each user separately instead of
+// putting everyone behind the proxy's single IP.
+if (process.env.VERCEL || process.env.TRUST_PROXY) {
+  app.set("trust proxy", Number(process.env.TRUST_PROXY) || 1);
+}
 
 // CORS configuration driven by CORS_ORIGIN environment variable
 const allowedOrigins = process.env.CORS_ORIGIN
