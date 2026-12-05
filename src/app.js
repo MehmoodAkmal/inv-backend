@@ -10,6 +10,7 @@ import { authorization } from "./middleware/authorization.js";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
+import { serverTiming, timed } from "./middleware/serverTiming.js";
 const app = express();
 dotenv.config();
 
@@ -34,8 +35,11 @@ const corsOptions = {
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "x-branch-id", "Idempotency-Key"],
+  // Lets the frontend (another origin) read the timing in DevTools
+  exposedHeaders: ["Server-Timing"],
 };
 
+app.use(serverTiming);
 app.use(helmet());
 app.use(cors(corsOptions));
 app.use(express.json());
@@ -58,7 +62,7 @@ app.use(limiter);
 // Database connection middleware for resilient serverless cold-starts
 app.use(async (req, res, next) => {
   try {
-    await dbConnection();
+    await timed(res, "db", dbConnection);
     next();
   } catch (err) {
     console.error("MongoDB connection middleware failed:", err.message);

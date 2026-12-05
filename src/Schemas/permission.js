@@ -1,3 +1,4 @@
+import { clearCacheOnWrite, permissionCache } from "../utils/ttlCache.js";
 import mongoose from "mongoose";
 
 const permissionSchema = new mongoose.Schema({
@@ -26,6 +27,8 @@ const permissionSchema = new mongoose.Schema({
 
 // One role-default per org per role, one user-override per user
 permissionSchema.index({ organizationId: 1, role: 1, userId: 1 }, { unique: true });
+
+clearCacheOnWrite(permissionSchema, permissionCache);
 
 const Permission = mongoose.model("Permission", permissionSchema);
 export default Permission;

@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import Organization from "../Schemas/organization.js";
+import { orgStatusCache } from "../utils/ttlCache.js";
 
 export const authentication = async (req, res, next) => {
     try {
@@ -28,18 +29,22 @@ export const authentication = async (req, res, next) => {
         };
 
         // ── Organization suspension check ──────────────────────────────────
-        // Skip entirely for superAdmin — they have no organizationId and are
-        // never scoped to a single tenant.
-        // For all other roles, verify the organization is still active.
-        // NOTE: This is a per-request DB hit. If performance becomes a concern,
-        // consider caching isActive in Redis or embedding it in the JWT and
-        // refreshing on login. For now, correctness > micro-optimization.
+        // Skipped for superAdmin, who is not scoped to a tenant. The result is
+        // cached per instance for a short time (see utils/ttlCache.js) so most
+        // requests skip this database round trip.
         if (req.user.role !== "superAdmin" && req.user.organizationId) {
-            const org = await Organization.findById(req.user.organizationId)
-                .select("isActive")
-                .lean();
+            const key = String(req.user.organizationId);
+            let isActive = orgStatusCache.get(key);
+            if (isActive === undefined) {
+                const org = await Organization.findById(req.user.organizationId)
+                    .select("isActive")
+                    .lean();
+                // A missing org is treated as active, as before
+                isActive = org ? org.isActive !== false : true;
+                orgStatusCache.set(key, isActive);
+            }
 
-            if (org && !org.isActive) {
+            if (!isActive) {
                 return res.status(403).json({
                     success: false,
                     message: "Your organization has been suspended. Please contact support.",

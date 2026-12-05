@@ -1,3 +1,4 @@
+import { clearCacheOnWrite, orgStatusCache } from "../utils/ttlCache.js";
 import mongoose from "mongoose";
 
 const organizationSchema = new mongoose.Schema({
@@ -51,6 +52,8 @@ const organizationSchema = new mongoose.Schema({
         },
     },
 }, { timestamps: true });
+
+clearCacheOnWrite(organizationSchema, orgStatusCache);
 
 const Organization = mongoose.model("Organization", organizationSchema);
 export default Organization;

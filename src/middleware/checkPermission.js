@@ -1,5 +1,25 @@
 import Permission from "../Schemas/permission.js";
 import { resolvePermissions } from "../utils/permissionDefaults.js";
+import { permissionCache } from "../utils/ttlCache.js";
+
+/**
+ * Resolved permissions for one user, cached per instance for a short time.
+ * Any Permission write through Mongoose clears the cache (see the schema).
+ */
+export const getResolvedPermissions = async ({ organizationId, role, userId }) => {
+    const key = `${organizationId}:${role}:${userId}`;
+    const cached = permissionCache.get(key);
+    if (cached) return cached;
+
+    // Fetch both role-default and user-override in parallel
+    const [roleDefault, userOverride] = await Promise.all([
+        Permission.findOne({ organizationId, role, userId: null }).lean(),
+        Permission.findOne({ organizationId, role, userId }).lean(),
+    ]);
+    const perms = resolvePermissions(role, roleDefault, userOverride);
+    permissionCache.set(key, perms);
+    return perms;
+};
 
 /**
  * checkPermission(module, action)
@@ -20,13 +40,7 @@ export const checkPermission = (module, action) => async (req, res, next) => {
         // admin and superAdmin bypass the permission system entirely
         if (role === "admin" || role === "superAdmin") return next();
 
-        // Fetch both role-default and user-override in parallel
-        const [roleDefault, userOverride] = await Promise.all([
-            Permission.findOne({ organizationId, role, userId: null }).lean(),
-            Permission.findOne({ organizationId, role, userId }).lean(),
-        ]);
-
-        const perms = resolvePermissions(role, roleDefault, userOverride);
+        const perms = await getResolvedPermissions({ organizationId, role, userId });
 
         // Navigate the nested permission object: perms[module][action]
         const allowed = perms?.[module]?.[action] ?? false;
