@@ -330,6 +330,19 @@ describe("POST /admin/organizations/:id/reset-owner-password", () => {
         const res = await ctx.api.get("/branches");
         assert.equal(res.status, 401);
     });
+
+    test("a deactivated user's token stops working", async () => {
+        const ctx = await seedOrg();
+        assert.equal((await ctx.api.get("/branches")).status, 200);
+        await M("User").findByIdAndUpdate(ctx.admin._id, { $set: { isActive: false } });
+        assert.equal((await ctx.api.get("/branches")).status, 401);
+    });
+
+    test("the owner can sign in with their email typed in capitals", async () => {
+        const { owner, temporaryPassword } = await createClient();
+        const res = await login(`  ${owner.email.toUpperCase()} `, temporaryPassword);
+        assert.equal(res.status, 200, res.body.message);
+    });
 });
 
 describe("GET /admin/organizations?billing=", () => {

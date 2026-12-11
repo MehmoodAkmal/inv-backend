@@ -16,13 +16,14 @@ const loadOrgActive = async (organizationId) => {
     return isActive;
 };
 
-// The user's current tokenVersion, or null when the user no longer exists
+// The user's current tokenVersion, or null when the user no longer exists or
+// has been deactivated (a removed staff member must lose access at once)
 const loadTokenVersion = async (userId) => {
     const key = String(userId);
     let version = userTokenCache.get(key);
     if (version === undefined) {
-        const user = await User.findById(userId).select("tokenVersion").lean();
-        version = user ? user.tokenVersion ?? 0 : null;
+        const user = await User.findById(userId).select("tokenVersion isActive").lean();
+        version = user && user.isActive !== false ? user.tokenVersion ?? 0 : null;
         userTokenCache.set(key, version);
     }
     return version;

@@ -240,9 +240,8 @@ export const getOrganizationDetail = async (req, res) => {
 // NOTE: The authentication middleware checks Organization.isActive for every
 // non-superAdmin request. Flipping isActive to false here will immediately
 // prevent users of the suspended org from authenticating on their next request.
-// No additional work is needed to "kick out" currently active sessions since
-// JWTs are stateless — existing tokens remain valid until expiry. To revoke
-// sessions immediately, implement a token blocklist in Redis.
+// Other server instances notice within the org status cache window (60s).
+// To end one owner's sessions, use reset-owner-password (bumps tokenVersion).
 export const toggleOrganizationStatus = async (req, res) => {
     try {
         const { id } = req.params;

@@ -1,7 +1,8 @@
 import joi from "joi";
 
 export const loginSchema = joi.object({
-  email: joi.string().email().required(),
+  // Stored emails are lowercase; owners often type theirs with capitals
+  email: joi.string().email().lowercase().trim().required(),
   password: joi.string().min(6).required()
 });
 
