@@ -8,6 +8,8 @@ import {
     getSignupTrend,
     getMostActiveOrganizations,
     getAllUsers,
+    createClient,
+    resetOwnerPassword,
 } from "../controller/superAdminController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -25,14 +27,20 @@ superAdminRouter.get("/admin/stats",                             ...guard, getPl
 // Organization list (paginated, filtered, sorted — meta only)
 superAdminRouter.get("/admin/organizations",                     ...guard, getOrganizations);
 
+// Create a client: organization + owner account with a temporary password
+superAdminRouter.post("/admin/organizations",                    ...guard, createClient);
+
 // Single organization detail (meta + user/branch lists — no business data)
 superAdminRouter.get("/admin/organizations/:id",                 ...guard, getOrganizationDetail);
 
 // Flip isActive: true <-> false (suspend / reactivate)
 superAdminRouter.patch("/admin/organizations/:id/toggle-status", ...guard, toggleOrganizationStatus);
 
-// Update subscriptionPlan + maxBranches
+// Update subscriptionPlan + maxBranches (+ optional paidUntil)
 superAdminRouter.patch("/admin/organizations/:id/plan",          ...guard, updateOrganizationPlan);
+
+// New temporary password for the owner; ends their open sessions
+superAdminRouter.post("/admin/organizations/:id/reset-owner-password", ...guard, resetOwnerPassword);
 
 // Daily signup counts over the last N days (for trend chart)
 superAdminRouter.get("/admin/signup-trend",                      ...guard, getSignupTrend);

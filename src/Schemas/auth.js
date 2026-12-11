@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
+import { clearCacheOnWrite, userTokenCache } from "../utils/ttlCache.js";
 
 const userSchema = new mongoose.Schema({
     firstName: { type: String, required: true },
@@ -41,6 +42,14 @@ const userSchema = new mongoose.Schema({
         ref: "Branch",
         default: null,
     },
+    mustChangePassword: {
+        type: Boolean,
+        default: false, // set when the Dukaan Plus team hands out a temporary password
+    },
+    tokenVersion: {
+        type: Number,
+        default: 0, // bumped to end every session issued before (see authentication)
+    },
 }, { timestamps: true });
 
 userSchema.pre("save", async function () {
@@ -51,6 +60,9 @@ userSchema.pre("save", async function () {
 userSchema.methods.comparePassword = function (candidatePassword) {
     return bcrypt.compare(candidatePassword, this.password);
 };
+
+// Keeps the per-instance session check in authentication fresh after a reset
+clearCacheOnWrite(userSchema, userTokenCache);
 
 const User = mongoose.model("User", userSchema);
 export default User;

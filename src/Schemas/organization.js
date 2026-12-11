@@ -25,6 +25,12 @@ const organizationSchema = new mongoose.Schema({
         type: Number,
         default: 1, // free tier limit, for example
     },
+    paidUntil: {
+        type: Date,
+        default: null,
+        // Paid up to this date. Billing is handled by hand for now; nothing
+        // is suspended automatically when it passes.
+    },
     adjustmentApprovalLimit: {
         type: Number,
         default: 10000,

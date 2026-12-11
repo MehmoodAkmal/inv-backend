@@ -1,9 +1,11 @@
 import mongoose from "mongoose";
-import joi from "joi";
 import Organization from "../Schemas/organization.js";
 import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Sale from "../Schemas/sale.js";
+import { createClientSchema, updatePlanSchema } from "../validation/superAdmin.js";
+import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
+import { generateTemporaryPassword } from "../utils/password.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -63,7 +65,7 @@ export const getPlatformStats = async (req, res) => {
 export const getOrganizations = async (req, res) => {
     try {
         const {
-            search, status, plan,
+            search, status, plan, billing,
             page  = 1,
             limit = 20,
             sortBy = "newest",
@@ -82,6 +84,15 @@ export const getOrganizations = async (req, res) => {
         if (status === "suspended") match.isActive = false;
         if (plan && ["free","basic","pro"].includes(plan)) {
             match.subscriptionPlan = plan;
+        }
+        // Billing is tracked by hand through paidUntil; these filters help the
+        // team see who to chase. Orgs without a paidUntil match neither.
+        const now = new Date();
+        if (billing === "overdue") {
+            match.paidUntil = { $lt: now };
+        }
+        if (billing === "dueSoon") {
+            match.paidUntil = { $gte: now, $lte: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) };
         }
 
         // ── Sort stage ─────────────────────────────────────────────────────
@@ -132,6 +143,7 @@ export const getOrganizations = async (req, res) => {
                         subscriptionPlan:   1,
                         subscriptionStatus: 1,
                         maxBranches:        1,
+                        paidUntil:          { $ifNull: ["$paidUntil", null] },
                         createdAt:          1,
                         branchCount: { $ifNull: [{ $arrayElemAt: ["$branchAgg.n", 0] }, 0] },
                         userCount:   { $ifNull: [{ $arrayElemAt: ["$userAgg.n",   0] }, 0] },
@@ -203,10 +215,14 @@ export const getOrganizationDetail = async (req, res) => {
                 subscriptionPlan:   org.subscriptionPlan,
                 subscriptionStatus: org.subscriptionStatus,
                 maxBranches:        org.maxBranches,
+                paidUntil:          org.paidUntil ?? null,
+                currency:           org.currency,
                 createdAt:          org.createdAt,
                 updatedAt:          org.updatedAt,
-                // Counts
+                // Counts. activeBranchCount lets the UI warn before maxBranches
+                // is lowered below the branches already in use.
                 branchCount: branches.length,
+                activeBranchCount: branches.filter((b) => b.isActive !== false).length,
                 userCount:   users.length,
                 // Meta lists (no business data)
                 branches,
@@ -260,11 +276,9 @@ export const toggleOrganizationStatus = async (req, res) => {
 
 // ── 5. updateOrganizationPlan ──────────────────────────────────────────────
 // PATCH /admin/organizations/:id/plan — superAdmin only
-const updatePlanSchema = joi.object({
-    subscriptionPlan: joi.string().valid("free", "basic", "pro").required(),
-    maxBranches:      joi.number().integer().min(1).required(),
-});
-
+// Body: { subscriptionPlan, maxBranches, paidUntil? } — paidUntil null clears it.
+// Lowering maxBranches below the active branch count is allowed: existing
+// branches keep working, the owner just can't add more.
 export const updateOrganizationPlan = async (req, res) => {
     try {
         const { id } = req.params;
@@ -276,9 +290,12 @@ export const updateOrganizationPlan = async (req, res) => {
         const { error, value } = updatePlanSchema.validate(req.body);
         if (error) return fail(res, 400, error.message);
 
+        const update = { subscriptionPlan: value.subscriptionPlan, maxBranches: value.maxBranches };
+        if (value.paidUntil !== undefined) update.paidUntil = value.paidUntil;
+
         const org = await Organization.findByIdAndUpdate(
             id,
-            { $set: { subscriptionPlan: value.subscriptionPlan, maxBranches: value.maxBranches } },
+            { $set: update },
             { new: true, runValidators: true }
         );
         if (!org) return fail(res, 404, "Organization not found");
@@ -291,6 +308,7 @@ export const updateOrganizationPlan = async (req, res) => {
                 name:             org.name,
                 subscriptionPlan: org.subscriptionPlan,
                 maxBranches:      org.maxBranches,
+                paidUntil:        org.paidUntil ?? null,
             },
         });
     } catch (err) {
@@ -474,5 +492,122 @@ export const getAllUsers = async (req, res) => {
     } catch (err) {
         console.error("getAllUsers error:", err);
         return fail(res, 500, "An unexpected error occurred");
+    }
+};
+
+// ── 9. createClient ────────────────────────────────────────────────────────
+// POST /admin/organizations — superAdmin only
+// There is no public signup and no payment gateway: the Dukaan Plus team sets
+// up each client and sends the owner their email and temporary password over
+// WhatsApp. The owner must change that password after first signing in.
+const ownerSummary = (user) => ({
+    id:    user._id,
+    name:  `${user.firstName} ${user.lastName}`.trim(),
+    email: user.email,
+});
+
+const isDuplicateEmail = (err) =>
+    err?.code === 11000 && (err.keyPattern?.email || /email/.test(err.message ?? ""));
+
+export const createClient = async (req, res) => {
+    try {
+        const { error, value } = createClientSchema.validate(req.body);
+        if (error) return fail(res, 400, error.message);
+
+        const temporaryPassword = generateTemporaryPassword();
+
+        // One transaction: if the owner can't be created (the email is taken),
+        // the organization is rolled back too, so no empty tenant is left.
+        // The unique index on User.email is what detects the duplicate.
+        const { org, owner } = await runInTransaction(async (session) => {
+            const [org] = await Organization.create([{
+                name:               value.businessName,
+                currency:           value.currency,
+                subscriptionPlan:   value.subscriptionPlan,
+                subscriptionStatus: value.subscriptionStatus,
+                maxBranches:        value.maxBranches,
+                paidUntil:          value.paidUntil ?? null,
+            }], { session });
+
+            const [owner] = await User.create([{
+                firstName:          value.ownerFirstName,
+                lastName:           value.ownerLastName,
+                email:              value.ownerEmail,
+                phone:              value.ownerPhone || null,
+                password:           temporaryPassword, // plain — pre-save hook hashes it
+                role:               "admin",
+                organizationId:     org._id,
+                mustChangePassword: true,
+            }], { session });
+
+            return { org, owner };
+        });
+
+        // The response carries a password, so nothing along the way may keep it
+        res.set("Cache-Control", "no-store");
+        return res.status(201).json({
+            success: true,
+            message: "Client account created",
+            data: {
+                organization: {
+                    _id:                org._id,
+                    name:               org.name,
+                    isActive:           org.isActive,
+                    subscriptionPlan:   org.subscriptionPlan,
+                    subscriptionStatus: org.subscriptionStatus,
+                    maxBranches:        org.maxBranches,
+                    paidUntil:          org.paidUntil ?? null,
+                    currency:           org.currency,
+                    createdAt:          org.createdAt,
+                },
+                owner: ownerSummary(owner),
+                // The only time the plain password leaves the server
+                temporaryPassword,
+            },
+        });
+    } catch (err) {
+        if (isDuplicateEmail(err)) {
+            return fail(res, 409, "An account with this email already exists");
+        }
+        return sendError(res, err, "createClient");
+    }
+};
+
+// ── 10. resetOwnerPassword ─────────────────────────────────────────────────
+// POST /admin/organizations/:id/reset-owner-password — superAdmin only
+// Gives the owner a new temporary password and ends every session they have
+// open (tokenVersion is part of each token; see middleware/authentication.js).
+export const resetOwnerPassword = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.isValidObjectId(id)) {
+            return fail(res, 400, "Invalid organization ID");
+        }
+
+        const org = await Organization.exists({ _id: id });
+        if (!org) return fail(res, 404, "Organization not found");
+
+        // The owner is the first admin of the organization
+        const owner = await User.findOne({ organizationId: id, role: "admin" })
+            .sort({ createdAt: 1, _id: 1 });
+        if (!owner) throw new AppError(404, "This organization has no owner account");
+
+        const temporaryPassword = generateTemporaryPassword();
+        owner.password = temporaryPassword; // plain — pre-save hook hashes it
+        owner.mustChangePassword = true;
+        owner.tokenVersion = (owner.tokenVersion ?? 0) + 1;
+        await owner.save();
+
+        res.set("Cache-Control", "no-store");
+        return res.status(200).json({
+            success: true,
+            message: "Owner password reset",
+            data: {
+                owner: ownerSummary(owner),
+                temporaryPassword,
+            },
+        });
+    } catch (err) {
+        return sendError(res, err, "resetOwnerPassword");
     }
 };

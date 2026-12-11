@@ -45,6 +45,7 @@ export const getAccountProfile = async (req, res) => {
           phone: user.phone || null,
           role: user.role,
           isActive: user.isActive,
+          mustChangePassword: user.mustChangePassword === true,
           createdAt: user.createdAt,
           updatedAt: user.updatedAt,
         },
@@ -186,12 +187,22 @@ export const changePassword = async (req, res) => {
       });
     }
 
+    // A temporary password was sent over WhatsApp, so keeping it is not allowed
+    if (user.mustChangePassword && newPassword === currentPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "Please choose a new password that is different from the temporary one.",
+      });
+    }
+
     user.password = newPassword;
+    user.mustChangePassword = false;
     await user.save();
 
     return res.status(200).json({
       success: true,
       message: "Password changed successfully. You can now use your new password.",
+      mustChangePassword: false,
     });
   } catch (error) {
     console.error("changePassword error:", error);

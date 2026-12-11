@@ -43,6 +43,8 @@ export const login = async (req, res) => {
                 role: user.role,
                 organizationId: user.organizationId,
                 branchId: user.branchId,
+                // Lets a password reset end this session (see authentication)
+                tv: user.tokenVersion ?? 0,
             },
             process.env.ACCESS_SECRET,
             { expiresIn: '10h' }
@@ -68,6 +70,7 @@ export const login = async (req, res) => {
                 organizationId: user.organizationId,
                 branchId: user.branchId,
                 currency: currency,
+                mustChangePassword: user.mustChangePassword === true,
             },
             token: token
         })
@@ -78,6 +81,14 @@ export const login = async (req, res) => {
 }
 
 export const signUp = async (req, res) => {
+    // Accounts are created by the super admin (POST /admin/organizations).
+    // Self-service signup can be switched back on for local development.
+    if (process.env.ALLOW_PUBLIC_SIGNUP !== "true") {
+        return res.status(403).json({
+            success: false,
+            message: "New accounts are created by the Dukaan Plus team. Please contact us.",
+        });
+    }
     try {
         const { error, value } = signupSchema.validate(req.body);
         if (error) {
@@ -120,6 +131,7 @@ export const signUp = async (req, res) => {
                 role: newUser.role,
                 organizationId: newUser.organizationId,
                 branchId: newUser.branchId,
+                tv: newUser.tokenVersion ?? 0,
             },
             process.env.ACCESS_SECRET,
             { expiresIn: '10h' }
@@ -138,6 +150,7 @@ export const signUp = async (req, res) => {
                 organizationId: newUser.organizationId,
                 branchId: newUser.branchId,
                 currency: newOrg.currency,
+                mustChangePassword: false,
             },
         });
 
