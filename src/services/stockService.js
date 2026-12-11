@@ -22,7 +22,11 @@ export async function addStock(input) {
     return runInTransaction((session) => addStockInSession(input, session));
 }
 
-async function addStockInSession(input, session) {
+/**
+ * The body of addStock for a caller that already runs a transaction
+ * (e.g. creating a product with its opening stock, services/itemService.js).
+ */
+export async function addStockInSession(input, session) {
     const {
         organizationId, userId, itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note,
         supplierId = null, paidAmount,

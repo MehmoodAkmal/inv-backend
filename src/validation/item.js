@@ -11,6 +11,15 @@ export const createItemSchema = joi.object({
     costPrice: joi.number().min(0).required(),
     sellingPrice: joi.number().min(0).required(),
     reorderLevel: joi.number().min(0).default(0),
+    // Stock the shop already has, added in the same transaction as the item
+    // (same rules as POST /stock/add: any positive quantity).
+    openingStock: joi.array().max(50).items(joi.object({
+        branchId: joi.string().hex().length(24).required(),
+        quantity: joi.number().positive().required(),
+    })).unique("branchId").optional().messages({
+        "array.unique": "Each branch can be listed only once in opening stock",
+        "array.max": "Opening stock can have at most 50 branches",
+    }),
 });
 
 export const updateItemSchema = joi.object({

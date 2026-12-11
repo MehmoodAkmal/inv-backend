@@ -11,6 +11,7 @@
  *   - StockTransfer, SaleReturn (Idempotency-Key uniqueness), StockAdjustment, StockCount
  * and (Phase 4A) the closed-month snapshots:
  *   - MonthClose (one snapshot per organization, month and branch)
+ * and the Idempotency-Key uniqueness of new products (Item.clientRequestId).
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Take a backup before running it on production.

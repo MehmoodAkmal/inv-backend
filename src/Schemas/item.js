@@ -56,6 +56,14 @@ const itemSchema = new mongoose.Schema({
         type: Boolean,
         default: true, // soft-delete flag instead of hard delete
     },
+    clientRequestId: {
+        type: String,
+        trim: true,
+        select: false,
+        // From the Idempotency-Key header on POST /items: a double click or a
+        // retry returns the first product instead of creating it (and its
+        // opening stock) twice.
+    },
 }, { timestamps: true });
 
 // Compound index — primary access pattern is listing items by org + category
@@ -73,6 +81,10 @@ itemSchema.index(
 itemSchema.index(
     { organizationId: 1, barcode: 1 },
     { unique: true, partialFilterExpression: { barcode: { $type: "string" } } }
+);
+itemSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
 );
 
 // Pre-save hook — intentionally left with no sellingPrice > costPrice enforcement.

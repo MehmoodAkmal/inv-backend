@@ -2,75 +2,12 @@ import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
 import { createItemSchema, updateItemSchema } from "../validation/item.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import { getIdempotencyKey, sendError } from "../utils/transaction.js";
+import { getResolvedPermissions } from "../middleware/checkPermission.js";
+import * as itemService from "../services/itemService.js";
+import { generateItemSku } from "../services/itemService.js";
 
-/**
- * Auto-generate a unique, human-friendly SKU for an organization item.
- * Format examples:
- *   "Daal Mash" -> DM-01, DM-02...
- *   "Rice (Super)" -> RS-01...
- *   "Sugar" -> SUG-01...
- * Guaranteed to be unique within the organization.
- */
-export const generateItemSku = async (organizationId, itemName, categoryName) => {
-    let prefix = "";
-    const cleanName = (itemName || "").replace(/[^a-zA-Z0-9\s]/g, " ").trim();
-    const words = cleanName.split(/\s+/).filter(Boolean);
-
-    if (words.length >= 2) {
-        prefix = words.slice(0, 4).map((w) => w[0].toUpperCase()).join("");
-    } else if (words.length === 1 && words[0].length >= 2) {
-        prefix = words[0].slice(0, 3).toUpperCase();
-    }
-
-    if (prefix.length < 2 && categoryName) {
-        const cleanCat = categoryName.replace(/[^a-zA-Z0-9\s]/g, " ").trim();
-        const catWords = cleanCat.split(/\s+/).filter(Boolean);
-        if (catWords.length >= 2) {
-            prefix = catWords.slice(0, 3).map((w) => w[0].toUpperCase()).join("");
-        } else if (catWords.length === 1 && catWords[0].length >= 2) {
-            prefix = catWords[0].slice(0, 3).toUpperCase();
-        }
-    }
-
-    if (prefix.length < 2) {
-        prefix = "ITM";
-    }
-
-    // Find all existing SKUs matching prefix-number in this organization
-    const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(`^${escapedPrefix}-(\\d+)$`, "i");
-
-    const existingItems = await Item.find({
-        organizationId,
-        sku: { $regex: regex },
-    }).select("sku").lean();
-
-    const usedNumbers = new Set();
-    for (const item of existingItems) {
-        if (!item.sku) continue;
-        const match = item.sku.match(regex);
-        if (match && match[1]) {
-            usedNumbers.add(parseInt(match[1], 10));
-        }
-    }
-
-    let num = 1;
-    while (usedNumbers.has(num)) {
-        num++;
-    }
-
-    const formattedNum = String(num).padStart(2, "0");
-    let candidateSku = `${prefix}-${formattedNum}`;
-
-    // Double check against exact match
-    let safetyCounter = num;
-    while (await Item.exists({ organizationId, sku: candidateSku })) {
-        safetyCounter++;
-        candidateSku = `${prefix}-${String(safetyCounter).padStart(2, "0")}`;
-    }
-
-    return candidateSku;
-};
+export { generateItemSku };
 
 // GET /items/generate-sku — admin, manager, cashier
 export const getNextSku = async (req, res) => {
@@ -97,7 +34,11 @@ export const getNextSku = async (req, res) => {
     }
 };
 
-// POST /items — admin only
+// POST /items — admin, or staff with items.create
+// Optional openingStock: [{ branchId, quantity }] adds the stock the shop
+// already has in the same transaction (needs stock.addPurchase too; staff
+// only for their own branch). Optional Idempotency-Key header: a repeat
+// returns the first product instead of creating another.
 export const createItem = async (req, res) => {
     try {
         const { error, value } = createItemSchema.validate(req.body);
@@ -105,59 +46,46 @@ export const createItem = async (req, res) => {
             return res.status(400).json({ success: false, message: error.message });
         }
 
-        const organizationId = req.user.organizationId;
+        const { organizationId, role, id: userId } = req.user;
+        const { openingStock = [], ...data } = value;
 
-        // Verify the category belongs to this org and is active
-        const category = await Category.findOne({
-            _id: value.categoryId,
-            organizationId,
-            isActive: true,
-        });
-        if (!category) {
-            return res.status(400).json({
-                success: false,
-                message: "Category not found or does not belong to your organization",
-            });
-        }
-
-        let sku = value.sku ? value.sku.trim().toUpperCase() : "";
-
-        if (sku) {
-            const existingSku = await Item.findOne({ organizationId, sku });
-            if (existingSku) {
-                return res.status(400).json({
+        if (openingStock.length > 0 && role !== "admin") {
+            const perms = req.permissions
+                ?? await getResolvedPermissions({ organizationId, role, userId });
+            if (!perms?.stock?.addPurchase) {
+                return res.status(403).json({
                     success: false,
-                    message: `SKU "${sku}" is already in use by item "${existingSku.name}". Please enter a unique SKU.`,
+                    message: "You do not have permission to add stock, so you cannot enter opening stock. Save the product without stock, or ask the owner.",
                 });
             }
-        } else {
-            sku = await generateItemSku(organizationId, value.name, category.name);
-        }
-
-        if (!value.barcode || !value.barcode.trim()) {
-            delete value.barcode; // blank = no barcode, not an empty-string barcode
-        } else {
-            const barcode = value.barcode.trim();
-            const existingBarcode = await Item.findOne({ organizationId, barcode });
-            if (existingBarcode) {
-                return res.status(400).json({
+            const own = req.allowedBranchId?.toString();
+            if (!own) {
+                return res.status(400).json({ success: false, message: "No branch assigned to your account" });
+            }
+            if (openingStock.some((row) => row.branchId !== own)) {
+                return res.status(403).json({
                     success: false,
-                    message: `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`,
+                    message: "You can only add stock to your assigned branch",
                 });
             }
-            value.barcode = barcode;
         }
 
-        const item = await Item.create({
-            ...value,
-            sku,
+        const result = await itemService.createItem({
             organizationId,
+            userId,
+            data,
+            openingStock,
+            idempotencyKey: getIdempotencyKey(req),
         });
 
-        return res.status(201).json({
+        const item = result.item.toObject();
+        delete item.clientRequestId;
+        const showStock = openingStock.length > 0 || result.openingStock.length > 0;
+
+        return res.status(result.replayed ? 200 : 201).json({
             success: true,
-            message: "Item created successfully",
-            data: item,
+            message: result.replayed ? "Item already created" : "Item created successfully",
+            data: showStock ? { ...item, openingStock: result.openingStock } : item,
         });
     } catch (error) {
         if (error.code === 11000) {
@@ -169,8 +97,7 @@ export const createItem = async (req, res) => {
                     : "An item with this SKU already exists in your organization.",
             });
         }
-        console.error("createItem error:", error);
-        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
+        return sendError(res, error, "createItem");
     }
 };
 
