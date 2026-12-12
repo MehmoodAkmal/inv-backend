@@ -6,23 +6,44 @@ import Sale from "../Schemas/sale.js";
 import { createClientSchema, updatePlanSchema } from "../validation/superAdmin.js";
 import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { generateTemporaryPassword } from "../utils/password.js";
+import { escapeRegex } from "../utils/escapeRegex.js";
+import {
+    addDays,
+    businessTimeZone,
+    localDateString,
+    localMidnight,
+    todayLocal,
+} from "../utils/period.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
 
-// Day boundaries in UTC
-const dayStart = (iso) => new Date(`${iso}T00:00:00.000Z`);
-const dayEnd   = (iso) => new Date(`${iso}T23:59:59.999Z`);
+const DUE_SOON_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Billing is tracked by hand through paidUntil. One rule for both the stats
+// cards and the ?billing= list filter, so the counts always match the list.
+// Orgs without a paidUntil match neither. Returns null for any other value.
+export const billingMatch = (billing, now = new Date()) => {
+    if (billing === "overdue") return { paidUntil: { $lt: now } };
+    if (billing === "dueSoon") {
+        return { paidUntil: { $gte: now, $lte: new Date(now.getTime() + DUE_SOON_MS) } };
+    }
+    return null;
+};
+
+// The instant the current month starts in the business time zone (Karachi),
+// never UTC: an org created at 00:30 Karachi on the 1st belongs to that month.
+export const monthStartLocal = (now = new Date()) =>
+    localMidnight(`${localDateString(now).slice(0, 8)}01`);
 
 // ── 1. getPlatformStats ────────────────────────────────────────────────────
 // GET /admin/stats — superAdmin only
 export const getPlatformStats = async (req, res) => {
     try {
-        const now       = new Date();
-        const monthStr  = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-        const monthStart = dayStart(`${monthStr}-01`);
+        const now        = new Date();
+        const monthStart = monthStartLocal(now);
 
         const [
             totalOrganizations,
@@ -31,6 +52,8 @@ export const getPlatformStats = async (req, res) => {
             newOrganizationsThisMonth,
             totalUsers,
             totalBranches,
+            overdueOrganizations,
+            dueSoonOrganizations,
         ] = await Promise.all([
             Organization.countDocuments({}),
             Organization.countDocuments({ isActive: true }),
@@ -40,6 +63,8 @@ export const getPlatformStats = async (req, res) => {
             // platform operators, not tenant users
             User.countDocuments({ role: { $ne: "superAdmin" } }),
             Branch.countDocuments({}),
+            Organization.countDocuments(billingMatch("overdue", now)),
+            Organization.countDocuments(billingMatch("dueSoon", now)),
         ]);
 
         return res.status(200).json({
@@ -52,6 +77,8 @@ export const getPlatformStats = async (req, res) => {
                 newOrganizationsThisMonth,
                 totalUsers,
                 totalBranches,
+                overdueOrganizations,
+                dueSoonOrganizations,
             },
         });
     } catch (err) {
@@ -78,22 +105,15 @@ export const getOrganizations = async (req, res) => {
         // ── Build match stage ──────────────────────────────────────────────
         const match = {};
         if (search) {
-            match.name = { $regex: search, $options: "i" };
+            match.name = { $regex: escapeRegex(search), $options: "i" };
         }
         if (status === "active")    match.isActive = true;
         if (status === "suspended") match.isActive = false;
         if (plan && ["free","basic","pro"].includes(plan)) {
             match.subscriptionPlan = plan;
         }
-        // Billing is tracked by hand through paidUntil; these filters help the
-        // team see who to chase. Orgs without a paidUntil match neither.
-        const now = new Date();
-        if (billing === "overdue") {
-            match.paidUntil = { $lt: now };
-        }
-        if (billing === "dueSoon") {
-            match.paidUntil = { $gte: now, $lte: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) };
-        }
+        // Billing filters help the team see who to chase (see billingMatch).
+        Object.assign(match, billingMatch(billing) ?? {});
 
         // ── Sort stage ─────────────────────────────────────────────────────
         const sortMap = {
@@ -320,17 +340,16 @@ export const updateOrganizationPlan = async (req, res) => {
 // GET /admin/signup-trend — superAdmin only
 export const getSignupTrend = async (req, res) => {
     try {
-        const days     = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-        const now      = new Date();
-        const cutoff   = new Date(now);
-        cutoff.setDate(cutoff.getDate() - (days - 1));
-        cutoff.setUTCHours(0, 0, 0, 0);
+        const days      = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+        const timeZone  = businessTimeZone();
+        const firstDay  = addDays(todayLocal(), -(days - 1));
+        const cutoff    = localMidnight(firstDay, timeZone);
 
-        // Aggregate organizations grouped by signup day
+        // Aggregate organizations grouped by signup day, in business time
         const raw = await Organization.aggregate([
             { $match: { createdAt: { $gte: cutoff } } },
             { $group: {
-                _id:   { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "UTC" } },
+                _id:   { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: timeZone } },
                 count: { $sum: 1 },
             }},
             { $sort: { "_id": 1 } },
@@ -339,9 +358,7 @@ export const getSignupTrend = async (req, res) => {
         // Build a lookup map then fill every day in the range with 0 if absent
         const rawMap = Object.fromEntries(raw.map((r) => [r._id, r.count]));
         const trend  = Array.from({ length: days }, (_, i) => {
-            const d   = new Date(cutoff);
-            d.setDate(d.getDate() + i);
-            const key = d.toISOString().slice(0, 10);
+            const key = addDays(firstDay, i);
             return { date: key, count: rawMap[key] ?? 0 };
         });
 
@@ -432,7 +449,7 @@ export const getAllUsers = async (req, res) => {
         const match = { role: { $ne: "superAdmin" } };
 
         if (search) {
-            const rx = { $regex: search, $options: "i" };
+            const rx = { $regex: escapeRegex(search), $options: "i" };
             match.$or = [{ firstName: rx }, { lastName: rx }, { email: rx }];
         }
         if (role && ["admin","manager","cashier"].includes(role)) {
