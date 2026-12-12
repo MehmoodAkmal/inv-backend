@@ -2,6 +2,8 @@ import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Employee from "../Schemas/employee.js";
 import { createStaffSchema, updateStaffSchema } from "../validation/auth.js";
+import { validateInput } from "../utils/validation.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
 
 // Safe fields to return — never expose password
 const SAFE_FIELDS = "firstName lastName email role isActive branchId organizationId createdAt updatedAt";
@@ -18,13 +20,8 @@ const ROLE_DESIGNATION = {
 // POST /staff — admin only
 export const createStaff = async (req, res) => {
     try {
-        const { error, value } = createStaffSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message,
-            });
-        }
+        const { error, value } = validateInput(createStaffSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { firstName, lastName, email, password, role, branchId } = value;
         const organizationId = req.user.organizationId; // always from token, never body
@@ -36,19 +33,15 @@ export const createStaff = async (req, res) => {
             isActive: true,
         });
         if (!branch) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid branch",
-            });
+            const message = "Invalid branch";
+            return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { branchId: message } });
         }
 
         // Case-insensitive duplicate check — email is stored lowercase by the schema
         const existingUser = await User.findOne({ email: email.toLowerCase() });
         if (existingUser) {
-            return res.status(409).json({
-                success: false,
-                message: "Email already exists",
-            });
+            const message = "Email already exists";
+            return fail(res, 409, message, { code: "DUPLICATE", errors: { email: message } });
         }
 
         // Create user — plain password, pre-save hook hashes it
@@ -141,13 +134,8 @@ export const getStaff = async (req, res) => {
 // PUT /staff/:id — admin only
 export const updateStaff = async (req, res) => {
     try {
-        const { error, value } = updateStaffSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message,
-            });
-        }
+        const { error, value } = validateInput(updateStaffSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { id } = req.params;
         const organizationId = req.user.organizationId;
@@ -174,10 +162,8 @@ export const updateStaff = async (req, res) => {
                 isActive: true,
             });
             if (!branch) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Invalid branch",
-                });
+                const message = "Invalid branch";
+                return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { branchId: message } });
             }
         }
 

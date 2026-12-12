@@ -10,6 +10,8 @@ import {
 } from "../validation/account.js";
 import * as setupService from "../services/setupService.js";
 import { sendError } from "../utils/transaction.js";
+import { validateInput } from "../utils/validation.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
 
 /**
  * GET /account/profile
@@ -92,10 +94,8 @@ export const getAccountProfile = async (req, res) => {
  */
 export const updateAccountProfile = async (req, res) => {
   try {
-    const { error, value } = updateProfileSchema.validate(req.body);
-    if (error) {
-      return res.status(400).json({ success: false, message: error.message });
-    }
+    const { error, value } = validateInput(updateProfileSchema, req.body);
+    if (error) return failValidation(res, error);
 
     const { firstName, lastName, email, phone } = value;
 
@@ -105,10 +105,8 @@ export const updateAccountProfile = async (req, res) => {
       _id: { $ne: req.user.id },
     });
     if (existing) {
-      return res.status(409).json({
-        success: false,
-        message: "This email address is already in use by another account.",
-      });
+      const message = "This email address is already in use by another account.";
+      return fail(res, 409, message, { code: "DUPLICATE", errors: { email: message } });
     }
 
     const user = await User.findById(req.user.id);
@@ -167,10 +165,8 @@ export const updateAccountProfile = async (req, res) => {
  */
 export const changePassword = async (req, res) => {
   try {
-    const { error, value } = changePasswordSchema.validate(req.body);
-    if (error) {
-      return res.status(400).json({ success: false, message: error.message });
-    }
+    const { error, value } = validateInput(changePasswordSchema, req.body);
+    if (error) return failValidation(res, error);
 
     const { currentPassword, newPassword } = value;
 
@@ -181,18 +177,14 @@ export const changePassword = async (req, res) => {
 
     const isMatch = await user.comparePassword(currentPassword);
     if (!isMatch) {
-      return res.status(400).json({
-        success: false,
-        message: "Current password does not match. Please verify and try again.",
-      });
+      const message = "Current password does not match. Please verify and try again.";
+      return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { currentPassword: message } });
     }
 
     // A temporary password was sent over WhatsApp, so keeping it is not allowed
     if (user.mustChangePassword && newPassword === currentPassword) {
-      return res.status(400).json({
-        success: false,
-        message: "Please choose a new password that is different from the temporary one.",
-      });
+      const message = "Please choose a new password that is different from the temporary one.";
+      return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { newPassword: message } });
     }
 
     user.password = newPassword;
@@ -230,10 +222,8 @@ export const updateOrganizationSettings = async (req, res) => {
       });
     }
 
-    const { error, value } = updateOrganizationSchema.validate(req.body);
-    if (error) {
-      return res.status(400).json({ success: false, message: error.message });
-    }
+    const { error, value } = validateInput(updateOrganizationSchema, req.body);
+    if (error) return failValidation(res, error);
 
     const { name, currency, currencyCode, currencySymbol, adjustmentApprovalLimit } = value;
     const resolvedCurrency = {
@@ -296,10 +286,8 @@ export const getSetupStatus = async (req, res) => {
  */
 export const skipSetupStep = async (req, res) => {
   try {
-    const { error, value } = skipSetupStepSchema.validate(req.body);
-    if (error) {
-      return res.status(400).json({ success: false, message: error.message });
-    }
+    const { error, value } = validateInput(skipSetupStepSchema, req.body);
+    if (error) return failValidation(res, error);
     const data = await setupService.skipSetupStep(req.user.organizationId, value.step);
     return res.status(200).json({ success: true, message: "Step skipped", data });
   } catch (err) {

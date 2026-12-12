@@ -1,17 +1,14 @@
 import Branch from "../Schemas/branch.js";
 import Organization from "../Schemas/organization.js";
 import { createBranchSchema, updateBranchSchema } from "../validation/branch.js";
+import { validateInput } from "../utils/validation.js";
+import { failValidation } from "../utils/controllerHelpers.js";
 
 // POST /branches — admin only
 export const createBranch = async (req, res) => {
     try {
-        const { error, value } = createBranchSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message,
-            });
-        }
+        const { error, value } = validateInput(createBranchSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { name, address } = value;
         const organizationId = req.user.organizationId;
@@ -31,6 +28,7 @@ export const createBranch = async (req, res) => {
         });
 
         const maxBranches = organization.maxBranches ?? 1;
+        // Plan limit: a whole-form error, deliberately left without code/field.
         if (activeBranchCount >= maxBranches) {
             return res.status(400).json({
                 success: false,
@@ -136,13 +134,8 @@ export const getBranchById = async (req, res) => {
 // PUT /branches/:id — admin only
 export const updateBranch = async (req, res) => {
     try {
-        const { error, value } = updateBranchSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message,
-            });
-        }
+        const { error, value } = validateInput(updateBranchSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { id } = req.params;
         const organizationId = req.user.organizationId;
