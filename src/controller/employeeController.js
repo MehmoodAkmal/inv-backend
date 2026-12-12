@@ -1,21 +1,21 @@
 import Employee from "../Schemas/employee.js";
 import Branch from "../Schemas/branch.js";
 import { createEmployeeSchema, updateEmployeeSchema } from "../validation/employee.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
-const fail = (res, status, message) =>
-    res.status(status).json({ success: false, message });
 
 // POST /employees — admin only
 export const createEmployee = async (req, res) => {
     try {
-        const { error, value } = createEmployeeSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createEmployeeSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId } = req.user;
 
         // Verify branch belongs to this org and is active
         const branch = await Branch.findOne({ _id: value.branchId, organizationId, isActive: true });
-        if (!branch) return fail(res, 400, "Invalid branch");
+        if (!branch) return fail(res, 400, "Invalid branch", { code: "BUSINESS_RULE", errors: { branchId: "Invalid branch" } });
 
         const employee = await Employee.create({
             organizationId,
@@ -69,8 +69,8 @@ export const getEmployees = async (req, res) => {
 // PUT /employees/:id — admin only
 export const updateEmployee = async (req, res) => {
     try {
-        const { error, value } = updateEmployeeSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(updateEmployeeSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId } = req.user;
         const { id } = req.params;

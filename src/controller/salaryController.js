@@ -1,23 +1,26 @@
 import Employee from "../Schemas/employee.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
 import { recordSalaryPaymentSchema, getSalaryPaymentsSchema } from "../validation/salary.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
-const fail = (res, status, message) =>
-    res.status(status).json({ success: false, message });
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
 // POST /salary — admin, manager
 export const recordSalaryPayment = async (req, res) => {
     try {
-        const { error, value } = recordSalaryPaymentSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(recordSalaryPaymentSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
         const { employeeId, month, amount, status, note } = value;
 
         // Verify employee belongs to this org
         const employee = await Employee.findOne({ _id: employeeId, organizationId, isActive: true });
-        if (!employee) return fail(res, 400, "Employee not found or does not belong to your organization");
+        if (!employee) {
+            const msg = "Employee not found or does not belong to your organization";
+            return fail(res, 400, msg, { code: "BUSINESS_RULE", errors: { employeeId: msg } });
+        }
 
         // Manager can only pay employees from their own branch
         if (role === "manager") {
@@ -74,7 +77,8 @@ export const recordSalaryPayment = async (req, res) => {
     } catch (err) {
         // Handle duplicate key race condition (two concurrent inserts for same employee+month)
         if (err.code === 11000) {
-            return fail(res, 409, "A salary payment for this employee and month already exists");
+            const msg = "A salary payment for this employee and month already exists";
+            return fail(res, 409, msg, { code: "DUPLICATE", errors: { month: msg } });
         }
         console.error("recordSalaryPayment error:", err);
         return fail(res, 500, "An unexpected error occurred");

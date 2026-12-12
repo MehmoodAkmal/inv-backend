@@ -1,11 +1,10 @@
 import joi from "joi";
 import Expense from "../Schemas/expense.js";
 import { createExpenseSchema, updateExpenseSchema } from "../validation/expense.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-
-const fail = (res, status, message) =>
-    res.status(status).json({ success: false, message });
 
 const getQuerySchema = joi.object({
     branchId:  joi.string().hex().length(24).optional(),
@@ -20,8 +19,8 @@ const getQuerySchema = joi.object({
 // POST /expenses — admin, manager
 export const createExpense = async (req, res) => {
     try {
-        const { error, value } = createExpenseSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createExpenseSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
 
@@ -117,8 +116,8 @@ export const getExpenses = async (req, res) => {
 // PUT /expenses/:id — admin, manager
 export const updateExpense = async (req, res) => {
     try {
-        const { error, value } = updateExpenseSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(updateExpenseSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
         const { id } = req.params;
