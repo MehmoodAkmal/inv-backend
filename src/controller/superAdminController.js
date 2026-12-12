@@ -5,6 +5,8 @@ import Branch from "../Schemas/branch.js";
 import Sale from "../Schemas/sale.js";
 import { createClientSchema, updatePlanSchema } from "../validation/superAdmin.js";
 import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
+import { validateInput } from "../utils/validation.js";
+import { failValidation } from "../utils/controllerHelpers.js";
 import { generateTemporaryPassword } from "../utils/password.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
 import {
@@ -306,8 +308,8 @@ export const updateOrganizationPlan = async (req, res) => {
             return fail(res, 400, "Invalid organization ID");
         }
 
-        const { error, value } = updatePlanSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(updatePlanSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const update = { subscriptionPlan: value.subscriptionPlan, maxBranches: value.maxBranches };
         if (value.paidUntil !== undefined) update.paidUntil = value.paidUntil;
@@ -527,8 +529,8 @@ const isDuplicateEmail = (err) =>
 
 export const createClient = async (req, res) => {
     try {
-        const { error, value } = createClientSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createClientSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const temporaryPassword = generateTemporaryPassword();
 
@@ -583,7 +585,10 @@ export const createClient = async (req, res) => {
         });
     } catch (err) {
         if (isDuplicateEmail(err)) {
-            return fail(res, 409, "An account with this email already exists");
+            const message = "An account with this email already exists";
+            return res.status(409).json({
+                success: false, message, code: "DUPLICATE", errors: { ownerEmail: message },
+            });
         }
         return sendError(res, err, "createClient");
     }

@@ -2,7 +2,8 @@ import joi from "joi";
 import Supplier from "../Schemas/supplier.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import { AppError, getIdempotencyKey, sendError, round2 } from "../utils/transaction.js";
-import { objectId, assertId, resolveBranch } from "../utils/controllerHelpers.js";
+import { objectId, assertId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as supplierService from "../services/supplierService.js";
 
@@ -51,8 +52,8 @@ async function findSupplier(organizationId, id) {
 // POST /suppliers
 export const createSupplier = async (req, res) => {
     try {
-        const { error, value } = createSchema.validate(req.body ?? {});
-        if (error) throw new AppError(400, error.message);
+        const { error, value } = validateInput(createSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         const supplier = await supplierService.createSupplier({
             organizationId: req.user.organizationId,
             userId: req.user.id,
@@ -108,8 +109,8 @@ export const getSupplier = async (req, res) => {
 // PUT /suppliers/:id
 export const updateSupplier = async (req, res) => {
     try {
-        const { error, value } = updateSchema.validate(req.body ?? {});
-        if (error) throw new AppError(400, error.message);
+        const { error, value } = validateInput(updateSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         await findSupplier(req.user.organizationId, req.params.id);
         const set = { ...value };
         for (const k of ["phone", "address"]) if (k in set && !set[k]) set[k] = null;
@@ -166,8 +167,8 @@ export const getSupplierLedger = async (req, res) => {
 // POST /suppliers/:id/payments { amount, branchId, note, allowAdvance }
 export const paySupplier = async (req, res) => {
     try {
-        const { error, value } = paymentSchema.validate(req.body ?? {});
-        if (error) throw new AppError(400, error.message);
+        const { error, value } = validateInput(paymentSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         assertId(req.params.id, "Supplier");
         const branchId = resolveBranch(req, value.branchId, "pay suppliers from");
 

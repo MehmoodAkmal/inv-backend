@@ -7,10 +7,19 @@ import mongoose from "mongoose";
  * written before the failure is kept.
  */
 export class AppError extends Error {
-    constructor(status, message) {
+    /**
+     * @param {number} status
+     * @param {string} message
+     * @param {{ code?: string, field?: string }} [opts] optional machine code
+     *   (VALIDATION_ERROR | DUPLICATE | BUSINESS_RULE) and the form field the
+     *   message belongs to; both are added to the response when given.
+     */
+    constructor(status, message, { code, field } = {}) {
         super(message);
         this.name = "AppError";
         this.status = status;
+        if (code) this.code = code;
+        if (field) this.field = field;
     }
 }
 
@@ -40,7 +49,10 @@ export async function runInTransaction(fn) {
 /** Send an AppError as JSON, or a generic 500 for anything unexpected. */
 export function sendError(res, err, label) {
     if (err instanceof AppError) {
-        return res.status(err.status).json({ success: false, message: err.message });
+        const body = { success: false, message: err.message };
+        if (err.code) body.code = err.code;
+        if (err.field) body.errors = { [err.field]: err.message };
+        return res.status(err.status).json(body);
     }
     console.error(`${label} error:`, err);
     return res.status(500).json({ success: false, message: "An unexpected error occurred" });

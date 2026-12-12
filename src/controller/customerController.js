@@ -3,6 +3,8 @@ import Branch from "../Schemas/branch.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import { createCustomerSchema, updateCustomerSchema } from "../validation/customer.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import { validateInput } from "../utils/validation.js";
+import { failValidation } from "../utils/controllerHelpers.js";
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
@@ -10,8 +12,8 @@ const fail = (res, status, message) =>
 // POST /customers — admin, manager
 export const createCustomer = async (req, res) => {
     try {
-        const { error, value } = createCustomerSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createCustomerSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role } = req.user;
 
@@ -124,8 +126,8 @@ export const getCustomers = async (req, res) => {
 // PUT /customers/:id — admin, manager
 export const updateCustomer = async (req, res) => {
     try {
-        const { error, value } = updateCustomerSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(updateCustomerSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role } = req.user;
         const { id } = req.params;

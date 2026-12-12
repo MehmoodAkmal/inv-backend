@@ -4,17 +4,14 @@ import { loginSchema, signupSchema } from "../validation/auth.js"
 import accessToken from "../utils/accesstoken.js";
 import Organization from "../Schemas/organization.js";
 import mongoose from "mongoose";
+import { validateInput } from "../utils/validation.js";
+import { failValidation } from "../utils/controllerHelpers.js";
 
 export const login = async (req, res) => {
     try {
-        const { error, value } = loginSchema.validate(req.body)
+        const { error, value } = validateInput(loginSchema, req.body)
 
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message
-            })
-        }
+        if (error) return failValidation(res, error);
         const { email, password } = value;
         const user = await User.findOne({ email: email }).select("+password");
         if (!user) {
@@ -90,16 +87,15 @@ export const signUp = async (req, res) => {
         });
     }
     try {
-        const { error, value } = signupSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
+        const { error, value } = validateInput(signupSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { firstName, lastName, email, password, organizationName, currency, currencyCode, currencySymbol } = value;
 
         const existingUser = await User.findOne({ email });
         if (existingUser) {
-            return res.status(409).json({ success: false, message: "Email already exists" });
+            const message = "Email already exists";
+            return res.status(409).json({ success: false, message, code: "DUPLICATE", errors: { email: message } });
         }
 
         const resolvedCurrency = {
