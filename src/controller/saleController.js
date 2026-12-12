@@ -9,6 +9,8 @@ import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import { failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -50,8 +52,10 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // All writes happen in one transaction inside services/saleService.js.
 export const createSale = async (req, res) => {
     try {
+        // abortEarly stays true: the offline Counter compares this message.
+        // failValidation only adds code + an errors map for the one field.
         const { error, value } = createSaleSchema.validate(req.body, { abortEarly: true });
-        if (error) return fail(res, 400, error.message);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
 
@@ -239,8 +243,8 @@ export const getSalesForReview = async (req, res) => {
 // POST /sales/:id/review { resolution: "stock_corrected" | "accepted", note }
 export const reviewSale = async (req, res) => {
     try {
-        const { error, value } = reviewSchema.validate(req.body ?? {});
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(reviewSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         if (!/^[a-f0-9]{24}$/i.test(req.params.id)) throw new AppError(404, "Sale not found");
 
         const { organizationId, role, id: userId } = req.user;

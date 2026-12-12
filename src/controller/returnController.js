@@ -3,7 +3,8 @@ import Sale from "../Schemas/sale.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import * as returnService from "../services/returnService.js";
 import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
-import { objectId, fail, assertId, resolveBranch } from "../utils/controllerHelpers.js";
+import { objectId, assertId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
 const createSchema = joi.object({
     items: joi.array().items(joi.object({
@@ -21,8 +22,8 @@ const ownBranch = (req) => (req.user.role === "admin" ? null : resolveBranch(req
 export const createSaleReturn = async (req, res) => {
     try {
         assertId(req.params.id, "Sale");
-        const { error, value } = createSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { saleReturn, replayed } = await returnService.createReturn({
             organizationId: req.user.organizationId,

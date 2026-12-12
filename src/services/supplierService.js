@@ -54,7 +54,7 @@ export async function recordPurchase({ organizationId, supplierId, branchId, val
     const amount = round2(value);
     const paid = round2(paidAmount);
     if (paid < 0 || paid > amount) {
-        throw new AppError(400, `paidAmount must be between 0 and the stock value (${amount})`);
+        throw new AppError(400, `paidAmount must be between 0 and the stock value (${amount})`, { code: "BUSINESS_RULE", field: "paidAmount" });
     }
     const finalBalance = await incrementSupplierBalance(supplierId, organizationId, round2(amount - paid), session, { isActive: true });
     if (finalBalance === null) throw new AppError(400, "Supplier not found or inactive");
@@ -128,7 +128,8 @@ async function paySupplierInSession(input, session) {
         const fresh = await Supplier.findById(supplierId).session(session).lean();
         throw new AppError(
             400,
-            `Payment exceeds what you owe this supplier (balance: ${round2(fresh?.currentBalance).toFixed(2)}). Send allowAdvance: true to pay in advance.`
+            `Payment exceeds what you owe this supplier (balance: ${round2(fresh?.currentBalance).toFixed(2)}). Send allowAdvance: true to pay in advance.`,
+            { code: "BUSINESS_RULE", field: "amount" }
         );
     }
 

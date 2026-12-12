@@ -50,7 +50,7 @@ export async function addStockInSession(input, session) {
         if (!supplier) throw new AppError(400, "Supplier not found or inactive");
         const value = round2(quantity * batchCost);
         if ((paidAmount ?? 0) > value) {
-            throw new AppError(400, `paidAmount cannot be more than the stock value (${value})`);
+            throw new AppError(400, `paidAmount cannot be more than the stock value (${value})`, { code: "BUSINESS_RULE", field: "paidAmount" });
         }
     }
     const batchCode = batchNumber && batchNumber.trim()

@@ -130,11 +130,16 @@ async function createSaleInSession(input, session) {
     const totalAmount = round2(subtotal - discount);
     const paid = round2(amountPaid);
 
-    if (totalAmount < 0) throw new AppError(400, "Discount cannot be more than the subtotal");
-    if (paymentType === "cash" && paid !== totalAmount) {
-        throw new AppError(400, `Cash sales require full payment. Expected ${totalAmount}, received ${amountPaid}`);
+    if (totalAmount < 0) {
+        throw new AppError(400, "Discount cannot be more than the subtotal", { code: "BUSINESS_RULE", field: "discount" });
     }
-    if (paid > totalAmount) throw new AppError(400, "Amount paid cannot exceed the total amount");
+    if (paymentType === "cash" && paid !== totalAmount) {
+        throw new AppError(400, `Cash sales require full payment. Expected ${totalAmount}, received ${amountPaid}`,
+            { code: "BUSINESS_RULE", field: "amountPaid" });
+    }
+    if (paid > totalAmount) {
+        throw new AppError(400, "Amount paid cannot exceed the total amount", { code: "BUSINESS_RULE", field: "amountPaid" });
+    }
 
     const saleId = new mongoose.Types.ObjectId();
     const saleItems = [];

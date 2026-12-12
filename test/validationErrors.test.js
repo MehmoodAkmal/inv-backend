@@ -7,7 +7,7 @@ import jwt from "jsonwebtoken";
 import joi from "joi";
 import request from "supertest";
 import express from "express";
-import { startApp, stopApp, seedOrg } from "./helpers.js";
+import { startApp, stopApp, seedOrg, createItem, stockIn, cashSale } from "./helpers.js";
 import { joiFieldErrors, validateInput } from "../src/utils/validation.js";
 import { AppError, sendError } from "../src/utils/transaction.js";
 
@@ -215,5 +215,129 @@ describe("migrated endpoints", () => {
             if (previous === undefined) delete process.env.ALLOW_PUBLIC_SIGNUP;
             else process.env.ALLOW_PUBLIC_SIGNUP = previous;
         }
+    });
+});
+
+// Forms phase 2: Counter and money. Status and message stay exactly as before.
+describe("phase 2: business rules tagged with a field", () => {
+    test("discount more than the subtotal: 400, same message, errors.discount", async () => {
+        const ctx = await seedOrg();
+        const item = await createItem(ctx);
+        await stockIn(ctx, item._id, 5, 100);
+        const res = await ctx.api.post("/sales", { ...cashSale(ctx, item._id, 1), discount: 200, amountPaid: 0 });
+        assert.equal(res.status, 400);
+        assert.deepEqual(res.body, {
+            success: false,
+            message: "Discount cannot be more than the subtotal",
+            code: "BUSINESS_RULE",
+            errors: { discount: "Discount cannot be more than the subtotal" },
+        });
+    });
+
+    test("cash sale not fully paid, and paid over the total: errors.amountPaid", async () => {
+        const ctx = await seedOrg();
+        const item = await createItem(ctx);
+        await stockIn(ctx, item._id, 5, 100);
+        const short = await ctx.api.post("/sales", { ...cashSale(ctx, item._id, 1), amountPaid: 100 });
+        assert.equal(short.status, 400);
+        assert.equal(short.body.message, "Cash sales require full payment. Expected 150, received 100");
+        assert.equal(short.body.code, "BUSINESS_RULE");
+        assert.deepEqual(short.body.errors, { amountPaid: short.body.message });
+
+        const cust = await ctx.api.post("/customers", { branchId: String(ctx.branch._id), name: "Credit Buyer" });
+        assert.equal(cust.status, 201, cust.body.message);
+        const over = await ctx.api.post("/sales", {
+            ...cashSale(ctx, item._id, 1), paymentType: "credit", customerId: cust.body.data._id, amountPaid: 200,
+        });
+        assert.equal(over.status, 400);
+        assert.equal(over.body.message, "Amount paid cannot exceed the total amount");
+        assert.deepEqual(over.body.errors, { amountPaid: over.body.message });
+    });
+
+    test("supplier overpayment: 400, same message, errors.amount", async () => {
+        const ctx = await seedOrg();
+        const sup = await ctx.api.post("/suppliers", { name: "Kissan Seeds", openingBalance: 100 });
+        assert.equal(sup.status, 201, sup.body.message);
+        const res = await ctx.api.post(`/suppliers/${sup.body.data._id}/payments`,
+            { amount: 150, branchId: String(ctx.branch._id) });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message,
+            "Payment exceeds what you owe this supplier (balance: 100.00). Send allowAdvance: true to pay in advance.");
+        assert.equal(res.body.code, "BUSINESS_RULE");
+        assert.deepEqual(res.body.errors, { amount: res.body.message });
+    });
+
+    test("stock in with paidAmount over the value: errors.paidAmount", async () => {
+        const ctx = await seedOrg();
+        const item = await createItem(ctx);
+        const sup = await ctx.api.post("/suppliers", { name: "Paid Too Much" });
+        assert.equal(sup.status, 201, sup.body.message);
+        const res = await ctx.api.post("/stock/add", {
+            itemId: item._id, branchId: String(ctx.branch._id), quantity: 5, costPrice: 100,
+            supplierId: sup.body.data._id, paidAmount: 501,
+        });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, "paidAmount cannot be more than the stock value (500)");
+        assert.deepEqual(res.body.errors, { paidAmount: res.body.message });
+    });
+
+    test("customer overpayment: 400, same message, errors.amount", async () => {
+        const ctx = await seedOrg();
+        const cust = await ctx.api.post("/customers", { branchId: String(ctx.branch._id), name: "Bilal", openingBalance: 50 });
+        assert.equal(cust.status, 201, cust.body.message);
+        const res = await ctx.api.post("/payments",
+            { customerId: cust.body.data._id, branchId: String(ctx.branch._id), amount: 80 });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, "Payment exceeds outstanding balance (balance: 50.00)");
+        assert.equal(res.body.code, "BUSINESS_RULE");
+        assert.deepEqual(res.body.errors, { amount: res.body.message });
+    });
+});
+
+describe("phase 2: migrated body validation", () => {
+    test("record payment invalid body: first message, errors map for every field", async () => {
+        const ctx = await seedOrg();
+        const res = await ctx.api.post("/payments", { amount: 0 });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, '"customerId" is required');
+        assert.equal(res.body.code, "VALIDATION_ERROR");
+        assert.deepEqual(Object.keys(res.body.errors).sort(), ["amount", "branchId", "customerId"]);
+    });
+
+    test("day close invalid body: errors map", async () => {
+        const ctx = await seedOrg();
+        const res = await ctx.api.post("/day-close", { date: "12-12-2026", countedCash: -1 });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, '"date" must be a date in YYYY-MM-DD format');
+        assert.equal(res.body.code, "VALIDATION_ERROR");
+        assert.deepEqual(Object.keys(res.body.errors).sort(), ["countedCash", "date"]);
+    });
+
+    test("return invalid body: errors map with nested item paths", async () => {
+        const ctx = await seedOrg();
+        const res = await ctx.api.post(`/sales/${new mongoose.Types.ObjectId()}/returns`,
+            { items: [{ itemId: "bad", quantity: 0 }], reason: "x".repeat(201) });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, '"items[0].itemId" length must be 24 characters long');
+        assert.equal(res.body.code, "VALIDATION_ERROR");
+        assert.deepEqual(Object.keys(res.body.errors).sort(), ["items.0.itemId", "items.0.quantity", "reason"]);
+    });
+
+    test("sale review invalid body: errors.resolution", async () => {
+        const ctx = await seedOrg();
+        const res = await ctx.api.post(`/sales/${new mongoose.Types.ObjectId()}/review`, { resolution: "nope" });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, '"resolution" must be one of [stock_corrected, accepted]');
+        assert.equal(res.body.code, "VALIDATION_ERROR");
+        assert.deepEqual(Object.keys(res.body.errors), ["resolution"]);
+    });
+
+    test("sale create stays abortEarly: one message, one field in errors", async () => {
+        const ctx = await seedOrg();
+        const res = await ctx.api.post("/sales", { paymentType: "card", items: [], amountPaid: -1 });
+        assert.equal(res.status, 400);
+        assert.equal(res.body.message, '"paymentType" must be one of [cash, credit]');
+        assert.equal(res.body.code, "VALIDATION_ERROR");
+        assert.deepEqual(res.body.errors, { paymentType: res.body.message });
     });
 });

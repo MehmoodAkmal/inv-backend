@@ -5,6 +5,8 @@ import Sale from "../Schemas/sale.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as paymentService from "../services/paymentService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
+import { failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -30,8 +32,8 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // POST /payments — balance check and update are atomic (services/paymentService.js)
 export const recordPayment = async (req, res) => {
     try {
-        const { error, value } = recordPaymentSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(recordPaymentSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
 

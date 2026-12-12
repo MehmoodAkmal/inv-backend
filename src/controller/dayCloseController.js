@@ -1,6 +1,7 @@
 import joi from "joi";
 import { AppError, sendError } from "../utils/transaction.js";
-import { objectId, resolveBranch } from "../utils/controllerHelpers.js";
+import { objectId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
 import { todayLocal } from "../utils/period.js";
 import * as dayClose from "../services/dayCloseService.js";
 
@@ -44,8 +45,8 @@ export const getExpectedCash = async (req, res) => {
 // POST /day-close { branchId, date, countedCash, note }
 export const postDayClose = async (req, res) => {
     try {
-        const { error, value } = closeSchema.validate(req.body ?? {});
-        if (error) throw new AppError(400, error.message);
+        const { error, value } = validateInput(closeSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         const branchId = resolveBranch(req, value.branchId, "close the day of");
         const date = dayClose.resolveDay(value.date);
         const data = await dayClose.closeDay({

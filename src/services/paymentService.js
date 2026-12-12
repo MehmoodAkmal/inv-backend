@@ -68,7 +68,8 @@ async function recordPaymentInSession(input, session) {
         const fresh = await Customer.findById(customerId).session(session).lean();
         throw new AppError(
             400,
-            `Payment exceeds outstanding balance (balance: ${round2(fresh?.currentBalance).toFixed(2)})`
+            `Payment exceeds outstanding balance (balance: ${round2(fresh?.currentBalance).toFixed(2)})`,
+            { code: "BUSINESS_RULE", field: "amount" }
         );
     }
 
