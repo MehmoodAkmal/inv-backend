@@ -156,7 +156,8 @@ async function createInSession(input, session) {
         if (existingSku) {
             throw new AppError(
                 400,
-                `SKU "${sku}" is already in use by item "${existingSku.name}". Please enter a unique SKU.`
+                `SKU "${sku}" is already in use by item "${existingSku.name}". Please enter a unique SKU.`,
+                { code: "DUPLICATE", field: "sku" }
             );
         }
     } else {
@@ -169,7 +170,9 @@ async function createInSession(input, session) {
         const barcode = value.barcode.trim();
         const existingBarcode = await Item.findOne({ organizationId, barcode }).session(session);
         if (existingBarcode) {
-            throw new AppError(400, `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`);
+            throw new AppError(400, `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`, {
+                code: "DUPLICATE", field: "barcode",
+            });
         }
         value.barcode = barcode;
     }

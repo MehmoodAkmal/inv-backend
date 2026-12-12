@@ -3,7 +3,8 @@ import StockCount from "../Schemas/stockCount.js";
 import * as stockCountService from "../services/stockCountService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
-import { objectId, fail, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
+import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 /** Re-read a count with branch, category and people as names, like GET /stock-counts/:id. */
 async function withNames(count) {
@@ -44,8 +45,8 @@ const ownBranch = (req) => (req.user.role === "admin" ? null : resolveBranch(req
 // POST /stock-counts
 export const createStockCount = async (req, res) => {
     try {
-        const { error, value } = createSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const branchId = resolveBranch(req, value.branchId, "count stock of");
         const count = await stockCountService.createCount({
@@ -66,8 +67,9 @@ export const saveStockCountLines = async (req, res) => {
     try {
         assertId(req.params.id, "Stock count");
         const raw = Array.isArray(req.body) ? req.body : req.body?.lines;
-        const { error, value } = linesArray.validate(raw);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(linesArray, raw);
+        // The array is validated on its own: keys come out as lines.N.countedQuantity.
+        if (error) return failValidation(res, error, "lines");
 
         const count = await stockCountService.saveLines({
             organizationId: req.user.organizationId,
@@ -116,8 +118,8 @@ export const approveStockCount = async (req, res) => {
 export const rejectStockCount = async (req, res) => {
     try {
         assertId(req.params.id, "Stock count");
-        const { error, value } = rejectSchema.validate(req.body ?? {});
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(rejectSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         const count = await stockCountService.rejectCount({
             organizationId: req.user.organizationId,
             userId: req.user.id,

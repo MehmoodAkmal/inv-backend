@@ -9,8 +9,8 @@ export const fail = (res, status, message, extra = {}) =>
     res.status(status).json({ success: false, message, ...extra });
 
 /** 400 for a joi error: same `message` as before, plus `code` and a per-field `errors` map. */
-export const failValidation = (res, joiError) =>
-    fail(res, 400, joiError.message, { code: "VALIDATION_ERROR", errors: joiFieldErrors(joiError) });
+export const failValidation = (res, joiError, prefix = "") =>
+    fail(res, 400, joiError.message, { code: "VALIDATION_ERROR", errors: joiFieldErrors(joiError, prefix) });
 
 /** Throw 404 for a malformed :id instead of letting Mongoose throw a CastError (500). */
 export function assertId(id, label = "Record") {

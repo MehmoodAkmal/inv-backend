@@ -3,7 +3,8 @@ import StockTransfer from "../Schemas/stockTransfer.js";
 import * as transferService from "../services/transferService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
-import { objectId, fail, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
+import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 const sendSchema = joi.object({
     fromBranchId: objectId().optional(),
@@ -38,8 +39,8 @@ const ownBranch = (req) => (req.user.role === "admin" ? null : req.allowedBranch
 // POST /transfers — send stock from one branch to another
 export const sendTransfer = async (req, res) => {
     try {
-        const { error, value } = sendSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(sendSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const fromBranchId = resolveBranch(req, value.fromBranchId, "send stock from");
         const { transfer, replayed } = await transferService.sendTransfer({
@@ -66,8 +67,8 @@ export const sendTransfer = async (req, res) => {
 export const receiveTransfer = async (req, res) => {
     try {
         assertId(req.params.id, "Transfer");
-        const { error, value } = receiveSchema.validate(req.body ?? {});
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(receiveSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         if (req.user.role !== "admin" && !req.allowedBranchId) {
             return fail(res, 400, "No branch assigned to your account");
         }
@@ -90,8 +91,8 @@ export const receiveTransfer = async (req, res) => {
 export const cancelTransfer = async (req, res) => {
     try {
         assertId(req.params.id, "Transfer");
-        const { error, value } = cancelSchema.validate(req.body ?? {});
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(cancelSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         if (req.user.role !== "admin" && !req.allowedBranchId) {
             return fail(res, 400, "No branch assigned to your account");
         }

@@ -113,13 +113,26 @@ export async function createAdjustment(input) {
             if (quantityChange < 0) {
                 const available = await currentQuantity(organizationId, branchId, item._id, session);
                 if (available < Math.abs(quantityChange)) {
-                    throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`);
+                    throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`, {
+                        code: "BUSINESS_RULE", field: "quantityChange",
+                    });
                 }
             }
             return adj;
         }
 
-        await applyAdjustmentStock(adj, item, userId, session);
+        try {
+            await applyAdjustmentStock(adj, item, userId, session);
+        } catch (err) {
+            // Not enough stock to remove: point the form at the quantity
+            // (status and message unchanged; approve keeps the plain error).
+            if (err instanceof AppError && err.status === 400 && !err.field && quantityChange < 0
+                && err.message.startsWith("Insufficient stock")) {
+                err.code = "BUSINESS_RULE";
+                err.field = "quantityChange";
+            }
+            throw err;
+        }
         await adj.save({ session });
         return adj;
     });

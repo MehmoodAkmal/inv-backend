@@ -68,7 +68,9 @@ async function sendInSession(input, session) {
     const { organizationId, userId, fromBranchId, toBranchId, items, note, idempotencyKey } = input;
 
     if (fromBranchId.toString() === toBranchId.toString()) {
-        throw new AppError(400, "Sending and receiving branch must be different");
+        throw new AppError(400, "Sending and receiving branch must be different", {
+            code: "BUSINESS_RULE", field: "toBranchId",
+        });
     }
     const fromBranch = await requireActiveBranch(organizationId, fromBranchId, session, "Sending branch");
     const toBranch = await requireActiveBranch(organizationId, toBranchId, session, "Receiving branch");
@@ -186,12 +188,15 @@ async function receiveInSession(input, session) {
     // Received quantity per item (default: everything that was sent).
     const lineByItem = new Map(transfer.items.map((l) => [l.itemId.toString(), l]));
     const receivedByItem = new Map();
-    for (const r of items) {
+    for (const [index, r] of items.entries()) {
         const key = r.itemId.toString();
         const line = lineByItem.get(key);
         if (!line) throw new AppError(400, `Item ${key} is not part of this transfer`);
         if (r.receivedQuantity > line.quantity) {
-            throw new AppError(400, `Received quantity for "${line.itemName}" cannot be more than sent (${line.quantity})`);
+            // Field path is the line's index in the request body's `items`.
+            throw new AppError(400, `Received quantity for "${line.itemName}" cannot be more than sent (${line.quantity})`, {
+                code: "BUSINESS_RULE", field: `items.${index}.receivedQuantity`,
+            });
         }
         receivedByItem.set(key, r.receivedQuantity);
     }

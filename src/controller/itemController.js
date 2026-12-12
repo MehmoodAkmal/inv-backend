@@ -6,8 +6,22 @@ import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
 import * as itemService from "../services/itemService.js";
 import { generateItemSku } from "../services/itemService.js";
+import { validateInput } from "../utils/validation.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
 
 export { generateItemSku };
+
+/**
+ * A unique-index race on SKU or barcode (the pre-checks normally catch it
+ * first). Status stays 400 as before; the field comes from the duplicate key.
+ */
+function sendDuplicateItem(res, error) {
+    const field = error.keyPattern?.barcode ? "barcode" : "sku";
+    const message = field === "barcode"
+        ? "An item with this Barcode already exists in your organization."
+        : "An item with this SKU already exists in your organization.";
+    return fail(res, 400, message, { code: "DUPLICATE", errors: { [field]: message } });
+}
 
 // GET /items/generate-sku — admin, manager, cashier
 export const getNextSku = async (req, res) => {
@@ -41,10 +55,8 @@ export const getNextSku = async (req, res) => {
 // returns the first product instead of creating another.
 export const createItem = async (req, res) => {
     try {
-        const { error, value } = createItemSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
+        const { error, value } = validateInput(createItemSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
         const { openingStock = [], ...data } = value;
@@ -88,15 +100,7 @@ export const createItem = async (req, res) => {
             data: showStock ? { ...item, openingStock: result.openingStock } : item,
         });
     } catch (error) {
-        if (error.code === 11000) {
-            const isBarcode = error.keyPattern?.barcode;
-            return res.status(400).json({
-                success: false,
-                message: isBarcode
-                    ? "An item with this Barcode already exists in your organization."
-                    : "An item with this SKU already exists in your organization.",
-            });
-        }
+        if (error.code === 11000) return sendDuplicateItem(res, error);
         return sendError(res, error, "createItem");
     }
 };
@@ -165,10 +169,8 @@ export const getItems = async (req, res) => {
 // PUT /items/:id — admin only
 export const updateItem = async (req, res) => {
     try {
-        const { error, value } = updateItemSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
+        const { error, value } = validateInput(updateItemSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { id } = req.params;
         const organizationId = req.user.organizationId;
@@ -202,10 +204,8 @@ export const updateItem = async (req, res) => {
             const sku = value.sku.trim().toUpperCase();
             const existingSku = await Item.findOne({ organizationId, sku, _id: { $ne: id } });
             if (existingSku) {
-                return res.status(400).json({
-                    success: false,
-                    message: `SKU "${sku}" is already in use by item "${existingSku.name}". Please enter a unique SKU.`,
-                });
+                const message = `SKU "${sku}" is already in use by item "${existingSku.name}". Please enter a unique SKU.`;
+                return fail(res, 400, message, { code: "DUPLICATE", errors: { sku: message } });
             }
             value.sku = sku;
         }
@@ -215,10 +215,8 @@ export const updateItem = async (req, res) => {
             if (barcode) {
                 const existingBarcode = await Item.findOne({ organizationId, barcode, _id: { $ne: id } });
                 if (existingBarcode) {
-                    return res.status(400).json({
-                        success: false,
-                        message: `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`,
-                    });
+                    const message = `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`;
+                    return fail(res, 400, message, { code: "DUPLICATE", errors: { barcode: message } });
                 }
                 value.barcode = barcode;
             } else {
@@ -238,15 +236,7 @@ export const updateItem = async (req, res) => {
             data: updated,
         });
     } catch (error) {
-        if (error.code === 11000) {
-            const isBarcode = error.keyPattern?.barcode;
-            return res.status(400).json({
-                success: false,
-                message: isBarcode
-                    ? "An item with this Barcode already exists in your organization."
-                    : "An item with this SKU already exists in your organization.",
-            });
-        }
+        if (error.code === 11000) return sendDuplicateItem(res, error);
         console.error("updateItem error:", error);
         return res.status(500).json({ success: false, message: "An unexpected error occurred" });
     }

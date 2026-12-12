@@ -3,7 +3,8 @@ import StockAdjustment, { ADJUSTMENT_REASONS } from "../Schemas/stockAdjustment.
 import * as adjustmentService from "../services/adjustmentService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
-import { objectId, fail, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
+import { validateInput } from "../utils/validation.js";
+import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 const createSchema = joi.object({
     branchId:       objectId().optional(),
@@ -32,8 +33,8 @@ const listSchema = joi.object({
 // POST /stock/adjustments
 export const createAdjustment = async (req, res) => {
     try {
-        const { error, value } = createSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(createSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const branchId = resolveBranch(req, value.branchId, "adjust stock of");
         const adjustment = await adjustmentService.createAdjustment({
@@ -79,8 +80,8 @@ export const approveAdjustment = async (req, res) => {
 export const rejectAdjustment = async (req, res) => {
     try {
         assertId(req.params.id, "Adjustment");
-        const { error, value } = rejectSchema.validate(req.body ?? {});
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(rejectSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
         const adjustment = await adjustmentService.rejectAdjustment({
             organizationId: req.user.organizationId,
             userId: req.user.id,

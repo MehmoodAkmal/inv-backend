@@ -1,5 +1,9 @@
 import Category from "../Schemas/category.js";
 import { createCategorySchema, updateCategorySchema } from "../validation/category.js";
+import { validateInput } from "../utils/validation.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
+
+const DUPLICATE_NAME = "A category with this name already exists in your organization";
 
 const formatCategoryName = (name) => {
     if (!name || typeof name !== "string") return name;
@@ -11,10 +15,8 @@ const formatCategoryName = (name) => {
 // POST /categories — admin only
 export const createCategory = async (req, res) => {
     try {
-        const { error, value } = createCategorySchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
+        const { error, value } = validateInput(createCategorySchema, req.body);
+        if (error) return failValidation(res, error);
 
         const organizationId = req.user.organizationId;
         const formattedName = formatCategoryName(value.name);
@@ -29,10 +31,7 @@ export const createCategory = async (req, res) => {
     } catch (error) {
         // Duplicate key — same org already has a category with this name
         if (error.code === 11000) {
-            return res.status(409).json({
-                success: false,
-                message: "A category with this name already exists in your organization",
-            });
+            return fail(res, 409, DUPLICATE_NAME, { code: "DUPLICATE", errors: { name: DUPLICATE_NAME } });
         }
         console.error("createCategory error:", error);
         return res.status(500).json({ success: false, message: "An unexpected error occurred" });
@@ -74,10 +73,8 @@ export const getCategories = async (req, res) => {
 // PUT /categories/:id — admin only
 export const updateCategory = async (req, res) => {
     try {
-        const { error, value } = updateCategorySchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
+        const { error, value } = validateInput(updateCategorySchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { id } = req.params;
         const organizationId = req.user.organizationId;
@@ -106,10 +103,7 @@ export const updateCategory = async (req, res) => {
         });
     } catch (error) {
         if (error.code === 11000) {
-            return res.status(409).json({
-                success: false,
-                message: "A category with this name already exists in your organization",
-            });
+            return fail(res, 409, DUPLICATE_NAME, { code: "DUPLICATE", errors: { name: DUPLICATE_NAME } });
         }
         console.error("updateCategory error:", error);
         return res.status(500).json({ success: false, message: "An unexpected error occurred" });

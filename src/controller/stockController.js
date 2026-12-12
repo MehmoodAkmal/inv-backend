@@ -8,6 +8,8 @@ import Branch from "../Schemas/branch.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as stockService from "../services/stockService.js";
 import { sendError } from "../utils/transaction.js";
+import { validateInput } from "../utils/validation.js";
+import { failValidation } from "../utils/controllerHelpers.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -39,8 +41,8 @@ const fail = (res, status, message) =>
 // POST /stock/add — one transaction in services/stockService.js
 export const addStock = async (req, res) => {
     try {
-        const { error, value } = addStockSchema.validate(req.body);
-        if (error) return fail(res, 400, error.message);
+        const { error, value } = validateInput(addStockSchema, req.body);
+        if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
 
