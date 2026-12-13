@@ -84,6 +84,10 @@ const ledgerEntrySchema = new mongoose.Schema({
 // Customer statement query: "show full ledger for customer X, newest first"
 ledgerEntrySchema.index({ organizationId: 1, customerId: 1, createdAt: -1 });
 
+// Day close and branch payment lists: entries of branch B in a time range
+// (type is filtered after the scan; it has only 3 values).
+ledgerEntrySchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
+
 ledgerEntrySchema.index(
     { organizationId: 1, clientRequestId: 1 },
     { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }

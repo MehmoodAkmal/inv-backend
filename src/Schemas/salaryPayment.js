@@ -1,5 +1,25 @@
 import mongoose from "mongoose";
 
+/**
+ * One cash payout inside a month's salary record. `amount` on the parent is
+ * the running total of these (kept for reports and month close); the
+ * entries record WHEN, FROM WHICH BRANCH and BY WHOM each payout was made,
+ * so the day close can subtract salary paid from that branch's drawer on
+ * that day.
+ *
+ * legacy: true marks the single entry back-filled from a record created
+ * before payments[] existed (amount = old total, paidAt = old paidOn). The
+ * day close skips legacy entries: their real payout time is unknown.
+ */
+const salaryPayoutSchema = new mongoose.Schema({
+    amount:    { type: Number, required: true, min: 0.01 },
+    paidAt:    { type: Date, required: true },
+    branchId:  { type: mongoose.Schema.Types.ObjectId, ref: "Branch" },  // absent on legacy entries
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },    // absent on legacy entries
+    note:      { type: String, trim: true, default: null },
+    legacy:    { type: Boolean, default: undefined },
+}, { _id: false });
+
 const salaryPaymentSchema = new mongoose.Schema({
     organizationId: {
         type: mongoose.Schema.Types.ObjectId,
@@ -54,11 +74,24 @@ const salaryPaymentSchema = new mongoose.Schema({
         ref: "User",
         required: true,
     },
+    payments: {
+        type: [salaryPayoutSchema],
+        // undefined (not []) so records written before this field existed
+        // stay without it: the legacy back-fill matches
+        // { payments: { $exists: false } } and must not race a default [].
+        default: undefined,
+    },
 }, { timestamps: true });
 
 // One record per employee per month — follow-up payments update this
 // document rather than inserting a duplicate row.
 salaryPaymentSchema.index({ organizationId: 1, employeeId: 1, month: 1 }, { unique: true });
+
+// Day close: salary paid out from branch B on local day D. Multikey on the
+// same array (allowed), queried with $elemMatch on branchId + paidAt range so
+// both bounds apply to one entry. Records without payments[] (legacy) are
+// not indexed under any branch and so cost nothing here.
+salaryPaymentSchema.index({ organizationId: 1, "payments.branchId": 1, "payments.paidAt": 1 });
 
 const SalaryPayment = mongoose.model("SalaryPayment", salaryPaymentSchema);
 export default SalaryPayment;

@@ -525,31 +525,31 @@ async function seed() {
     const lastMonth = monthStr(1);
 
     const salaryPaymentDocs = [];
+    // One payout per record, from the employee's branch, so the day close
+    // demo subtracts it on the day it was paid.
+    const salaryDoc = (emp, month, paidOn) => ({
+        organizationId: orgId,
+        branchId:       emp.branchId,
+        employeeId:     emp._id,
+        month,
+        amount:         emp.monthlySalary,
+        paidOn,
+        status:         "paid",
+        note:           null,
+        createdBy:      adminId,
+        payments: [{
+            amount:    emp.monthlySalary,
+            paidAt:    paidOn,
+            branchId:  emp.branchId,
+            createdBy: adminId,
+            note:      null,
+        }],
+    });
     for (const emp of employees) {
         // Last month — all paid
-        salaryPaymentDocs.push({
-            organizationId: orgId,
-            branchId:       emp.branchId,
-            employeeId:     emp._id,
-            month:          lastMonth,
-            amount:         emp.monthlySalary,
-            paidOn:         daysBack(15 + Math.floor(Math.random() * 5)),
-            status:         "paid",
-            note:           null,
-            createdBy:      adminId,
-        });
+        salaryPaymentDocs.push(salaryDoc(emp, lastMonth, daysBack(15 + Math.floor(Math.random() * 5))));
         // This month — paid
-        salaryPaymentDocs.push({
-            organizationId: orgId,
-            branchId:       emp.branchId,
-            employeeId:     emp._id,
-            month:          thisMonth,
-            amount:         emp.monthlySalary,
-            paidOn:         daysBack(Math.floor(Math.random() * 5) + 1),
-            status:         "paid",
-            note:           null,
-            createdBy:      adminId,
-        });
+        salaryPaymentDocs.push(salaryDoc(emp, thisMonth, daysBack(Math.floor(Math.random() * 5) + 1)));
     }
 
     await SalaryPayment.insertMany(salaryPaymentDocs);

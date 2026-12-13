@@ -24,6 +24,9 @@ const supplierLedgerSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 supplierLedgerSchema.index({ organizationId: 1, supplierId: 1, createdAt: -1 });
+// Day close: supplier payments (incl. the part paid at stock in) made from
+// branch B in a time range. Equality on type before the createdAt range.
+supplierLedgerSchema.index({ organizationId: 1, branchId: 1, type: 1, createdAt: -1 });
 supplierLedgerSchema.index(
     { organizationId: 1, clientRequestId: 1 },
     { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
