@@ -390,9 +390,10 @@ export async function listPending({ organizationId }) {
 }
 
 /**
- * Closed days of a month (one branch, or every branch when branchId is null)
- * and the past days of that month (before today) that had sales but were not
- * closed.
+ * Closed days of a month (one branch, or every branch when branchId is null),
+ * the past days of that month (before today) that had sales but were not
+ * closed, and, when the month contains today, where each branch stands today
+ * (todayStatus).
  */
 export async function listMonth({ organizationId, branchId = null, month }) {
     const first = `${month}-01`;
@@ -415,6 +416,7 @@ export async function listMonth({ organizationId, branchId = null, month }) {
     const lastPast = today < nextFirst ? today : nextFirst; // exclusive, for unclosedDays
     const salesEnd = today < nextFirst ? addDays(today, 1) : nextFirst; // exclusive, includes today
     let unclosedDays = [];
+    let todayStatus = [];
     const late = new Map();
     if (first < salesEnd) {
         const isLate = { $eq: ["$afterDayClose", true] };
@@ -431,13 +433,22 @@ export async function listMonth({ organizationId, branchId = null, month }) {
             if (r.lateCount > 0) late.set(`${String(r._id.b)}|${r._id.d}`, { count: r.lateCount, cash: round2(r.lateCash) });
         }
 
+        // Loaded here (not inside the unclosedDays branch) so todayStatus
+        // works on the 1st of the month too, when there are no past days.
+        const branches = await Branch.find({ organizationId, ...(branchId ? { _id: branchId } : {}) })
+            .select("name isActive")
+            .lean();
+        const names = new Map(branches.map((b) => [String(b._id), b.name]));
+
+        if (first <= today && today < nextFirst) {
+            todayStatus = buildTodayStatus({ branches, rows, closes, today });
+        }
+
         if (first < lastPast) {
             // A sent-back (rejected) close does not close the day.
             const keyOf = (c) => `${String(c.branchId?._id ?? c.branchId)}|${c.date}`;
             const closed = new Set(closes.filter((c) => c.status !== "rejected").map(keyOf));
             const rejected = new Map(closes.filter((c) => c.status === "rejected" && c.date < lastPast).map((c) => [keyOf(c), c]));
-            const branches = await Branch.find({ organizationId }).select("name").lean();
-            const names = new Map(branches.map((b) => [String(b._id), b.name]));
             const days = new Map();
             for (const r of rows) {
                 const k = `${String(r._id.b)}|${r._id.d}`;
@@ -465,5 +476,41 @@ export async function listMonth({ organizationId, branchId = null, month }) {
             lateSales: late.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`) ?? { count: 0, cash: 0 },
         })),
         unclosedDays,
+        todayStatus,
     };
+}
+
+/**
+ * One row per branch for today: every active branch, plus an inactive branch
+ * that still has sales or a close today. status "open" = no close yet;
+ * otherwise the close's status (an old close with no status = approved).
+ */
+function buildTodayStatus({ branches, rows, closes, today }) {
+    const salesToday = new Map();
+    for (const r of rows) {
+        if (r._id.d === today) salesToday.set(String(r._id.b), r.saleCount);
+    }
+    const closeToday = new Map();
+    for (const c of closes) {
+        if (c.date === today) closeToday.set(String(c.branchId?._id ?? c.branchId), c);
+    }
+    return branches
+        .map((b) => {
+            const key = String(b._id);
+            const close = closeToday.get(key) ?? null;
+            const saleCount = salesToday.get(key) ?? 0;
+            if (b.isActive === false && !close && saleCount === 0) return null;
+            const status = close ? (close.status ?? "approved") : "open";
+            return {
+                branchId: key,
+                branchName: b.name,
+                saleCount,
+                status,
+                closeId: close ? String(close._id) : null,
+                difference: close ? close.difference : null,
+                rejectReason: status === "rejected" ? (close.decisionNote ?? null) : null,
+            };
+        })
+        .filter(Boolean)
+        .sort((a, b) => String(a.branchName).localeCompare(String(b.branchName)));
 }

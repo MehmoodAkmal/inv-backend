@@ -49,6 +49,11 @@ dayCloseRouter.post("/day-close", ...staff("dayClose", "close"), postDayClose);
 //   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash }],
 //          unclosedDays [{ date, branchId, branchName, saleCount, rejected?, rejectReason? }] }
 //   (days before today with sales and no close, plus sent-back days)
+//          todayStatus [{ branchId, branchName, saleCount, status: "open"|"pending"|"approved"|"rejected",
+//                         closeId, difference, rejectReason }]
+//   (only when the month contains today (Karachi), else []: every active branch in scope, plus an
+//    inactive branch with sales or a close today; "open" = no close yet; sorted by branchName.
+//    Managers and cashiers get their own branch only.)
 dayCloseRouter.get("/day-close", ...staff("dayClose", "view"), getDayCloses);
 
 // Owner approval (owner only, all branches).
