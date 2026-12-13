@@ -38,16 +38,43 @@ export const recordSalaryPayment = async (req, res) => {
         const existing = await SalaryPayment.findOne({ organizationId, employeeId, month });
 
         let salaryPayment;
+        const now = new Date();
+        // One payout entry per request: when, from which branch, by whom.
+        // The day close subtracts these from that branch's drawer on that day.
+        const entry = { amount, paidAt: now, branchId, createdBy: userId, note: note || null };
 
         if (existing) {
-            // Follow-up payment — accumulate the amount and update status/note
-            const newAmount = Math.round((existing.amount + amount) * 100) / 100;
-            existing.amount  = newAmount;
-            existing.status  = status;
-            existing.paidOn  = new Date();
-            existing.note    = note || existing.note;
-            await existing.save();
-            salaryPayment = existing;
+            // Follow-up payment — accumulate the amount and update status/note.
+            // Legacy record (made before payments[] existed): first turn its
+            // total into one legacy entry, so payments[] still adds up to
+            // amount. Only the first writer matches $exists:false; on a record
+            // that already has payments[] this matches nothing.
+            await SalaryPayment.updateOne(
+                { _id: existing._id, payments: { $exists: false } },
+                { $set: { payments: [{ amount: existing.amount, paidAt: existing.paidOn, legacy: true }] } }
+            );
+
+            // One atomic update: concurrent follow-ups can't lose each other's amount.
+            const set = { status, paidOn: now };
+            if (note) set.note = note; // same as before: note || existing note
+            salaryPayment = await SalaryPayment.findOneAndUpdate(
+                { _id: existing._id },
+                { $inc: { amount }, $push: { payments: entry }, $set: set },
+                { returnDocument: "after" }
+            );
+            if (!salaryPayment) throw new Error("Salary record disappeared during update");
+
+            // Keep amount rounded to 2 decimals like before (float sums such as
+            // 0.1 + 0.2). Compare-and-set: skipped if another payment got in first.
+            const rounded = Math.round(salaryPayment.amount * 100) / 100;
+            if (rounded !== salaryPayment.amount) {
+                const fixed = await SalaryPayment.findOneAndUpdate(
+                    { _id: existing._id, amount: salaryPayment.amount },
+                    { $set: { amount: rounded } },
+                    { returnDocument: "after" }
+                );
+                if (fixed) salaryPayment = fixed;
+            }
 
             return res.status(200).json({
                 success: true,
@@ -62,10 +89,11 @@ export const recordSalaryPayment = async (req, res) => {
                 employeeId,
                 month,
                 amount,
-                paidOn:    new Date(),
+                paidOn:    now,
                 status,
                 note:      note || null,
                 createdBy: userId,
+                payments:  [entry],
             });
 
             return res.status(201).json({

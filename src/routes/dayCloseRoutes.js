@@ -18,15 +18,19 @@ const staff = (module, action) => [
 // business-local day (BUSINESS_TIMEZONE). Managers/cashiers: their own branch
 // only (asking for another → 403). Owner: branchId required (list: optional).
 //
-// expectedCash = cashSales − cashRefunds + customerPaymentsCash
+// expectedCash = cashSales − cashRefunds + customerPaymentsCash − expensesPaid − supplierPayments − salaryPayments
 //   cashSales            amountPaid of the day's sales (cash sales in full + amounts paid up front on credit sales)
 //   cashRefunds          SaleReturn.cashRefund of the day's returns
 //   customerPaymentsCash customer payments recorded at the branch that day (not the up-front ones of credit sales)
-//   Expenses are not subtracted (expensesIncluded: false): an Expense doesn't say if it was paid from the drawer.
+//   expensesPaid         expenses of the branch dated that day (all assumed paid from the drawer)
+//   supplierPayments     supplier payments recorded at the branch that day (incl. the part paid at stock in)
+//   salaryPayments       salary payouts from the branch that day (payments[].paidAt; legacy entries skipped)
+//   expensesIncluded: true. expectedCash can be negative.
 //
 // GET /day-close/expected?branchId&date   permission dayClose.view; date default today, never in the future
 //   data { branchId, date, timeZone, from, to, expectedCash, breakdown { cashSales, cashRefunds,
-//          customerPaymentsCash, expensesPaidCash: null }, expensesIncluded, expensesNote, detail }
+//          customerPaymentsCash, expensesPaid, supplierPayments, salaryPayments, expensesPaidCash (= expensesPaid) },
+//          expensesIncluded: true, detail { …, expenseCount, supplierPaymentCount, salaryPaymentCount } }
 dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpectedCash);
 
 // POST /day-close { branchId, date?, countedCash, note? }   permission dayClose.close

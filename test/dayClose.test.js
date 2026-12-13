@@ -61,8 +61,11 @@ describe("day close", () => {
         const d = res.body.data;
         assert.equal(d.date, today);
         assert.equal(d.expectedCash, 300);
-        assert.deepEqual(d.breakdown, { cashSales: 400, cashRefunds: 150, customerPaymentsCash: 50, expensesPaidCash: null });
-        assert.equal(d.expensesIncluded, false);
+        assert.deepEqual(d.breakdown, {
+            cashSales: 400, cashRefunds: 150, customerPaymentsCash: 50,
+            expensesPaid: 0, supplierPayments: 0, salaryPayments: 0, expensesPaidCash: 0,
+        });
+        assert.equal(d.expensesIncluded, true);
         assert.equal(d.detail.cashSalesFull, 300);
         assert.equal(d.detail.creditSalesUpfront, 100);
         assert.equal(d.detail.customerPaymentCount, 1);

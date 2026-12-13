@@ -4,6 +4,9 @@ import SaleReturn from "../Schemas/saleReturn.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import DayClose from "../Schemas/dayClose.js";
 import Branch from "../Schemas/branch.js";
+import Expense from "../Schemas/expense.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
+import SalaryPayment from "../Schemas/salaryPayment.js";
 import { AppError, round2 } from "../utils/transaction.js";
 import {
     addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
@@ -27,8 +30,16 @@ import {
  * never writes that note itself; it is only there if a user typed it).
  * All customer payments are assumed to be cash: LedgerEntry has no payment method.
  *
- * Expenses are NOT subtracted: Expense has no "paid from the drawer / paid by
- * bank" field, so cash expenses can't be told apart (expensesIncluded: false).
+ * Money out of the drawer (all of it is subtracted; there is no "paid by bank"
+ * field, so every payment is assumed to come from the drawer):
+ *   − expensesPaid       Σ Expense.amount of B's expenses dated on D
+ *   − supplierPayments   Σ SupplierLedger.amount, type "payment", recorded at B on D
+ *                        (includes the part paid at stock in, stored the same way)
+ *   − salaryPayments     Σ SalaryPayment.payments[].amount paid from B on D,
+ *                        skipping `legacy` entries (back-filled from records made
+ *                        before payments[] existed; their real payout time is unknown)
+ * expensesIncluded: true. expectedCash may be negative (more paid out than came in).
+ * expensesPaidCash (old field) mirrors expensesPaid for old clients.
  */
 
 const AT_SALE_NOTE = "Partial payment at time of sale";
@@ -63,15 +74,36 @@ export async function requireBranch(organizationId, branchId) {
     return branch;
 }
 
+/** Salary paid out from `branchId` in [start, end), legacy entries skipped: { total, count }. */
+async function salaryPaidOut(organizationId, branchId, start, end) {
+    // ObjectIds, not strings: aggregate() does not cast.
+    const org = new mongoose.Types.ObjectId(String(organizationId));
+    const branch = new mongoose.Types.ObjectId(String(branchId));
+    const entry = { branchId: branch, paidAt: { $gte: start, $lt: end }, legacy: { $ne: true } };
+    // $elemMatch in the first $match keeps both bounds of the payments multikey
+    // index on ONE entry; the second $match keeps only the matching entries.
+    const [row] = await SalaryPayment.aggregate([
+        { $match: { organizationId: org, payments: { $elemMatch: entry } } },
+        { $project: { payments: 1 } },
+        { $unwind: "$payments" },
+        { $match: { "payments.branchId": branch, "payments.paidAt": { $gte: start, $lt: end }, "payments.legacy": { $ne: true } } },
+        { $group: { _id: null, total: { $sum: "$payments.amount" }, count: { $sum: 1 } } },
+    ]);
+    return { total: round2(row?.total ?? 0), count: row?.count ?? 0 };
+}
+
 /** Expected cash in the drawer of `branchId` on local day `date`. */
 export async function expectedCash({ organizationId, branchId, date }) {
     const { start, end } = dayRange(date);
     const base = { organizationId, branchId, createdAt: { $gte: start, $lt: end } };
 
-    const [sales, returns, payments] = await Promise.all([
+    const [sales, returns, payments, expenses, supplierPaid, salary] = await Promise.all([
         Sale.find(base).select("paymentType amountPaid").lean(),
         SaleReturn.find(base).select("cashRefund").lean(),
         LedgerEntry.find({ ...base, type: "payment", ...NOT_AT_SALE }).select("amount").lean(),
+        Expense.find({ organizationId, branchId, date: { $gte: start, $lt: end } }).select("amount").lean(),
+        SupplierLedger.find({ ...base, type: "payment" }).select("amount").lean(),
+        salaryPaidOut(organizationId, branchId, start, end),
     ]);
 
     let cashSalesFull = 0;
@@ -85,6 +117,9 @@ export async function expectedCash({ organizationId, branchId, date }) {
     const cashRefunds = round2(returns.reduce((t, r) => t + (r.cashRefund || 0), 0));
     const customerPaymentsCash = round2(payments.reduce((t, p) => t + p.amount, 0));
     const cashSales = round2(cashSalesFull + creditUpfront);
+    const expensesPaid = round2(expenses.reduce((t, e) => t + e.amount, 0));
+    const supplierPayments = round2(supplierPaid.reduce((t, p) => t + p.amount, 0));
+    const salaryPayments = salary.total;
 
     return {
         branchId: String(branchId),
@@ -92,10 +127,19 @@ export async function expectedCash({ organizationId, branchId, date }) {
         timeZone: businessTimeZone(),
         from: start,
         to: end,
-        expectedCash: round2(cashSales - cashRefunds + customerPaymentsCash),
-        breakdown: { cashSales, cashRefunds, customerPaymentsCash, expensesPaidCash: null },
-        expensesIncluded: false,
-        expensesNote: "Expenses are not subtracted: an expense does not record whether it was paid from the cash drawer.",
+        expectedCash: round2(
+            cashSales - cashRefunds + customerPaymentsCash - expensesPaid - supplierPayments - salaryPayments
+        ),
+        breakdown: {
+            cashSales,
+            cashRefunds,
+            customerPaymentsCash,
+            expensesPaid,
+            supplierPayments,
+            salaryPayments,
+            expensesPaidCash: expensesPaid, // old field, kept for old clients
+        },
+        expensesIncluded: true,
         detail: {
             cashSaleCount,
             creditSaleCount,
@@ -103,6 +147,9 @@ export async function expectedCash({ organizationId, branchId, date }) {
             creditSalesUpfront: round2(creditUpfront),
             refundCount: returns.filter((r) => r.cashRefund > 0).length,
             customerPaymentCount: payments.length,
+            expenseCount: expenses.length,
+            supplierPaymentCount: supplierPaid.length,
+            salaryPaymentCount: salary.count,
         },
     };
 }
@@ -146,7 +193,7 @@ export async function closeDay({ organizationId, branchId, date, countedCash, no
             countedCash: counted,
             difference: round2(counted - exp.expectedCash),
             breakdown: exp.breakdown,
-            expensesIncluded: false,
+            expensesIncluded: exp.expensesIncluded,
             detail: exp.detail,
             note: note || null,
             closedBy: userId,

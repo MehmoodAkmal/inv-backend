@@ -5,8 +5,11 @@ import mongoose from "mongoose";
  * business-local day ("YYYY-MM-DD" in BUSINESS_TIMEZONE).
  *
  * expectedCash = breakdown.cashSales − breakdown.cashRefunds + breakdown.customerPaymentsCash
- *   (expenses are not subtracted: an Expense does not record whether it was
- *   paid from the drawer — expensesIncluded is false, expensesPaidCash null)
+ *              − breakdown.expensesPaid − breakdown.supplierPayments − breakdown.salaryPayments
+ *   (closes saved before money out was counted have no expensesPaid /
+ *   supplierPayments / salaryPayments, expensesIncluded false and
+ *   expensesPaidCash null; newer closes have expensesIncluded true and
+ *   expensesPaidCash = expensesPaid)
  * difference   = countedCash − expectedCash (negative = cash short)
  *
  * One per branch per date; immutable once saved (same guards as MonthClose).
@@ -22,7 +25,11 @@ const dayCloseSchema = new mongoose.Schema({
         cashSales:            { type: Number, default: 0 }, // cash sales + amounts paid up front on credit sales
         cashRefunds:          { type: Number, default: 0 }, // SaleReturn.cashRefund
         customerPaymentsCash: { type: Number, default: 0 }, // customer payments recorded at the branch (not at sale time)
-        expensesPaidCash:     { type: Number, default: null }, // not known (see above)
+        expensesPaidCash:     { type: Number, default: null }, // old field: null on old closes, = expensesPaid on new ones
+        // Money out (absent on closes saved before it was counted; no default so they stay absent)
+        expensesPaid:         { type: Number },
+        supplierPayments:     { type: Number },
+        salaryPayments:       { type: Number },
     },
     expensesIncluded: { type: Boolean, default: false },
     detail:   { type: mongoose.Schema.Types.Mixed, default: undefined }, // counts and split of the figures above
