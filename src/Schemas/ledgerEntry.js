@@ -79,6 +79,11 @@ const ledgerEntrySchema = new mongoose.Schema({
         // referenceSaleId + note "Partial payment at time of sale" + no
         // clientRequestId (see services/dayCloseService.js).
     },
+    afterDayClose: {
+        type: Boolean,
+        // true when written after the branch's day was already closed (see
+        // DayCloseChange). No default: old and normal entries stay without it.
+    },
 }, { timestamps: true }); // createdAt is the canonical transaction timestamp
 
 // Customer statement query: "show full ledger for customer X, newest first"

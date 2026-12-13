@@ -1,0 +1,36 @@
+/**
+ * The models whose indexes `npm run migrate:indexes` syncs (see
+ * migrateIndexes.js for the history). Kept in its own module, without a DB
+ * connection, so tests can check the migration plan on an in-memory DB.
+ */
+import Item from "../Schemas/item.js";
+import Sale from "../Schemas/sale.js";
+import LedgerEntry from "../Schemas/ledgerEntry.js";
+import StockTransfer from "../Schemas/stockTransfer.js";
+import StockAdjustment from "../Schemas/stockAdjustment.js";
+import StockCount from "../Schemas/stockCount.js";
+import SaleReturn from "../Schemas/saleReturn.js";
+import MonthClose from "../Schemas/monthClose.js";
+import StockBatch from "../Schemas/stockBatch.js";
+import StockMovement from "../Schemas/stockMovement.js";
+import DayClose from "../Schemas/dayClose.js";
+import Supplier from "../Schemas/supplier.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
+import SalaryPayment from "../Schemas/salaryPayment.js";
+import DayCloseChange from "../Schemas/dayCloseChange.js";
+
+export const INDEX_MODELS = [
+    Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose,
+    StockBatch, StockMovement, DayClose, Supplier, SupplierLedger, SalaryPayment,
+    DayCloseChange,
+];
+
+/** Dry-run plan: what syncIndexes() would create and drop, per model. */
+export async function indexPlan(models = INDEX_MODELS) {
+    const plan = [];
+    for (const model of models) {
+        const { toDrop, toCreate } = await model.diffIndexes();
+        plan.push({ model: model.modelName, toCreate, toDrop });
+    }
+    return plan;
+}

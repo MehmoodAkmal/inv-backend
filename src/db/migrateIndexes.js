@@ -22,6 +22,13 @@
  *       DayClose { organizationId, status } partial { status: "pending" }
  *     (the unique { organizationId, branchId, date } index is unchanged and kept;
  *      Sale.afterDayClose and reviewReasons "day_closed" need no index.)
+ *   - Lock closed days, Step 1: new DayCloseChange collection (change log of
+ *     closed days), one new index, nothing dropped:
+ *       DayCloseChange { organizationId, branchId, date }
+ *     (the model list now lives in db/indexModels.js, shared with the tests.)
+ *     (the new optional afterDayClose / closedDayReason / closedDayBy fields
+ *      on Expense, LedgerEntry, SupplierLedger, SaleReturn and
+ *      SalaryPayment.payments[] need no index.)
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that
@@ -30,35 +37,20 @@
  */
 import "dotenv/config";
 import mongoose from "mongoose";
-import Item from "../Schemas/item.js";
-import Sale from "../Schemas/sale.js";
-import LedgerEntry from "../Schemas/ledgerEntry.js";
-import StockTransfer from "../Schemas/stockTransfer.js";
-import StockAdjustment from "../Schemas/stockAdjustment.js";
-import StockCount from "../Schemas/stockCount.js";
-import SaleReturn from "../Schemas/saleReturn.js";
-import MonthClose from "../Schemas/monthClose.js";
-import StockBatch from "../Schemas/stockBatch.js";
-import StockMovement from "../Schemas/stockMovement.js";
-import DayClose from "../Schemas/dayClose.js";
-import Supplier from "../Schemas/supplier.js";
-import SupplierLedger from "../Schemas/supplierLedger.js";
-import SalaryPayment from "../Schemas/salaryPayment.js";
+import { INDEX_MODELS, indexPlan } from "./indexModels.js";
 
 const dryRun = process.argv.includes("--dry-run");
 
 await mongoose.connect(process.env.MONGODB_URI);
-for (const model of [
-    Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose,
-    StockBatch, StockMovement, DayClose, Supplier, SupplierLedger, SalaryPayment,
-]) {
-    if (dryRun) {
-        const { toDrop, toCreate } = await model.diffIndexes();
+if (dryRun) {
+    for (const { model, toCreate, toDrop } of await indexPlan()) {
         const create = toCreate.map((spec) => JSON.stringify(spec));
-        console.log(`${model.modelName}: create [${create.join(", ")}] drop [${toDrop.join(", ")}]`);
-        continue;
+        console.log(`${model}: create [${create.join(", ")}] drop [${toDrop.join(", ")}]`);
     }
-    const dropped = await model.syncIndexes();
-    console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
+} else {
+    for (const model of INDEX_MODELS) {
+        const dropped = await model.syncIndexes();
+        console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
+    }
 }
 await mongoose.disconnect();

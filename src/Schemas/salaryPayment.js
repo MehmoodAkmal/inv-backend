@@ -18,6 +18,9 @@ const salaryPayoutSchema = new mongoose.Schema({
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },    // absent on legacy entries
     note:      { type: String, trim: true, default: null },
     legacy:    { type: Boolean, default: undefined },
+    // true when paid out after the branch's day was already closed (see
+    // DayCloseChange). No default: old and normal payouts stay without it.
+    afterDayClose: { type: Boolean },
 }, { _id: false });
 
 const salaryPaymentSchema = new mongoose.Schema({

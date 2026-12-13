@@ -48,6 +48,9 @@ const saleReturnSchema = new mongoose.Schema({
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
 
     clientRequestId: { type: String, trim: true },
+    // true when saved after the branch's day was already closed (see
+    // DayCloseChange). No default: old and normal returns stay without it.
+    afterDayClose: { type: Boolean },
 }, { timestamps: true });
 
 saleReturnSchema.index(

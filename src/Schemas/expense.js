@@ -40,6 +40,14 @@ const expenseSchema = new mongoose.Schema({
         ref: "User",
         required: true,
     },
+    // Lock closed days. All three are optional with NO default, so old and
+    // normal expenses never store them:
+    //   afterDayClose   true when created/edited/deleted while its day was closed
+    //   closedDayReason the owner's override reason for a locked past day
+    //   closedDayBy     who made that override
+    afterDayClose:   { type: Boolean },
+    closedDayReason: { type: String, trim: true, maxlength: 300 },
+    closedDayBy:     { type: mongoose.Schema.Types.ObjectId, ref: "User" },
 }, { timestamps: true });
 
 // Primary reporting query: expenses for a branch within a date range
