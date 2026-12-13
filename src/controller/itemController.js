@@ -5,7 +5,7 @@ import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
 import * as itemService from "../services/itemService.js";
-import { generateItemSku } from "../services/itemService.js";
+import { generateItemSku, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 
@@ -179,6 +179,21 @@ export const updateItem = async (req, res) => {
         const item = await Item.findOne({ _id: id, organizationId });
         if (!item) {
             return res.status(404).json({ success: false, message: "Item not found" });
+        }
+
+        // Selling price can't go below cost — but only checked when a price
+        // actually changes, so a legacy product already selling below cost
+        // can still be renamed or re-categorised.
+        if (value.costPrice !== undefined || value.sellingPrice !== undefined) {
+            const newCost = value.costPrice ?? item.costPrice;
+            const newSell = value.sellingPrice ?? item.sellingPrice;
+            const priceChanged = newCost !== item.costPrice || newSell !== item.sellingPrice;
+            if (priceChanged && newSell < newCost) {
+                return fail(res, 400, PRICE_BELOW_COST_MESSAGE, {
+                    code: "BUSINESS_RULE",
+                    errors: { sellingPrice: PRICE_BELOW_COST_MESSAGE },
+                });
+            }
         }
 
         // If categoryId is being changed, verify the new category belongs to this org

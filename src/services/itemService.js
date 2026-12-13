@@ -74,6 +74,19 @@ export const generateItemSku = async (organizationId, itemName, categoryName, se
     return candidateSku;
 };
 
+export const PRICE_BELOW_COST_MESSAGE = "Selling price can't be lower than cost price";
+
+/**
+ * A product may not sell below what it costs (equal is fine). Used when a
+ * product is created or its prices are edited — never on stock in, where a
+ * supplier raising the cost is real and must not block the stock.
+ */
+export function assertPriceNotBelowCost({ costPrice, sellingPrice }) {
+    if (typeof costPrice === "number" && typeof sellingPrice === "number" && sellingPrice < costPrice) {
+        throw new AppError(400, PRICE_BELOW_COST_MESSAGE, { code: "BUSINESS_RULE", field: "sellingPrice" });
+    }
+}
+
 /**
  * Create a product and, optionally, the stock the shop already has of it —
  * all in one transaction. Each opening-stock row is recorded exactly like
@@ -96,6 +109,9 @@ export async function createItem(input) {
         const existing = await replay(organizationId, idempotencyKey);
         if (existing) return existing;
     }
+
+    // After the replay check, so a retried key still returns the first item.
+    assertPriceNotBelowCost(input.data);
 
     try {
         const result = await runInTransaction((session) => createInSession(input, session));
