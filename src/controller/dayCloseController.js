@@ -1,6 +1,6 @@
 import joi from "joi";
 import { AppError, sendError } from "../utils/transaction.js";
-import { objectId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
+import { objectId, resolveBranch, failValidation, assertId } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { todayLocal } from "../utils/period.js";
 import * as dayClose from "../services/dayCloseService.js";
@@ -38,6 +38,15 @@ const listSchema = joi.object({
         .messages({ "string.pattern.base": "month must be in YYYY-MM format" }),
 });
 
+const approveSchema = joi.object({
+    note: joi.string().trim().max(500).optional().allow("", null),
+});
+
+const rejectSchema = joi.object({
+    reason: joi.string().trim().max(500).required()
+        .messages({ "string.empty": "Please write why the day is sent back", "any.required": "Please write why the day is sent back" }),
+});
+
 // GET /day-close/expected?branchId&date
 export const getExpectedCash = async (req, res) => {
     try {
@@ -70,6 +79,7 @@ export const postDayClose = async (req, res) => {
             leftInDrawer: value.leftInDrawer,
             denominations: value.denominations,
             userId: req.user.id,
+            role: req.user.role,
         });
         return res.status(201).json({ success: true, message: `Day ${date} closed`, data });
     } catch (err) {
@@ -97,5 +107,45 @@ export const getDayCloses = async (req, res) => {
         return res.status(200).json({ success: true, message: "Day closes fetched", data });
     } catch (err) {
         return sendError(res, err, "getDayCloses");
+    }
+};
+
+// GET /day-close/pending — owner: closes waiting for approval, all branches
+export const getPendingCloses = async (req, res) => {
+    try {
+        const data = await dayClose.listPending({ organizationId: req.user.organizationId });
+        return res.status(200).json({ success: true, message: "Pending day closes fetched", data });
+    } catch (err) {
+        return sendError(res, err, "getPendingCloses");
+    }
+};
+
+// POST /day-close/:id/approve { note? } — owner
+export const approveDayClose = async (req, res) => {
+    try {
+        const { error, value } = validateInput(approveSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        assertId(req.params.id, "Day close");
+        const data = await dayClose.approveClose({
+            organizationId: req.user.organizationId, closeId: req.params.id, userId: req.user.id, note: value.note,
+        });
+        return res.status(200).json({ success: true, message: `Day ${data.date} approved`, data });
+    } catch (err) {
+        return sendError(res, err, "approveDayClose");
+    }
+};
+
+// POST /day-close/:id/reject { reason } — owner
+export const rejectDayClose = async (req, res) => {
+    try {
+        const { error, value } = validateInput(rejectSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        assertId(req.params.id, "Day close");
+        const data = await dayClose.rejectClose({
+            organizationId: req.user.organizationId, closeId: req.params.id, userId: req.user.id, reason: value.reason,
+        });
+        return res.status(200).json({ success: true, message: `Day ${data.date} sent back`, data });
+    } catch (err) {
+        return sendError(res, err, "rejectDayClose");
     }
 };

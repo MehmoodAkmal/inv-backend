@@ -1,5 +1,7 @@
 import express from "express";
-import { getExpectedCash, postDayClose, getDayCloses } from "../controller/dayCloseController.js";
+import {
+    getExpectedCash, postDayClose, getDayCloses, getPendingCloses, approveDayClose, rejectDayClose,
+} from "../controller/dayCloseController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -34,14 +36,31 @@ const staff = (module, action) => [
 dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpectedCash);
 
 // POST /day-close { branchId, date?, countedCash, note? }   permission dayClose.close
-//   date ≤ today (local). Same branch + date twice → 409. Saved record can't be changed.
+//   date ≤ today (local). Owner's close: status "approved" at once; manager/cashier: "pending".
+//   Day already closed → 409 ("<date> is already closed for this branch", or
+//   "This day is waiting for the owner's OK" when pending). A sent-back (rejected)
+//   day can be closed again: the old figures move to attempts[].
 //   201 data { id, branchId, branchName, date, expectedCash, countedCash, difference (counted − expected),
-//              breakdown, expensesIncluded, detail, note, closedBy, closedAt }
+//              breakdown, expensesIncluded, detail, note, closedBy, closedAt,
+//              status, decidedBy, decidedAt, decisionNote, attempts }
 dayCloseRouter.post("/day-close", ...staff("dayClose", "close"), postDayClose);
 
 // GET /day-close?branchId&month=YYYY-MM   permission dayClose.view; month default this month
-//   data { month, branchId, today, timeZone, closes [...as above...],
-//          unclosedDays [{ date, branchId, branchName, saleCount }] }  (days before today with sales and no close)
+//   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash }],
+//          unclosedDays [{ date, branchId, branchName, saleCount, rejected?, rejectReason? }] }
+//   (days before today with sales and no close, plus sent-back days)
 dayCloseRouter.get("/day-close", ...staff("dayClose", "view"), getDayCloses);
+
+// Owner approval (owner only, all branches).
+const owner = [authentication, authorization("admin"), branchScope];
+
+// GET /day-close/pending   data { closes [...as above, oldest day first, max 50], total }
+dayCloseRouter.get("/day-close/pending", ...owner, getPendingCloses);
+
+// POST /day-close/:id/approve { note? }   200 data = the close (status "approved")
+// POST /day-close/:id/reject  { reason }  200 data = the close (status "rejected", figures kept)
+//   Not in the organization → 404; not pending any more → 409.
+dayCloseRouter.post("/day-close/:id/approve", ...owner, approveDayClose);
+dayCloseRouter.post("/day-close/:id/reject", ...owner, rejectDayClose);
 
 export default dayCloseRouter;

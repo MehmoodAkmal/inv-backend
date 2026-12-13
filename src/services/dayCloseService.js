@@ -173,10 +173,20 @@ export async function expectedCash({ organizationId, branchId, date }) {
     };
 }
 
+/** { id, name } for a populated user, else the raw id (or null). */
+function person(u) {
+    if (u && typeof u === "object" && u.firstName !== undefined) {
+        return { id: String(u._id), name: `${u.firstName ?? ""} ${u.lastName ?? ""}`.trim() };
+    }
+    return u ?? null;
+}
+
+/** A sent-back attempt as stored, with closedBy / decidedBy as { id, name } when populated. */
+function shapeAttempt(a) {
+    return { ...a, closedBy: person(a.closedBy), decidedBy: person(a.decidedBy) };
+}
+
 function shape(doc) {
-    const by = doc.closedBy && typeof doc.closedBy === "object" && doc.closedBy.firstName !== undefined
-        ? { id: String(doc.closedBy._id), name: `${doc.closedBy.firstName ?? ""} ${doc.closedBy.lastName ?? ""}`.trim() }
-        : doc.closedBy;
     return {
         id: String(doc._id),
         branchId: String(doc.branchId?._id ?? doc.branchId),
@@ -195,27 +205,66 @@ function shape(doc) {
         handedOver: doc.handedOver,
         denominations: doc.denominations,
         note: doc.note,
-        closedBy: by,
+        closedBy: person(doc.closedBy),
         closedAt: doc.closedAt,
+        // Step C: owner approval. Closes saved before Step C have no status
+        // and count as approved.
+        status: doc.status ?? "approved",
+        decidedBy: person(doc.decidedBy),
+        decidedAt: doc.decidedAt ?? null,
+        decisionNote: doc.decisionNote ?? null,
+        attempts: (doc.attempts ?? []).map(shapeAttempt),
     };
 }
 
+const USER_FIELDS = "firstName lastName";
+const populateClose = (q) => q
+    .populate("branchId", "name")
+    .populate("closedBy", USER_FIELDS)
+    .populate("decidedBy", USER_FIELDS)
+    .populate("attempts.closedBy", USER_FIELDS)
+    .populate("attempts.decidedBy", USER_FIELDS);
+
+export const PENDING_MESSAGE = "This day is waiting for the owner's OK";
+const alreadyClosed = (date) => `${date} is already closed for this branch`;
+
+/** The 409 for a close that exists and is not sent back. */
+function closedConflict(existing, date) {
+    if (existing?.status === "pending") return new AppError(409, PENDING_MESSAGE);
+    return new AppError(409, alreadyClosed(date));
+}
+
+/** The figures and decision of a sent-back close, as pushed into attempts[]. */
+function attemptSnapshot(doc) {
+    const keys = [
+        "expectedCash", "countedCash", "difference", "breakdown", "detail", "expensesIncluded",
+        "openingCash", "openingFrom", "leftInDrawer", "handedOver", "denominations", "note",
+        "closedBy", "closedAt", "status", "decidedBy", "decidedAt", "decisionNote",
+    ];
+    const snap = {};
+    for (const k of keys) if (doc[k] !== undefined && doc[k] !== null) snap[k] = doc[k];
+    return snap;
+}
+
 /**
- * Close the drawer of `branchId` for `date`. 409 when already closed.
+ * Close the drawer of `branchId` for `date`.
+ * Owner (role admin): approved at once. Manager / cashier: pending until the
+ * owner approves it. A sent-back (rejected) close is closed again on the same
+ * document: its old figures and decision are pushed into attempts[].
+ * 409 when the day is pending (PENDING_MESSAGE) or already closed.
  * openingCash missing (old app) → the suggested opening, or 0.
  * leftInDrawer optional; when given 0 ≤ left ≤ counted, handedOver = counted − left.
  * |difference| > DIFF_REASON_THRESHOLD needs a note.
  */
 export async function closeDay({
     organizationId, branchId, date, countedCash, note, userId,
-    openingCash, leftInDrawer, denominations,
+    openingCash, leftInDrawer, denominations, role,
 }) {
     const branch = await requireBranch(organizationId, branchId);
     if (!branch.isActive) throw new AppError(400, "Branch is inactive");
 
-    if (await DayClose.exists({ organizationId, branchId, date })) {
-        throw new AppError(409, `${date} is already closed for this branch`);
-    }
+    const existing = await DayClose.findOne({ organizationId, branchId, date }).lean();
+    if (existing && existing.status !== "rejected") throw closedConflict(existing, date);
 
     const counted = round2(countedCash);
     let left = null;
@@ -237,29 +286,107 @@ export async function closeDay({
             { code: "BUSINESS_RULE", field: "note" });
     }
 
+    const now = new Date();
+    const decision = role === "admin"
+        ? { status: "approved", decidedBy: userId, decidedAt: now }
+        : { status: "pending" };
+    const figures = {
+        expectedCash: expected,
+        countedCash: counted,
+        difference,
+        breakdown: exp.breakdown,
+        expensesIncluded: exp.expensesIncluded,
+        openingCash: opening,
+        openingFrom: exp.openingFrom,
+        leftInDrawer: left,
+        handedOver: left === null ? null : round2(counted - left),
+        detail: exp.detail,
+        note: reason || null,
+        closedBy: userId,
+        closedAt: now,
+    };
+
+    if (existing) {
+        // Re-close after the owner sent it back (compare-and-set on "rejected").
+        // Users stay ids here, as in the response of a new close.
+        const updated = await DayClose.findOneAndUpdate(
+            { _id: existing._id, organizationId, status: "rejected" },
+            {
+                $push: { attempts: attemptSnapshot(existing) },
+                $set: {
+                    ...figures,
+                    denominations: denominations ?? null,
+                    decidedBy: null, decidedAt: null, decisionNote: null,
+                    ...decision,
+                },
+            },
+            { dayCloseWorkflow: true, returnDocument: "after" },
+        ).lean();
+        if (!updated) {
+            // Someone else closed it again (or it changed) in the meantime.
+            const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();
+            throw closedConflict(now2, date);
+        }
+        return { ...shape(updated), branchName: branch.name };
+    }
+
     try {
         const [doc] = await DayClose.create([{
             organizationId, branchId, date,
-            expectedCash: expected,
-            countedCash: counted,
-            difference,
-            breakdown: exp.breakdown,
-            expensesIncluded: exp.expensesIncluded,
-            openingCash: opening,
-            openingFrom: exp.openingFrom,
-            leftInDrawer: left,
-            handedOver: left === null ? null : round2(counted - left),
+            ...figures,
             ...(denominations ? { denominations } : {}),
-            detail: exp.detail,
-            note: reason || null,
-            closedBy: userId,
-            closedAt: new Date(),
+            ...decision,
         }]);
         return { ...shape(doc.toObject()), branchName: branch.name };
     } catch (err) {
-        if (err?.code === 11000) throw new AppError(409, `${date} is already closed for this branch`);
+        if (err?.code === 11000) {
+            const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();
+            throw closedConflict(now2, date);
+        }
         throw err;
     }
+}
+
+/**
+ * Owner decision on a pending close: approve (optional note) or send back
+ * (reason required). Compare-and-set on status "pending", so two decisions
+ * can't both land. 404 when the close is not in the organization, 409 when it
+ * is no longer pending. A sent-back close keeps its figures; they are pushed
+ * into attempts[] when it is closed again.
+ */
+async function decide({ organizationId, closeId, userId, status, note }) {
+    const updated = await populateClose(DayClose.findOneAndUpdate(
+        { _id: closeId, organizationId, status: "pending" },
+        { $set: { status, decidedBy: userId, decidedAt: new Date(), decisionNote: note || null } },
+        { dayCloseWorkflow: true, returnDocument: "after" },
+    )).lean();
+    if (updated) return shape(updated);
+
+    const existing = await DayClose.findOne({ _id: closeId, organizationId }).select("status").lean();
+    if (!existing) throw new AppError(404, "Day close not found");
+    if (existing.status === "rejected") throw new AppError(409, "This day close was already sent back");
+    throw new AppError(409, "This day close was already approved");
+}
+
+export function approveClose({ organizationId, closeId, userId, note }) {
+    const text = typeof note === "string" ? note.trim() : "";
+    return decide({ organizationId, closeId, userId, status: "approved", note: text });
+}
+
+export function rejectClose({ organizationId, closeId, userId, reason }) {
+    return decide({ organizationId, closeId, userId, status: "rejected", note: String(reason).trim() });
+}
+
+export const PENDING_LIMIT = 50;
+
+/** Closes waiting for the owner, all branches, oldest day first (at most PENDING_LIMIT). */
+export async function listPending({ organizationId }) {
+    const filter = { organizationId, status: "pending" };
+    const [closes, total] = await Promise.all([
+        populateClose(DayClose.find(filter)).sort({ date: 1, _id: 1 }).limit(PENDING_LIMIT).lean(),
+        DayClose.countDocuments(filter),
+    ]);
+    return { closes: closes.map(shape), total };
 }
 
 /**
@@ -278,30 +405,54 @@ export async function listMonth({ organizationId, branchId = null, month }) {
         ? { organizationId: toId(organizationId), branchId: toId(branchId) }
         : { organizationId: toId(organizationId) };
 
-    const closes = await DayClose.find({ ...scope, date: { $gte: first, $lt: nextFirst } })
-        .populate("branchId", "name")
-        .populate("closedBy", "firstName lastName")
+    const closes = await populateClose(DayClose.find({ ...scope, date: { $gte: first, $lt: nextFirst } }))
         .sort({ date: 1 })
         .lean();
 
-    // Days with sales, before today, in this month
-    const lastPast = today < nextFirst ? today : nextFirst; // exclusive
+    // Sales per branch and day of this month up to today: the sale count
+    // (for unclosed past days) and the sales made after the day was closed
+    // (afterDayClose: late sales, shown on the close).
+    const lastPast = today < nextFirst ? today : nextFirst; // exclusive, for unclosedDays
+    const salesEnd = today < nextFirst ? addDays(today, 1) : nextFirst; // exclusive, includes today
     let unclosedDays = [];
-    if (first < lastPast) {
+    const late = new Map();
+    if (first < salesEnd) {
+        const isLate = { $eq: ["$afterDayClose", true] };
         const rows = await Sale.aggregate([
-            { $match: { ...scope, createdAt: { $gte: localMidnight(first, tz), $lt: localMidnight(lastPast, tz) } } },
+            { $match: { ...scope, createdAt: { $gte: localMidnight(first, tz), $lt: localMidnight(salesEnd, tz) } } },
             { $group: {
                 _id: { b: "$branchId", d: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: tz } } },
                 saleCount: { $sum: 1 },
+                lateCount: { $sum: { $cond: [isLate, 1, 0] } },
+                lateCash: { $sum: { $cond: [isLate, "$amountPaid", 0] } },
             } },
         ]);
-        const closed = new Set(closes.map((c) => `${String(c.branchId?._id ?? c.branchId)}|${c.date}`));
-        const branches = await Branch.find({ organizationId }).select("name").lean();
-        const names = new Map(branches.map((b) => [String(b._id), b.name]));
-        unclosedDays = rows
-            .filter((r) => !closed.has(`${String(r._id.b)}|${r._id.d}`))
-            .map((r) => ({ date: r._id.d, branchId: String(r._id.b), branchName: names.get(String(r._id.b)) ?? null, saleCount: r.saleCount }))
-            .sort((a, b) => a.date.localeCompare(b.date) || String(a.branchName).localeCompare(String(b.branchName)));
+        for (const r of rows) {
+            if (r.lateCount > 0) late.set(`${String(r._id.b)}|${r._id.d}`, { count: r.lateCount, cash: round2(r.lateCash) });
+        }
+
+        if (first < lastPast) {
+            // A sent-back (rejected) close does not close the day.
+            const keyOf = (c) => `${String(c.branchId?._id ?? c.branchId)}|${c.date}`;
+            const closed = new Set(closes.filter((c) => c.status !== "rejected").map(keyOf));
+            const rejected = new Map(closes.filter((c) => c.status === "rejected" && c.date < lastPast).map((c) => [keyOf(c), c]));
+            const branches = await Branch.find({ organizationId }).select("name").lean();
+            const names = new Map(branches.map((b) => [String(b._id), b.name]));
+            const days = new Map();
+            for (const r of rows) {
+                const k = `${String(r._id.b)}|${r._id.d}`;
+                if (r._id.d >= lastPast || closed.has(k)) continue;
+                days.set(k, { date: r._id.d, branchId: String(r._id.b), branchName: names.get(String(r._id.b)) ?? null, saleCount: r.saleCount });
+            }
+            // Sent-back days are listed even without sales.
+            for (const [k, c] of rejected) {
+                const b = String(c.branchId?._id ?? c.branchId);
+                const day = days.get(k) ?? { date: c.date, branchId: b, branchName: names.get(b) ?? null, saleCount: 0 };
+                days.set(k, { ...day, rejected: true, rejectReason: c.decisionNote ?? null });
+            }
+            unclosedDays = [...days.values()]
+                .sort((a, b) => a.date.localeCompare(b.date) || String(a.branchName).localeCompare(String(b.branchName)));
+        }
     }
 
     return {
@@ -309,7 +460,10 @@ export async function listMonth({ organizationId, branchId = null, month }) {
         branchId: branchId ? String(branchId) : null,
         today,
         timeZone: tz,
-        closes: closes.map(shape),
+        closes: closes.map((c) => ({
+            ...shape(c),
+            lateSales: late.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`) ?? { count: 0, cash: 0 },
+        })),
         unclosedDays,
     };
 }

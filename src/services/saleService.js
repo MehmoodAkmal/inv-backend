@@ -6,6 +6,7 @@ import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import MonthClose from "../Schemas/monthClose.js";
+import DayClose from "../Schemas/dayClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
 import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
@@ -104,6 +105,16 @@ async function createSaleInSession(input, session) {
     const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true })
         .session(session).lean();
     if (!branch) throw new AppError(400, "Branch not found or inactive");
+
+    // Late sale: the sale's business day (after any month-close shift, so the
+    // day it is really recorded on) already has a close that was not sent
+    // back. The sale is kept and flagged "day_closed" for review. Only a read,
+    // never an error. Run after the branch check (not in parallel): operations
+    // inside one transaction session must not run concurrently.
+    const saleDay = localDateString(timing?.createdAt ?? new Date());
+    const afterDayClose = Boolean(await DayClose.exists({
+        organizationId, branchId, date: saleDay, status: { $ne: "rejected" },
+    }).session(session));
 
     // ── Items ──────────────────────────────────────────────────────────────
     const requestedIds = items.map((l) => l.itemId.toString());
@@ -225,14 +236,16 @@ async function createSaleInSession(input, session) {
             soldAtOriginal: timing?.soldAtOriginal ?? null,
             offlineNote: timing?.offlineNote ?? null,
         } : {}),
-        ...(anyShort || anyPriceChanged ? {
+        ...(anyShort || anyPriceChanged || afterDayClose ? {
             needsReview: true,
             reviewStatus: "pending",
             reviewReasons: [
                 ...(anyShort ? ["short_stock"] : []),
                 ...(anyPriceChanged ? ["price_changed"] : []),
+                ...(afterDayClose ? ["day_closed"] : []),
             ],
         } : {}),
+        ...(afterDayClose ? { afterDayClose: true } : {}),
         ...at,
     }], { session });
 
@@ -301,18 +314,31 @@ export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted"];
  * adjusted automatically: "stock_corrected" says someone fixed the stock
  * (e.g. a stock adjustment or count), "accepted" says the shortage is accepted.
  */
+export const STOCK_CORRECTED_NEEDS_SHORT =
+    "Stock corrected is only for sales that sold more than the branch had. Use accepted instead.";
+
+/**
+ * "stock_corrected" needs a short_stock reason. Sales flagged before
+ * reviewReasons existed (no reasons stored) were all short_stock ones.
+ */
+const HAS_SHORT_STOCK = { $or: [{ reviewReasons: "short_stock" }, { reviewReasons: { $exists: false } }] };
+
 export async function reviewSale({ organizationId, saleId, allowedBranchId, userId, resolution, note }) {
     const filter = { _id: saleId, organizationId, needsReview: true };
     if (allowedBranchId) filter.branchId = allowedBranchId;
 
     const updated = await Sale.findOneAndUpdate(
-        { ...filter, reviewStatus: "pending" },
+        { ...filter, reviewStatus: "pending", ...(resolution === "stock_corrected" ? HAS_SHORT_STOCK : {}) },
         { $set: { reviewStatus: resolution, reviewedBy: userId, reviewedAt: new Date(), reviewNote: note || null } },
         { returnDocument: "after" }
     );
     if (updated) return updated;
 
-    const existing = await Sale.findOne(filter).select("reviewStatus").lean();
+    const existing = await Sale.findOne(filter).select("reviewStatus reviewReasons").lean();
     if (!existing) throw new AppError(404, "Sale not found or does not need review");
-    throw new AppError(409, `This sale was already reviewed (${existing.reviewStatus})`);
+    if (existing.reviewStatus !== "pending") {
+        throw new AppError(409, `This sale was already reviewed (${existing.reviewStatus})`);
+    }
+    // Still pending, so the short_stock condition is what failed.
+    throw new AppError(400, STOCK_CORRECTED_NEEDS_SHORT, { code: "BUSINESS_RULE", field: "resolution" });
 }
