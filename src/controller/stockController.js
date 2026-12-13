@@ -246,7 +246,8 @@ export const getStockMovementHistory = async (req, res) => {
         const skip = (page - 1) * limit;
         const filter = { organizationId };
 
-        if (role === "manager") {
+        // Manager and cashier: own branch only (query branchId ignored)
+        if (role !== "admin") {
             const locked = req.allowedBranchId;
             if (!locked) return fail(res, 400, "No branch assigned to your account");
             filter.branchId = locked;
@@ -293,9 +294,12 @@ export const getStockBatches = async (req, res) => {
         if (status) filter.status = status;
         else filter.status = "active";
 
-        if (role === "manager") {
+        // Manager and cashier: own branch only (query branchId ignored); no
+        // branch assigned → 400, never the whole organization.
+        if (role !== "admin") {
             const allowed = req.allowedBranchId?.toString();
-            if (allowed) filter.branchId = allowed;
+            if (!allowed) return fail(res, 400, "No branch assigned to your account");
+            filter.branchId = allowed;
         }
 
         const batches = await StockBatch.find(filter)

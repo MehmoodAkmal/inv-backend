@@ -131,9 +131,10 @@ export const getProfitLoss = async (req, res) => {
         const { organizationId, role } = req.user;
         const orgId = new mongoose.Types.ObjectId(organizationId);
 
-        // Branch scoping
+        // Branch scoping: manager and cashier always get their own branch
+        // (a branchId in the query is ignored for them)
         let branchId = null;
-        if (role === "manager") {
+        if (role !== "admin") {
             if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
             branchId = new mongoose.Types.ObjectId(req.allowedBranchId);
         } else if (req.query.branchId) {
@@ -321,8 +322,9 @@ export const getLowStockAlert = async (req, res) => {
         const { organizationId, role } = req.user;
         const orgId = new mongoose.Types.ObjectId(organizationId);
 
+        // Manager and cashier: own branch only (query branchId ignored)
         let branchFilter = {};
-        if (role === "manager") {
+        if (role !== "admin") {
             if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
             branchFilter = { branchId: new mongoose.Types.ObjectId(req.allowedBranchId) };
         } else if (req.query.branchId) {
