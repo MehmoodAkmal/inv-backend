@@ -127,8 +127,9 @@ export const getSalaryPayments = async (req, res) => {
 
         const filter = { organizationId };
 
-        // Branch scoping — manager is always locked to their own branch
-        if (role === "manager") {
+        // Branch scoping — manager and cashier are always locked to their own
+        // branch (a branchId in the query is ignored for them)
+        if (role !== "admin") {
             const locked = req.allowedBranchId;
             if (!locked) return fail(res, 400, "No branch assigned to your account");
             filter.branchId = locked;

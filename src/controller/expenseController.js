@@ -124,8 +124,9 @@ export const getExpenses = async (req, res) => {
 
         const filter = { organizationId };
 
-        // Branch scoping
-        if (role === "manager") {
+        // Branch scoping: manager and cashier always see their own branch only
+        // (a branchId in the query is ignored for them)
+        if (role !== "admin") {
             const locked = req.allowedBranchId;
             if (!locked) return fail(res, 400, "No branch assigned to your account");
             filter.branchId = locked;

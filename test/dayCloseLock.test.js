@@ -506,3 +506,75 @@ describe("branch fixes for cashiers", () => {
         assert.equal(ok.status, 201, ok.body.message);
     });
 });
+
+describe("list scoping: every non-admin sees their own branch only", () => {
+    async function twoBranches() {
+        const ctx = await seedOrg();
+        const b2 = await addBranch(ctx);
+        await M("Permission").create({
+            organizationId: ctx.org._id, role: "cashier", userId: null,
+            permissions: { expenses: { view: true }, salary: { view: true } },
+        });
+        const cashier = await staffUser(ctx, "cashier", ctx.branch._id);
+        const manager = await staffUser(ctx, "manager", ctx.branch._id);
+        return { ctx, b2, cashier, manager };
+    }
+    const branchesOf = (rows) => [...new Set(rows.map((r) => String(r.branchId?._id ?? r.branchId)))].sort();
+
+    test("GET /expenses: cashier and manager get their branch (query branchId ignored); owner sees all", async () => {
+        const { ctx, b2, cashier, manager } = await twoBranches();
+        await makeExpense(ctx, ctx.branch, 10, daysAgo(1));
+        await makeExpense(ctx, b2, 20, daysAgo(1));
+
+        for (const who of [cashier, manager]) {
+            for (const q of ["", `?branchId=${id(b2)}`]) {
+                const res = await who.api.get(`/expenses${q}`);
+                assert.equal(res.status, 200, res.body.message);
+                assert.deepEqual(branchesOf(res.body.data), [id(ctx.branch)]);
+                assert.equal(res.body.pagination.total, 1);
+            }
+        }
+        const all = await ctx.api.get("/expenses");
+        assert.equal(all.status, 200);
+        assert.deepEqual(branchesOf(all.body.data), [id(ctx.branch), id(b2)].sort());
+        const one = await ctx.api.get(`/expenses?branchId=${id(b2)}`);
+        assert.deepEqual(branchesOf(one.body.data), [id(b2)]);
+    });
+
+    test("GET /salary: cashier and manager get their branch (query branchId ignored); owner sees all", async () => {
+        const { ctx, b2, cashier, manager } = await twoBranches();
+        const month = monthOf(today());
+        for (const b of [ctx.branch, b2]) {
+            const emp = await ctx.api.post("/employees", { branchId: id(b), name: "Ali Raza", monthlySalary: 30000 });
+            assert.equal(emp.status, 201, emp.body.message);
+            const pay = await ctx.api.post("/salary", { employeeId: emp.body.data._id, month, amount: 100 });
+            assert.equal(pay.status, 201, pay.body.message);
+        }
+
+        for (const who of [cashier, manager]) {
+            for (const q of ["", `?branchId=${id(b2)}`]) {
+                const res = await who.api.get(`/salary${q}`);
+                assert.equal(res.status, 200, res.body.message);
+                assert.deepEqual(branchesOf(res.body.data), [id(ctx.branch)]);
+                assert.equal(res.body.pagination.total, 1);
+            }
+        }
+        const all = await ctx.api.get("/salary");
+        assert.equal(all.status, 200);
+        assert.deepEqual(branchesOf(all.body.data), [id(ctx.branch), id(b2)].sort());
+    });
+
+    test("a cashier without a branch gets the manager's 400", async () => {
+        const ctx = await seedOrg();
+        await M("Permission").create({
+            organizationId: ctx.org._id, role: "cashier", userId: null,
+            permissions: { expenses: { view: true }, salary: { view: true } },
+        });
+        const cashier = await staffUser(ctx, "cashier", null);
+        for (const path of ["/expenses", "/salary"]) {
+            const res = await cashier.api.get(path);
+            assert.equal(res.status, 400);
+            assert.equal(res.body.message, "No branch assigned to your account");
+        }
+    });
+});
