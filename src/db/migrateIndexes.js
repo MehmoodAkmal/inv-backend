@@ -18,6 +18,10 @@
  *       SalaryPayment  { organizationId, "payments.branchId", "payments.paidAt" }
  *     (SalaryPayment is new to this list; its unique
  *      { organizationId, employeeId, month } index is unchanged and kept.)
+ *   - Day close Phase 1, Step C (owner approval), one new index, nothing dropped:
+ *       DayClose { organizationId, status } partial { status: "pending" }
+ *     (the unique { organizationId, branchId, date } index is unchanged and kept;
+ *      Sale.afterDayClose and reviewReasons "day_closed" need no index.)
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

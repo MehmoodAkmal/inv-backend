@@ -113,9 +113,9 @@ describe("previous-close lookup uses the existing unique index", () => {
         }));
     });
 
-    test("no index added: DayClose indexes are _id and the unique {org, branch, date}", async () => {
+    test("no index added by Step B: DayClose indexes are _id, the unique {org, branch, date} and Step C's partial pending index", async () => {
         const names = (await DayClose.collection.indexes()).map((i) => i.name).sort();
-        assert.deepEqual(names, ["_id_", "organizationId_1_branchId_1_date_1"]);
+        assert.deepEqual(names, ["_id_", "organizationId_1_branchId_1_date_1", "organizationId_1_status_1"]);
         assert.deepEqual(await DayClose.diffIndexes(), { toDrop: [], toCreate: [] });
     });
 
