@@ -186,7 +186,8 @@ function isoWeek(mondayStr) {
     return { year: y, week };
 }
 
-function fmtDay(dateStr) {
+/** "2026-12-05" → "5 Dec 2026". */
+export function fmtDay(dateStr) {
     const { y, m, d } = parseLoose(dateStr);
     return `${d} ${MONTHS_SHORT[m - 1]} ${y}`;
 }

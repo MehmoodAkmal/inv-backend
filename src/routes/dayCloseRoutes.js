@@ -46,7 +46,14 @@ dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpec
 dayCloseRouter.post("/day-close", ...staff("dayClose", "close"), postDayClose);
 
 // GET /day-close?branchId&month=YYYY-MM   permission dayClose.view; month default this month
-//   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash }],
+//   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash },
+//          lateChanges { count, cashEffect, items [{ kind, action, amount, cashEffect, before, after,
+//                        reason, override, by { id, name }, at }] }],
+//   (lateChanges: money changes to the day after it was closed, from the DayCloseChange log:
+//    expenses dated today after today's close, owner overrides of a closed day (with reason).
+//    Only rows logged after the close's closedAt (a re-close already counts the older ones).
+//    cashEffect is signed: + more cash in the drawer, − less. items oldest first, max 20;
+//    before/after { amount, date } on expense edits and deletes, else null.)
 //          unclosedDays [{ date, branchId, branchName, saleCount, rejected?, rejectReason? }] }
 //   (days before today with sales and no close, plus sent-back days)
 //          todayStatus [{ branchId, branchName, saleCount, status: "open"|"pending"|"approved"|"rejected",

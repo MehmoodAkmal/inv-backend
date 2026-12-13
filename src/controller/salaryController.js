@@ -22,8 +22,8 @@ export const recordSalaryPayment = async (req, res) => {
             return fail(res, 400, msg, { code: "BUSINESS_RULE", errors: { employeeId: msg } });
         }
 
-        // Manager can only pay employees from their own branch
-        if (role === "manager") {
+        // Manager and cashier can only pay employees from their own branch
+        if (role !== "admin") {
             const locked = req.allowedBranchId?.toString();
             if (!locked || employee.branchId?.toString() !== locked) {
                 return fail(res, 403, "You can only record salary payments for employees in your branch");

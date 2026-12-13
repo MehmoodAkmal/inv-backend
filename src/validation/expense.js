@@ -20,17 +20,39 @@ const expenseDate = () => joi.date().iso()
     ))
     .messages({ "date.notAfterToday": FUTURE_DATE });
 
+/**
+ * The owner's reason for changing a day that is already closed (pending or
+ * approved). Optional: only needed (and only used) when the owner overrides
+ * the lock of a closed day; see services/dayLockService.js.
+ */
+const closedDayReason = () => joi.string().trim().min(3).max(300);
+
 export const createExpenseSchema = joi.object({
     branchId:    joi.string().hex().length(24).required(),
     category:    joi.string().valid(...EXPENSE_CATEGORIES).required(),
     amount:      joi.number().min(0.01).required(),
     description: joi.string().max(300).trim().optional().allow("", null),
     date:        expenseDate().default(() => new Date()),
+    closedDayReason: closedDayReason().optional(),
 });
+
+/** The fields an edit can change (closedDayReason alone is not an edit). */
+export const EXPENSE_EDIT_FIELDS = ["category", "amount", "description", "date"];
 
 export const updateExpenseSchema = joi.object({
     category:    joi.string().valid(...EXPENSE_CATEGORIES).optional(),
     amount:      joi.number().min(0.01).optional(),
     description: joi.string().max(300).trim().optional().allow("", null),
     date:        expenseDate().optional(),
-}).min(1); // at least one field required
+    closedDayReason: closedDayReason().optional(),
+})
+    .min(1) // at least one field required
+    // ...and the reason alone does not count: same error as an empty body.
+    .custom((value, helpers) => (
+        EXPENSE_EDIT_FIELDS.some((k) => value[k] !== undefined) ? value : helpers.error("object.min", { limit: 1 })
+    ));
+
+/** DELETE /expenses/:id body (optional). Other keys are ignored, as before. */
+export const deleteExpenseSchema = joi.object({
+    closedDayReason: closedDayReason().optional(),
+}).unknown(true);

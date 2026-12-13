@@ -7,6 +7,7 @@ import Branch from "../Schemas/branch.js";
 import Expense from "../Schemas/expense.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
+import DayCloseChange from "../Schemas/dayCloseChange.js";
 import { AppError, round2 } from "../utils/transaction.js";
 import {
     addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
@@ -406,9 +407,18 @@ export async function listMonth({ organizationId, branchId = null, month }) {
         ? { organizationId: toId(organizationId), branchId: toId(branchId) }
         : { organizationId: toId(organizationId) };
 
-    const closes = await populateClose(DayClose.find({ ...scope, date: { $gte: first, $lt: nextFirst } }))
-        .sort({ date: 1 })
-        .lean();
+    const [closes, changes] = await Promise.all([
+        populateClose(DayClose.find({ ...scope, date: { $gte: first, $lt: nextFirst } }))
+            .sort({ date: 1 })
+            .lean(),
+        // Changes made to days that were already closed (lock closed days),
+        // on the {organizationId, branchId, date} index.
+        DayCloseChange.find({ ...scope, date: { $gte: first, $lt: nextFirst } })
+            .populate("createdBy", USER_FIELDS)
+            .sort({ createdAt: 1, _id: 1 })
+            .lean(),
+    ]);
+    const lateChanges = lateChangesByClose(closes, changes);
 
     // Sales per branch and day of this month up to today: the sale count
     // (for unclosed past days) and the sales made after the day was closed
@@ -474,10 +484,54 @@ export async function listMonth({ organizationId, branchId = null, month }) {
         closes: closes.map((c) => ({
             ...shape(c),
             lateSales: late.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`) ?? { count: 0, cash: 0 },
+            lateChanges: lateChanges.get(String(c._id)) ?? { count: 0, cashEffect: 0, items: [] },
         })),
         unclosedDays,
         todayStatus,
     };
+}
+
+/** At most this many change rows are listed per close (count and cashEffect cover all). */
+export const LATE_CHANGES_LIMIT = 20;
+
+/**
+ * lateChanges per close id: the DayCloseChange rows of the close's branch and
+ * day logged AFTER the close was (last) closed; rows logged before a re-close
+ * are already inside its figures. Oldest first, at most LATE_CHANGES_LIMIT
+ * items; count and cashEffect (signed effect on the drawer) cover every row.
+ */
+function lateChangesByClose(closes, changes) {
+    const byDay = new Map();
+    for (const ch of changes) {
+        const k = `${String(ch.branchId)}|${ch.date}`;
+        if (!byDay.has(k)) byDay.set(k, []);
+        byDay.get(k).push(ch);
+    }
+    const out = new Map();
+    for (const c of closes) {
+        const rows = byDay.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`);
+        if (!rows) continue;
+        const closedAt = new Date(c.closedAt).getTime();
+        const after = rows.filter((r) => new Date(r.createdAt).getTime() > closedAt);
+        if (after.length === 0) continue;
+        out.set(String(c._id), {
+            count: after.length,
+            cashEffect: round2(after.reduce((t, r) => t + r.cashEffect, 0)),
+            items: after.slice(0, LATE_CHANGES_LIMIT).map((r) => ({
+                kind: r.kind,
+                action: r.action,
+                amount: r.amount,
+                cashEffect: r.cashEffect,
+                before: r.before ?? null,
+                after: r.after ?? null,
+                reason: r.reason ?? null,
+                override: r.override === true,
+                by: person(r.createdBy),
+                at: r.createdAt,
+            })),
+        });
+    }
+    return out;
 }
 
 /**

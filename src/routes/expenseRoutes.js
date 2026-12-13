@@ -37,7 +37,14 @@ expenseRouter.put(
     updateExpense
 );
 
-// DELETE /api/v1/expenses/:id — admin only
+// Lock closed days: creating an expense in a past closed day (pending or
+// approved close), or changing the amount/date of one in a closed day, or
+// deleting it → 409 { success:false, code:"DAY_CLOSED", message, errors? { date },
+// day { date, status, closeId }, canOverride }. The owner may resend with
+// closedDayReason (3–300 chars). An expense dated today after today's close is
+// allowed for everyone and comes back with afterDayClose: true.
+
+// DELETE /api/v1/expenses/:id — admin only; optional JSON body { closedDayReason }
 expenseRouter.delete(
     "/expenses/:id",
     authentication,

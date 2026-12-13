@@ -10,16 +10,19 @@ export class AppError extends Error {
     /**
      * @param {number} status
      * @param {string} message
-     * @param {{ code?: string, field?: string }} [opts] optional machine code
-     *   (VALIDATION_ERROR | DUPLICATE | BUSINESS_RULE) and the form field the
-     *   message belongs to; both are added to the response when given.
+     * @param {{ code?: string, field?: string, details?: object }} [opts] optional
+     *   machine code (VALIDATION_ERROR | DUPLICATE | BUSINESS_RULE | DAY_CLOSED),
+     *   the form field the message belongs to, and extra top-level keys for
+     *   the response body (e.g. { day, canOverride }); all are added to the
+     *   response when given.
      */
-    constructor(status, message, { code, field } = {}) {
+    constructor(status, message, { code, field, details } = {}) {
         super(message);
         this.name = "AppError";
         this.status = status;
         if (code) this.code = code;
         if (field) this.field = field;
+        if (details) this.details = details;
     }
 }
 
@@ -52,6 +55,7 @@ export function sendError(res, err, label) {
         const body = { success: false, message: err.message };
         if (err.code) body.code = err.code;
         if (err.field) body.errors = { [err.field]: err.message };
+        if (err.details) Object.assign(body, err.details);
         return res.status(err.status).json(body);
     }
     console.error(`${label} error:`, err);
