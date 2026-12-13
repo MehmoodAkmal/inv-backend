@@ -13,11 +13,23 @@ const expectedSchema = joi.object({
     date:     dateString().optional(),
 });
 
+const noteCount = () => joi.number().integer().min(0).max(99999);
+
 const closeSchema = joi.object({
     branchId:    objectId().optional(),
     date:        dateString().optional(),
     countedCash: joi.number().min(0).required(),
     note:        joi.string().max(500).optional().allow("", null),
+    // Optional at the server so an old cached app (no opening / left) still closes.
+    openingCash:  joi.number().min(0).optional(),
+    leftInDrawer: joi.number().min(0).optional(),
+    denominations: joi.object({
+        counts: joi.object({
+            5000: noteCount(), 1000: noteCount(), 500: noteCount(), 100: noteCount(),
+            50: noteCount(), 20: noteCount(), 10: noteCount(),
+        }).optional(),
+        coins: joi.number().min(0).optional(),
+    }).optional(),
 });
 
 const listSchema = joi.object({
@@ -42,7 +54,7 @@ export const getExpectedCash = async (req, res) => {
     }
 };
 
-// POST /day-close { branchId, date, countedCash, note }
+// POST /day-close { branchId, date, countedCash, note, openingCash?, leftInDrawer?, denominations? }
 export const postDayClose = async (req, res) => {
     try {
         const { error, value } = validateInput(closeSchema, req.body ?? {});
@@ -54,6 +66,9 @@ export const postDayClose = async (req, res) => {
             branchId, date,
             countedCash: value.countedCash,
             note: value.note,
+            openingCash: value.openingCash,
+            leftInDrawer: value.leftInDrawer,
+            denominations: value.denominations,
             userId: req.user.id,
         });
         return res.status(201).json({ success: true, message: `Day ${date} closed`, data });

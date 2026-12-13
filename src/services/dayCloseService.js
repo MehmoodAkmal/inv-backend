@@ -40,7 +40,18 @@ import {
  *                        before payments[] existed; their real payout time is unknown)
  * expensesIncluded: true. expectedCash may be negative (more paid out than came in).
  * expensesPaidCash (old field) mirrors expensesPaid for old clients.
+ *
+ * Opening cash (Step B): expectedCash() stays the day's NET (no opening
+ * cash). It also returns openingSuggested = leftInDrawer of the previous
+ * close of the branch (latest date < D, not rejected; null when there is
+ * none or it was saved before Step B) and openingFrom = that close's date.
+ * A saved close stores expectedCash = openingCash + net, so
+ * difference = countedCash − (openingCash + net). Closes saved before Step B
+ * have no openingCash: their expectedCash is the net alone (opening 0).
  */
+
+/** |difference| strictly above this (rupees) needs a written reason. */
+export const DIFF_REASON_THRESHOLD = 500;
 
 const AT_SALE_NOTE = "Partial payment at time of sale";
 
@@ -97,13 +108,18 @@ export async function expectedCash({ organizationId, branchId, date }) {
     const { start, end } = dayRange(date);
     const base = { organizationId, branchId, createdAt: { $gte: start, $lt: end } };
 
-    const [sales, returns, payments, expenses, supplierPaid, salary] = await Promise.all([
+    const [sales, returns, payments, expenses, supplierPaid, salary, prev] = await Promise.all([
         Sale.find(base).select("paymentType amountPaid").lean(),
         SaleReturn.find(base).select("cashRefund").lean(),
         LedgerEntry.find({ ...base, type: "payment", ...NOT_AT_SALE }).select("amount").lean(),
         Expense.find({ organizationId, branchId, date: { $gte: start, $lt: end } }).select("amount").lean(),
         SupplierLedger.find({ ...base, type: "payment" }).select("amount").lean(),
         salaryPaidOut(organizationId, branchId, start, end),
+        // Previous close (skipping gap days): backward scan on the unique
+        // {organizationId, branchId, date} index. status is Step C; until then
+        // no close has it and $ne matches every close.
+        DayClose.findOne({ organizationId, branchId, date: { $lt: date }, status: { $ne: "rejected" } })
+            .sort({ date: -1 }).select("date leftInDrawer").lean(),
     ]);
 
     let cashSalesFull = 0;
@@ -140,6 +156,9 @@ export async function expectedCash({ organizationId, branchId, date }) {
             expensesPaidCash: expensesPaid, // old field, kept for old clients
         },
         expensesIncluded: true,
+        openingSuggested: prev?.leftInDrawer ?? null,
+        openingFrom: prev?.date ?? null,
+        reasonRequiredAbove: DIFF_REASON_THRESHOLD,
         detail: {
             cashSaleCount,
             creditSaleCount,
@@ -169,14 +188,28 @@ function shape(doc) {
         breakdown: doc.breakdown,
         expensesIncluded: doc.expensesIncluded,
         detail: doc.detail,
+        // Step B fields; absent (undefined) on closes saved before Step B.
+        openingCash: doc.openingCash,
+        openingFrom: doc.openingFrom,
+        leftInDrawer: doc.leftInDrawer,
+        handedOver: doc.handedOver,
+        denominations: doc.denominations,
         note: doc.note,
         closedBy: by,
         closedAt: doc.closedAt,
     };
 }
 
-/** Close the drawer of `branchId` for `date`. 409 when already closed. */
-export async function closeDay({ organizationId, branchId, date, countedCash, note, userId }) {
+/**
+ * Close the drawer of `branchId` for `date`. 409 when already closed.
+ * openingCash missing (old app) → the suggested opening, or 0.
+ * leftInDrawer optional; when given 0 ≤ left ≤ counted, handedOver = counted − left.
+ * |difference| > DIFF_REASON_THRESHOLD needs a note.
+ */
+export async function closeDay({
+    organizationId, branchId, date, countedCash, note, userId,
+    openingCash, leftInDrawer, denominations,
+}) {
     const branch = await requireBranch(organizationId, branchId);
     if (!branch.isActive) throw new AppError(400, "Branch is inactive");
 
@@ -184,18 +217,41 @@ export async function closeDay({ organizationId, branchId, date, countedCash, no
         throw new AppError(409, `${date} is already closed for this branch`);
     }
 
-    const exp = await expectedCash({ organizationId, branchId, date });
     const counted = round2(countedCash);
+    let left = null;
+    if (leftInDrawer !== undefined && leftInDrawer !== null) {
+        left = round2(leftInDrawer);
+        if (!(left >= 0 && left <= counted)) {
+            throw new AppError(400, `Cash left in the drawer must be between 0 and the counted cash (Rs ${counted})`,
+                { code: "BUSINESS_RULE", field: "leftInDrawer" });
+        }
+    }
+
+    const exp = await expectedCash({ organizationId, branchId, date });
+    const opening = round2(openingCash ?? exp.openingSuggested ?? 0);
+    const expected = round2(opening + exp.expectedCash);
+    const difference = round2(counted - expected);
+    const reason = typeof note === "string" ? note.trim() : "";
+    if (Math.abs(difference) > DIFF_REASON_THRESHOLD && !reason) {
+        throw new AppError(400, `Please write a reason: the cash is more than Rs ${DIFF_REASON_THRESHOLD} off`,
+            { code: "BUSINESS_RULE", field: "note" });
+    }
+
     try {
         const [doc] = await DayClose.create([{
             organizationId, branchId, date,
-            expectedCash: exp.expectedCash,
+            expectedCash: expected,
             countedCash: counted,
-            difference: round2(counted - exp.expectedCash),
+            difference,
             breakdown: exp.breakdown,
             expensesIncluded: exp.expensesIncluded,
+            openingCash: opening,
+            openingFrom: exp.openingFrom,
+            leftInDrawer: left,
+            handedOver: left === null ? null : round2(counted - left),
+            ...(denominations ? { denominations } : {}),
             detail: exp.detail,
-            note: note || null,
+            note: reason || null,
             closedBy: userId,
             closedAt: new Date(),
         }]);
