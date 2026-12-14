@@ -2,6 +2,7 @@ import Supplier from "../Schemas/supplier.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { closedToday, logNowChange } from "./dayLockService.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -49,6 +50,11 @@ export async function createSupplier({ organizationId, userId, name, phone, addr
  * Stock bought from a supplier (called inside the stock-in transaction).
  * Balance goes up by value − paidAmount, with a "purchase" entry for the full
  * value and a "payment" entry for paidAmount when it is > 0.
+ *
+ * A paid part made after today's close of the branch: the "payment" entry
+ * gets afterDayClose: true and a DayCloseChange row (stock_in_payment,
+ * cashEffect −paid); the result then has afterDayClose: true.
+ * Returns { balance, afterDayClose? }.
  */
 export async function recordPurchase({ organizationId, supplierId, branchId, value, paidAmount = 0, refType, refId, note, userId, session }) {
     const amount = round2(value);
@@ -65,20 +71,32 @@ export async function recordPurchase({ organizationId, supplierId, branchId, val
         type: "purchase", amount, balanceAfter: round2(before + amount),
         refType, refId, note: note || null, createdBy: userId,
     }];
+    const closed = paid > 0 ? await closedToday({ organizationId, branchId, session }) : null;
     if (paid > 0) {
         entries.push({
             organizationId, supplierId, branchId,
             type: "payment", amount: paid, balanceAfter: finalBalance,
             refType, refId, note: "Paid at stock in", createdBy: userId,
+            ...(closed ? { afterDayClose: true } : {}),
         });
     }
-    await SupplierLedger.create(entries, { session, ordered: true });
+    const created = await SupplierLedger.create(entries, { session, ordered: true });
+    if (closed) {
+        await logNowChange(closed, {
+            organizationId, branchId, kind: "stock_in_payment", refId: created[1]._id,
+            amount: paid, cashEffect: round2(-paid), userId,
+        }, session);
+        return { balance: finalBalance, afterDayClose: true };
+    }
     return { balance: finalBalance };
 }
 
 /**
  * Pay a supplier. Can't pay more than owed unless allowAdvance (the check and
  * the decrement are one atomic update). Idempotency-Key supported.
+ * Made after today's close of the branch: the entry gets afterDayClose: true
+ * and a DayCloseChange row (cashEffect −amount); a replay returns before
+ * that and is never logged twice.
  * Returns { entry, currentBalance, replayed }.
  */
 export async function paySupplier(input) {
@@ -133,6 +151,8 @@ async function paySupplierInSession(input, session) {
         );
     }
 
+    const closed = await closedToday({ organizationId, branchId, session });
+
     const [entry] = await SupplierLedger.create([{
         organizationId, supplierId, branchId,
         type: "payment", amount: payment, balanceAfter: newBalance,
@@ -140,7 +160,15 @@ async function paySupplierInSession(input, session) {
         note: note || null,
         createdBy: userId,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(closed ? { afterDayClose: true } : {}),
     }], { session });
+
+    if (closed) {
+        await logNowChange(closed, {
+            organizationId, branchId, kind: "supplier_payment", refId: entry._id,
+            amount: payment, cashEffect: round2(-payment), userId,
+        }, session);
+    }
 
     return { entry, currentBalance: newBalance };
 }

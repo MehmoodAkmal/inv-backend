@@ -7,6 +7,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
+import { closedToday, logNowChange } from "./dayLockService.js";
 
 /**
  * Customer returns against a sale. One transaction per return:
@@ -17,6 +18,12 @@ import { incrementBalance } from "./saleService.js";
  *   - refund = qty × line price − proportional share of the sale discount;
  *   - credit sale: the customer's balance goes down (never below 0) with a
  *     "return" ledger entry, any extra is refunded in cash; cash sale: cash.
+ *
+ * Made after today's close of the sale's branch (pending or approved):
+ * still saved, the return gets afterDayClose: true and a DayCloseChange row
+ * (kind "return", amount cashRefund, cashEffect −cashRefund; logged even
+ * when the refund is all credit, since stock moved). A replay returns before
+ * that and is never logged twice.
  *
  * Returns { saleReturn, replayed }.
  */
@@ -234,6 +241,7 @@ async function createReturnInSession(input, session) {
         }
     }
     const cashRefund = round2(totalRefund - creditApplied);
+    const closed = await closedToday({ organizationId, branchId: sale.branchId, session });
 
     const [saleReturn] = await SaleReturn.create([{
         _id: returnId,
@@ -253,10 +261,17 @@ async function createReturnInSession(input, session) {
         note: note || null,
         createdBy: userId,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 
     await StockMovement.create(movements, { session, ordered: true });
     if (ledgerEntry) await LedgerEntry.create([ledgerEntry], { session });
+    if (closed) {
+        await logNowChange(closed, {
+            organizationId, branchId: sale.branchId, kind: "return", refId: saleReturn._id,
+            amount: cashRefund, cashEffect: round2(-cashRefund) || 0, userId,
+        }, session);
+    }
 
     return saleReturn;
 }

@@ -82,8 +82,9 @@ export async function addStockInSession(input, session) {
     }
 
     let supplierBalance = null;
+    let paidAfterDayClose = false;
     if (supplier) {
-        ({ balance: supplierBalance } = await recordPurchase({
+        ({ balance: supplierBalance, afterDayClose: paidAfterDayClose = false } = await recordPurchase({
             organizationId,
             supplierId: supplier._id,
             branchId,
@@ -113,6 +114,10 @@ export async function addStockInSession(input, session) {
 
     return {
         stock, batch, movement,
-        ...(supplier ? { supplier: { id: supplier._id, name: supplier.name, currentBalance: supplierBalance } } : {}),
+        // supplier.afterDayClose: the paid part was made after today's close.
+        ...(supplier ? { supplier: {
+            id: supplier._id, name: supplier.name, currentBalance: supplierBalance,
+            ...(paidAfterDayClose ? { afterDayClose: true } : {}),
+        } } : {}),
     };
 }

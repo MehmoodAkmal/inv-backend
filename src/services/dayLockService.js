@@ -98,3 +98,40 @@ export async function logLateChange(rows, session = null) {
     if (!rows.length) return [];
     return DayCloseChange.create(rows, { session, ordered: true });
 }
+
+/**
+ * "Now" records (Step 2): customer payment, supplier payment, the paid part
+ * of a stock in, salary payout, sale return. They are always made on the
+ * current Karachi day, so they can only land in an already-closed TODAY:
+ * never blocked, for every role. The caller flags the record
+ * (afterDayClose: true) and logs one row with logNowChange.
+ *
+ * Returns today's close of the branch ({ date, status, closeId, closedAt })
+ * or null when today is open (no close, or sent back).
+ */
+export async function closedToday({ organizationId, branchId, session = null, now = new Date() }) {
+    return closedDay({ organizationId, branchId, date: dayOf(now), session });
+}
+
+/**
+ * One "create" row for a "now" record made after `day` (from closedToday)
+ * was closed. amount is positive; cashEffect is the signed drawer effect
+ * (+ cash in, − cash out). No reason, never an override.
+ */
+export async function logNowChange(day, { organizationId, branchId, kind, refId, amount, cashEffect, userId }, session = null) {
+    return logLateChange([{
+        organizationId,
+        branchId,
+        date:        day.date,
+        closeId:     day.closeId,
+        closeStatus: day.status,
+        kind,
+        action:      "create",
+        refId,
+        amount,
+        cashEffect,
+        override:    false,
+        reason:      null,
+        createdBy:   userId,
+    }], session);
+}

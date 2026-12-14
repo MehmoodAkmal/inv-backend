@@ -4,11 +4,17 @@ import Sale from "../Schemas/sale.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { incrementBalance } from "./saleService.js";
+import { closedToday, logNowChange } from "./dayLockService.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
  * decrement are one atomic operation, so two payments arriving together can
  * never take a balance below zero.
+ *
+ * Made after today's close of the branch (pending or approved): still
+ * saved, the entry gets afterDayClose: true and a DayCloseChange row
+ * (cashEffect +amount). A replay returns before any of that, so it is never
+ * flagged or logged twice.
  *
  * Returns { entry, currentBalance, replayed }.
  */
@@ -73,6 +79,8 @@ async function recordPaymentInSession(input, session) {
         );
     }
 
+    const closed = await closedToday({ organizationId, branchId, session });
+
     const [entry] = await LedgerEntry.create([{
         organizationId,
         branchId,
@@ -84,7 +92,15 @@ async function recordPaymentInSession(input, session) {
         note: note || null,
         createdBy: userId,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(closed ? { afterDayClose: true } : {}),
     }], { session });
+
+    if (closed) {
+        await logNowChange(closed, {
+            organizationId, branchId, kind: "customer_payment", refId: entry._id,
+            amount: paymentAmount, cashEffect: paymentAmount, userId,
+        }, session);
+    }
 
     return { entry, currentBalance: newBalance };
 }

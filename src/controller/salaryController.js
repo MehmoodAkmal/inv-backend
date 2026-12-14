@@ -3,6 +3,8 @@ import SalaryPayment from "../Schemas/salaryPayment.js";
 import { recordSalaryPaymentSchema, getSalaryPaymentsSchema } from "../validation/salary.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { round2, runInTransaction } from "../utils/transaction.js";
+import { closedToday, logNowChange } from "../services/dayLockService.js";
 
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
@@ -35,73 +37,88 @@ export const recordSalaryPayment = async (req, res) => {
         // ── Upsert logic ───────────────────────────────────────────────────
         // One record per employee per month. If a partial payment was recorded
         // earlier this month, add to the existing amount rather than duplicating.
-        const existing = await SalaryPayment.findOne({ organizationId, employeeId, month });
+        // All in one transaction with the day lock check and its log row: a
+        // failure (e.g. the duplicate-month race below) leaves nothing behind.
+        //
+        // Paid after today's close of the employee's branch (pending or
+        // approved): still saved, the payout entry gets afterDayClose: true
+        // and a DayCloseChange row (kind "salary", cashEffect −amount).
+        const { salaryPayment, created } = await runInTransaction(async (session) => {
+            const existing = await SalaryPayment.findOne({ organizationId, employeeId, month }, null, { session });
 
-        let salaryPayment;
-        const now = new Date();
-        // One payout entry per request: when, from which branch, by whom.
-        // The day close subtracts these from that branch's drawer on that day.
-        const entry = { amount, paidAt: now, branchId, createdBy: userId, note: note || null };
+            const now = new Date();
+            const closed = await closedToday({ organizationId, branchId, session, now });
+            // One payout entry per request: when, from which branch, by whom.
+            // The day close subtracts these from that branch's drawer on that day.
+            const entry = {
+                amount, paidAt: now, branchId, createdBy: userId, note: note || null,
+                ...(closed ? { afterDayClose: true } : {}),
+            };
 
-        if (existing) {
-            // Follow-up payment — accumulate the amount and update status/note.
-            // Legacy record (made before payments[] existed): first turn its
-            // total into one legacy entry, so payments[] still adds up to
-            // amount. Only the first writer matches $exists:false; on a record
-            // that already has payments[] this matches nothing.
-            await SalaryPayment.updateOne(
-                { _id: existing._id, payments: { $exists: false } },
-                { $set: { payments: [{ amount: existing.amount, paidAt: existing.paidOn, legacy: true }] } }
-            );
-
-            // One atomic update: concurrent follow-ups can't lose each other's amount.
-            const set = { status, paidOn: now };
-            if (note) set.note = note; // same as before: note || existing note
-            salaryPayment = await SalaryPayment.findOneAndUpdate(
-                { _id: existing._id },
-                { $inc: { amount }, $push: { payments: entry }, $set: set },
-                { returnDocument: "after" }
-            );
-            if (!salaryPayment) throw new Error("Salary record disappeared during update");
-
-            // Keep amount rounded to 2 decimals like before (float sums such as
-            // 0.1 + 0.2). Compare-and-set: skipped if another payment got in first.
-            const rounded = Math.round(salaryPayment.amount * 100) / 100;
-            if (rounded !== salaryPayment.amount) {
-                const fixed = await SalaryPayment.findOneAndUpdate(
-                    { _id: existing._id, amount: salaryPayment.amount },
-                    { $set: { amount: rounded } },
-                    { returnDocument: "after" }
+            let doc;
+            if (existing) {
+                // Follow-up payment — accumulate the amount and update status/note.
+                // Legacy record (made before payments[] existed): first turn its
+                // total into one legacy entry, so payments[] still adds up to
+                // amount. Only the first writer matches $exists:false; on a record
+                // that already has payments[] this matches nothing.
+                await SalaryPayment.updateOne(
+                    { _id: existing._id, payments: { $exists: false } },
+                    { $set: { payments: [{ amount: existing.amount, paidAt: existing.paidOn, legacy: true }] } },
+                    { session }
                 );
-                if (fixed) salaryPayment = fixed;
+
+                // One atomic update: concurrent follow-ups can't lose each other's amount.
+                const set = { status, paidOn: now };
+                if (note) set.note = note; // same as before: note || existing note
+                doc = await SalaryPayment.findOneAndUpdate(
+                    { _id: existing._id },
+                    { $inc: { amount }, $push: { payments: entry }, $set: set },
+                    { returnDocument: "after", session }
+                );
+                if (!doc) throw new Error("Salary record disappeared during update");
+
+                // Keep amount rounded to 2 decimals like before (float sums such as
+                // 0.1 + 0.2). Compare-and-set: skipped if another payment got in first.
+                const rounded = Math.round(doc.amount * 100) / 100;
+                if (rounded !== doc.amount) {
+                    const fixed = await SalaryPayment.findOneAndUpdate(
+                        { _id: existing._id, amount: doc.amount },
+                        { $set: { amount: rounded } },
+                        { returnDocument: "after", session }
+                    );
+                    if (fixed) doc = fixed;
+                }
+            } else {
+                // First payment for this employee this month — create a new record
+                [doc] = await SalaryPayment.create([{
+                    organizationId,
+                    branchId,
+                    employeeId,
+                    month,
+                    amount,
+                    paidOn:    now,
+                    status,
+                    note:      note || null,
+                    createdBy: userId,
+                    payments:  [entry],
+                }], { session });
             }
 
-            return res.status(200).json({
-                success: true,
-                message: "Salary payment updated successfully",
-                data:    salaryPayment,
-            });
-        } else {
-            // First payment for this employee this month — create a new record
-            salaryPayment = await SalaryPayment.create({
-                organizationId,
-                branchId,
-                employeeId,
-                month,
-                amount,
-                paidOn:    now,
-                status,
-                note:      note || null,
-                createdBy: userId,
-                payments:  [entry],
-            });
+            if (closed) {
+                await logNowChange(closed, {
+                    organizationId, branchId, kind: "salary", refId: doc._id,
+                    amount, cashEffect: round2(-amount), userId,
+                }, session);
+            }
+            return { salaryPayment: doc, created: !existing };
+        });
 
-            return res.status(201).json({
-                success: true,
-                message: "Salary payment recorded successfully",
-                data:    salaryPayment,
-            });
-        }
+        return res.status(created ? 201 : 200).json({
+            success: true,
+            message: created ? "Salary payment recorded successfully" : "Salary payment updated successfully",
+            data:    salaryPayment,
+        });
     } catch (err) {
         // Handle duplicate key race condition (two concurrent inserts for same employee+month)
         if (err.code === 11000) {
