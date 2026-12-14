@@ -5,7 +5,7 @@
  */
 export const SYSTEM_DEFAULTS = {
     manager: {
-        sales:      { view: true,  create: true, review: true,  editPrice: true },
+        sales:      { view: true,  create: true, review: true,  editPrice: false },
         stock:      { view: true,  addPurchase: true },
         customers:  { view: true,  create: true, edit: true, deactivate: true },
         payments:   { record: true, viewLedger: true },
