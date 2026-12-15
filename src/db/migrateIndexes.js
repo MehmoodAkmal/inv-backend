@@ -32,6 +32,7 @@
  *   - Category names (Dec 2026): Category is new to this list.
  *       create  Category { organizationId, nameKey } unique,
  *               partial { nameKey: { $exists: true } }
+ *       create  Category { organizationId } (GET /categories by org)
  *       drop    Category organizationId_1_name_1 (old case-sensitive unique)
  *     Run `npm run backfill:category-keys` FIRST (dry run, then real), so
  *     existing categories have nameKey before the new index is built.

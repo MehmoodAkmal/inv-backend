@@ -17,6 +17,7 @@ const oid = () => new mongoose.Types.ObjectId();
 const raw = (_id) => Category.collection.findOne({ _id });
 const NEW_INDEX = "organizationId_1_nameKey_1";
 const OLD_INDEX = "organizationId_1_name_1";
+const ORG_INDEX = "organizationId_1";
 
 describe("categoryName utils", () => {
     test("categoryNameKey trims, collapses spaces and lower-cases", () => {
@@ -135,6 +136,17 @@ describe("Category.nameKey hooks", () => {
         }
     });
 
+    test("GET-style find({ organizationId[, isActive] }) sorted by nameKey uses an index, no COLLSCAN", async () => {
+        const org = oid();
+        await Category.insertMany([{ organizationId: org, name: "B" }, { organizationId: org, name: "A" }]);
+        for (const filter of [{ organizationId: org }, { organizationId: org, isActive: true }]) {
+            const exp = await Category.find(filter).sort({ nameKey: 1, name: 1 }).lean().explain("queryPlanner");
+            const plan = JSON.stringify(exp.queryPlanner.winningPlan);
+            assert.match(plan, /IXSCAN/);
+            assert.doesNotMatch(plan, /COLLSCAN/);
+        }
+    });
+
     test("a rename to a blank key through an update query unsets nameKey (never null)", async () => {
         const doc = await Category.create({ organizationId: oid(), name: "Seeds" });
         await Category.updateOne({ _id: doc._id }, { $set: { name: "   " } });
@@ -151,30 +163,34 @@ describe("index migration plan", () => {
 
     test("schema indexes: new partial unique, no old name index", () => {
         const specs = Category.schema.indexes();
-        assert.deepEqual(specs, [[
-            { organizationId: 1, nameKey: 1 },
-            { unique: true, partialFilterExpression: { nameKey: { $exists: true } } },
-        ]]);
+        assert.deepEqual(specs, [
+            [
+                { organizationId: 1, nameKey: 1 },
+                { unique: true, partialFilterExpression: { nameKey: { $exists: true } } },
+            ],
+            [{ organizationId: 1 }, {}],
+        ]);
     });
 
     test("production-like DB (old index only): plan creates nameKey index and drops the old one", async () => {
         await Category.collection.dropIndex(NEW_INDEX);
+        await Category.collection.dropIndex(ORG_INDEX);
         await Category.collection.createIndex({ organizationId: 1, name: 1 }, { unique: true });
 
         const plan = await indexPlan();
         const toCreate = plan.flatMap((p) => p.toCreate.map((spec) => ({ model: p.model, spec })));
         const toDrop = plan.flatMap((p) => p.toDrop.map((name) => ({ model: p.model, name })));
         assert.deepEqual(toDrop, [{ model: "Category", name: OLD_INDEX }]);
-        assert.equal(toCreate.length, 1, JSON.stringify(toCreate));
-        assert.equal(toCreate[0].model, "Category");
-        assert.deepEqual(toCreate[0].spec, { organizationId: 1, nameKey: 1 });
+        assert.equal(toCreate.length, 2, JSON.stringify(toCreate));
+        assert.ok(toCreate.every((c) => c.model === "Category"));
+        assert.deepEqual(toCreate.map((c) => c.spec), [{ organizationId: 1, nameKey: 1 }, { organizationId: 1 }]);
 
         // Backfill first (as the owner will), then sync: the index builds and the plan is empty.
         await backfillCategoryKeys();
         const dropped = await Category.syncIndexes();
         assert.deepEqual(dropped, [OLD_INDEX]);
         const names = (await Category.collection.indexes()).map((i) => i.name).sort();
-        assert.deepEqual(names, ["_id_", NEW_INDEX]);
+        assert.deepEqual(names, ["_id_", ORG_INDEX, NEW_INDEX].sort());
         for (const p of await indexPlan()) {
             assert.deepEqual({ toCreate: p.toCreate, toDrop: p.toDrop }, { toCreate: [], toDrop: [] }, p.model);
         }

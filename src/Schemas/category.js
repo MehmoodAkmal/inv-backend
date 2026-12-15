@@ -64,5 +64,10 @@ categorySchema.index(
     { unique: true, partialFilterExpression: { nameKey: { $exists: true } } },
 );
 
+// GET /categories: { organizationId[, isActive] }. The partial index above
+// can't serve a filter without nameKey, so this small index avoids a
+// collection scan; the per-org sort by { nameKey, name } is done in memory.
+categorySchema.index({ organizationId: 1 });
+
 const Category = mongoose.model("Category", categorySchema);
 export default Category;
