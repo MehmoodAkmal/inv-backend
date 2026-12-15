@@ -9,7 +9,8 @@
     "dev": "nodemon src/app.js",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
     "seed": "node src/db/seed.js",
-    "migrate:indexes": "node src/db/migrateIndexes.js"
+    "migrate:indexes": "node src/db/migrateIndexes.js",
+    "backfill:category-keys": "node src/db/backfillCategoryKeys.js"
   },
   "keywords": [],
   "author": "",

@@ -29,6 +29,12 @@
  *     (the new optional afterDayClose / closedDayReason / closedDayBy fields
  *      on Expense, LedgerEntry, SupplierLedger, SaleReturn and
  *      SalaryPayment.payments[] need no index.)
+ *   - Category names (Dec 2026): Category is new to this list.
+ *       create  Category { organizationId, nameKey } unique,
+ *               partial { nameKey: { $exists: true } }
+ *       drop    Category organizationId_1_name_1 (old case-sensitive unique)
+ *     Run `npm run backfill:category-keys` FIRST (dry run, then real), so
+ *     existing categories have nameKey before the new index is built.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

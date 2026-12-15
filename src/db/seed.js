@@ -25,6 +25,7 @@ import LedgerEntry   from "../Schemas/ledgerEntry.js";
 import Expense       from "../Schemas/expense.js";
 import Employee      from "../Schemas/employee.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
+import { categoryNameKey } from "../utils/categoryName.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 const r2   = (n) => Math.round(n * 100) / 100;
@@ -159,11 +160,13 @@ async function seed() {
     await cashierMultan.save();
 
     // ── 6. Categories ──────────────────────────────────────────────────────
-    const [catSeeds, catFert, catPest] = await Category.insertMany([
-        { organizationId: orgId, name: "Seeds" },
-        { organizationId: orgId, name: "Fertilizer" },
-        { organizationId: orgId, name: "Pesticides" },
-    ]);
+    // nameKey is set explicitly (the schema's pre("validate") hook would set it
+    // too, since insertMany validates each document).
+    const [catSeeds, catFert, catPest] = await Category.insertMany(
+        ["Seeds", "Fertilizer", "Pesticides"].map((name) => ({
+            organizationId: orgId, name, nameKey: categoryNameKey(name),
+        })),
+    );
 
     // ── 7. Items ───────────────────────────────────────────────────────────
     const itemDefs = [
