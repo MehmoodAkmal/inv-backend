@@ -1,27 +1,35 @@
+import mongoose from "mongoose";
 import Category from "../Schemas/category.js";
-import { createCategorySchema, updateCategorySchema } from "../validation/category.js";
+import { createCategorySchema, updateCategorySchema, bulkCreateCategoriesSchema } from "../validation/category.js";
 import { validateInput } from "../utils/validation.js";
-import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { failValidation } from "../utils/controllerHelpers.js";
+import { sendError } from "../utils/transaction.js";
+import { categoryNameKey, normalizeCategoryName } from "../utils/categoryName.js";
+import {
+    assertNameFree,
+    createMany,
+    duplicateErrorAfterRace,
+} from "../services/categoryService.js";
 
-const DUPLICATE_NAME = "A category with this name already exists in your organization";
-
-const formatCategoryName = (name) => {
-    if (!name || typeof name !== "string") return name;
-    const trimmed = name.trim();
-    if (!trimmed) return trimmed;
-    return trimmed.replace(/\b([a-z])/g, (char) => char.toUpperCase());
-};
-
-// POST /categories — admin only
+// POST /categories
+// 409 { code: DUPLICATE, errors: { name }, reason: exists | exists_inactive } for a taken name.
 export const createCategory = async (req, res) => {
     try {
         const { error, value } = validateInput(createCategorySchema, req.body);
         if (error) return failValidation(res, error);
 
         const organizationId = req.user.organizationId;
-        const formattedName = formatCategoryName(value.name);
+        const name = normalizeCategoryName(value.name);
+        await assertNameFree(organizationId, name);
 
-        const category = await Category.create({ organizationId, name: formattedName });
+        let category;
+        try {
+            category = await Category.create({ organizationId, name });
+        } catch (err) {
+            // Backstop: another request saved the same name after our check.
+            if (err.code === 11000) throw await duplicateErrorAfterRace(organizationId, name);
+            throw err;
+        }
 
         return res.status(201).json({
             success: true,
@@ -29,12 +37,29 @@ export const createCategory = async (req, res) => {
             data: category,
         });
     } catch (error) {
-        // Duplicate key — same org already has a category with this name
-        if (error.code === 11000) {
-            return fail(res, 409, DUPLICATE_NAME, { code: "DUPLICATE", errors: { name: DUPLICATE_NAME } });
-        }
-        console.error("createCategory error:", error);
-        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
+        return sendError(res, error, "createCategory");
+    }
+};
+
+// POST /categories/bulk  { names: [..] }
+// 201 if at least one was created, 200 if every name was skipped:
+//   data: { created: [category], skipped: [{ name, existingName?, reason }] }
+export const createCategoriesBulk = async (req, res) => {
+    try {
+        const { error, value } = validateInput(bulkCreateCategoriesSchema, req.body);
+        if (error) return failValidation(res, error);
+
+        const { created, skipped } = await createMany(req.user.organizationId, value.names);
+        const n = created.length;
+        return res.status(n > 0 ? 201 : 200).json({
+            success: true,
+            message: n > 0
+                ? `${n} ${n === 1 ? "category" : "categories"} created`
+                : "No new categories were created",
+            data: { created, skipped },
+        });
+    } catch (error) {
+        return sendError(res, error, "createCategoriesBulk");
     }
 };
 
@@ -49,12 +74,12 @@ export const getCategories = async (req, res) => {
             filter.isActive = true;
         }
 
-        const categories = await Category.find(filter).sort({ name: 1 });
+        const categories = await Category.find(filter).sort({ nameKey: 1, name: 1 });
 
         const formattedCategories = categories.map((cat) => {
             const doc = cat.toObject ? cat.toObject() : { ...cat };
             if (doc.name) {
-                doc.name = formatCategoryName(doc.name);
+                doc.name = normalizeCategoryName(doc.name);
             }
             return doc;
         });
@@ -70,31 +95,43 @@ export const getCategories = async (req, res) => {
     }
 };
 
-// PUT /categories/:id — admin only
+// PUT /categories/:id
+// Renaming to another category's name: 409 like create. Changing only the case
+// or spacing of the same category's own name is allowed.
 export const updateCategory = async (req, res) => {
+    const organizationId = req.user.organizationId;
+    const { id } = req.params;
+    let name;
     try {
         const { error, value } = validateInput(updateCategorySchema, req.body);
         if (error) return failValidation(res, error);
 
-        const { id } = req.params;
-        const organizationId = req.user.organizationId;
+        if (!mongoose.isValidObjectId(id)) {
+            return res.status(404).json({ success: false, message: "Category not found" });
+        }
 
-        // Ownership check — 404 regardless of cross-org existence
-        const category = await Category.findOne({ _id: id, organizationId });
+        // Ownership check: 404 regardless of cross-org existence
+        const category = await Category.findOne({ _id: id, organizationId }, { _id: 1 }).lean();
         if (!category) {
             return res.status(404).json({ success: false, message: "Category not found" });
         }
 
         const updatePayload = { ...value };
-        if (updatePayload.name) {
-            updatePayload.name = formatCategoryName(updatePayload.name);
+        if (updatePayload.name !== undefined) {
+            name = normalizeCategoryName(updatePayload.name);
+            updatePayload.name = name;
+            updatePayload.nameKey = categoryNameKey(name);
+            await assertNameFree(organizationId, name, { excludeId: id });
         }
 
-        const updated = await Category.findByIdAndUpdate(
-            id,
+        const updated = await Category.findOneAndUpdate(
+            { _id: id, organizationId },
             { $set: updatePayload },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
+        if (!updated) {
+            return res.status(404).json({ success: false, message: "Category not found" });
+        }
 
         return res.status(200).json({
             success: true,
@@ -103,10 +140,10 @@ export const updateCategory = async (req, res) => {
         });
     } catch (error) {
         if (error.code === 11000) {
-            return fail(res, 409, DUPLICATE_NAME, { code: "DUPLICATE", errors: { name: DUPLICATE_NAME } });
+            // Backstop: another request took this name after our check.
+            return sendError(res, await duplicateErrorAfterRace(organizationId, name, { excludeId: id }), "updateCategory");
         }
-        console.error("updateCategory error:", error);
-        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
+        return sendError(res, error, "updateCategory");
     }
 };
 

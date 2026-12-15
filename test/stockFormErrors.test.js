@@ -50,10 +50,10 @@ describe("phase 3: duplicates", () => {
         assert.deepEqual(bc.body, { success: false, message: bcMsg, code: "DUPLICATE", errors: { barcode: bcMsg } });
     });
 
-    test("duplicate category name on create and update: 409, same message, errors.name", async () => {
+    test("duplicate category name on create and update: 409, same message, errors.name, reason", async () => {
         const ctx = await seedOrg(); // already has "General"
         const message = "A category with this name already exists in your organization";
-        const expected = { success: false, message, code: "DUPLICATE", errors: { name: message } };
+        const expected = { success: false, message, code: "DUPLICATE", errors: { name: message }, reason: "exists" };
 
         const dup = await ctx.api.post("/categories", { name: "general" });
         assert.equal(dup.status, 409);
