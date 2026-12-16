@@ -8,7 +8,9 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
-import { resolveMoneyAccount } from "./moneyAccountService.js";
+import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
+import { post } from "./ledger/postingService.js";
+import { returnDraft } from "./ledger/rules.js";
 
 /**
  * Customer returns against a sale. One transaction per return:
@@ -217,8 +219,9 @@ async function createReturnInSession(input, session) {
     // ── Settle the refund ─────────────────────────────────────────────────
     let creditApplied = 0;
     let ledgerEntry = null;
+    let customer = null; // also read by the ledger hook (its home branch)
     if (sale.paymentType === "credit" && sale.customerId) {
-        const customer = await Customer.findOne({ _id: sale.customerId, organizationId }).session(session).lean();
+        customer = await Customer.findOne({ _id: sale.customerId, organizationId }).session(session).lean();
         const balance = round2(customer?.currentBalance ?? 0);
         creditApplied = round2(Math.min(totalRefund, Math.max(0, balance)));
 
@@ -284,6 +287,17 @@ async function createReturnInSession(input, session) {
             amount: cashRefund, cashEffect: refundFrom ? 0 : (round2(-cashRefund) || 0), userId,
         }, session);
     }
+
+    // Ledger #3. Reads only the saved return and the customer loaded above.
+    await post(session, organizationId, async () => returnDraft({
+        saleReturn, customer,
+        money: {
+            moneyAccountId: saleReturn.refundAccountId ?? null,
+            branchId: await moneyBranchOf({
+                organizationId, branchId: sale.branchId, accountId: saleReturn.refundAccountId, session,
+            }),
+        },
+    }));
 
     return saleReturn;
 }

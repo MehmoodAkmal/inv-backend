@@ -10,7 +10,9 @@ import DayClose from "../Schemas/dayClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
 import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
-import { resolveMoneyAccount } from "./moneyAccountService.js";
+import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
+import { post } from "./ledger/postingService.js";
+import { saleDraft } from "./ledger/rules.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
 export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
@@ -129,8 +131,9 @@ async function createSaleInSession(input, session) {
     if (missing) throw new AppError(400, `Item not found or inactive: ${missing}`);
 
     // ── Customer ───────────────────────────────────────────────────────────
+    let customer = null;
     if (customerId) {
-        const customer = await Customer.findOne({ _id: customerId, organizationId, ...activeOnly })
+        customer = await Customer.findOne({ _id: customerId, organizationId, ...activeOnly })
             .session(session).lean();
         if (!customer) {
             throw new AppError(400, "Customer not found or does not belong to your organization");
@@ -295,6 +298,16 @@ async function createSaleInSession(input, session) {
         }
         await LedgerEntry.create(entries, { session, ordered: true });
     }
+
+    // Ledger #1/#2 (online and offline). Reads only the saved sale and the
+    // customer loaded above; a rule bug is skipped and logged, never fails the sale.
+    await post(session, organizationId, async ({ ledger }) => saleDraft({
+        sale, customer, ledger,
+        money: {
+            moneyAccountId: sale.moneyAccountId ?? null,
+            branchId: await moneyBranchOf({ organizationId, branchId, accountId: sale.moneyAccountId, session }),
+        },
+    }));
 
     return sale;
 }

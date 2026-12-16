@@ -8,6 +8,8 @@ import mongoose from "mongoose";
 import {
     customerPaymentDraft, supplierPaymentDraft, supplierOpeningDraft, customerOpeningDraft,
     expenseDraft, salaryDraft, expenseAccountKey,
+    saleDraft, returnDraft, stockInDraft, adjustmentDraft, transferSendDraft, transferReceiveDraft, transferCancelDraft,
+    isFoundBatch, allocationValue,
 } from "../src/services/ledger/rules.js";
 import { withHoAccountLines } from "../src/services/ledger/postingService.js";
 import { EXPENSE_CATEGORIES } from "../src/Schemas/expense.js";
@@ -294,4 +296,305 @@ test("a draft that does not balance as a whole is a rule error (ho_account never
         ]),
         /do not balance/,
     );
+});
+
+// ── Step 2b: sale, return, stock in, adjustment, transfers ───────────────
+
+const alloc = (quantity, costPrice, batchNumber = "B-1") => ({ batchId: oid(), batchNumber, quantity, costPrice });
+/** Net debit in paisa of every line of one account and partition. */
+const net = (lines, account, branchId) => lines
+    .filter((l) => ref(l.account) === account && keyOf(l.branchId) === keyOf(branchId))
+    .reduce((s, l) => s + toPaisa(l.debit) - toPaisa(l.credit), 0);
+const saleDoc = (extra) => ({
+    _id: oid(), branchId: B1, createdAt: AT, createdBy: oid(), discount: 0, amountPaid: 0, balanceDue: 0, ...extra,
+});
+
+describe("#1/#2 sale rule (section 6 a and b)", () => {
+    test("a) cash sale at B1 paid to the drawer: 4 lines, balanced inside B1, no ho_account", () => {
+        const sale = saleDoc({
+            subtotal: 700, amountPaid: 700,
+            items: [
+                { quantity: 2, costPriceAtSale: 100, batchAllocations: [alloc(2, 100)] },
+                { quantity: 1, costPriceAtSale: 250, batchAllocations: [alloc(1, 250)] },
+            ],
+        });
+        const d = saleDraft({ sale, money: drawer1 });
+        assert.equal(d.postingKey, `sale:${sale._id}`);
+        assert.equal(d.sourceType, "sale");
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(lines.length, 4);
+        assert.equal(find(lines, `drawer:${B1}`, B1).debit, 700);
+        assert.equal(find(lines, "sales", B1).credit, 700);
+        assert.equal(find(lines, "cogs", B1).debit, 450);
+        assert.equal(find(lines, "inventory", B1).credit, 450);
+    });
+
+    test("a) paid into an HBL (Head office) account: ho_account Dr 700 at B1, Cr 700 at HO", () => {
+        const sale = saleDoc({
+            subtotal: 700, amountPaid: 700,
+            items: [{ quantity: 2, costPriceAtSale: 100, batchAllocations: [alloc(2, 100)] }],
+        });
+        const d = saleDraft({ sale, money: hbl });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, `acct:${hbl.moneyAccountId}`, null).debit, 700);
+        assert.equal(ho(lines, B1).debit, 700);
+        assert.equal(ho(lines, null).credit, 700);
+    });
+
+    test("b) credit sale, discount 50, 400 paid to a B1 JazzCash, customer of B2: exact lines incl. the 0.01 stock difference", () => {
+        const jazz = { moneyAccountId: oid(), branchId: B1 };
+        const sale = saleDoc({
+            subtotal: 1000, discount: 50, amountPaid: 400, balanceDue: 550,
+            items: [
+                // 2 @ 33.33 + 1 @ 33.34 = 100.00; costPriceAtSale 33.33 -> COGS round2(3 x 33.33) = 99.99
+                { quantity: 3, costPriceAtSale: 33.33, batchAllocations: [alloc(2, 33.33), alloc(1, 33.34)] },
+                { quantity: 4, costPriceAtSale: 75, batchAllocations: [alloc(4, 75)] },
+            ],
+        });
+        const d = saleDraft({ sale, customer: { branchId: B2 }, money: jazz });
+        assertBalanced(d);
+        const { lines, total } = settle(d);
+        assert.equal(find(lines, `acct:${jazz.moneyAccountId}`, B1).debit, 400);
+        assert.equal(find(lines, "ar", B2).debit, 550);
+        assert.equal(find(lines, "discounts_given", B1).debit, 50);
+        assert.equal(find(lines, "sales", B1).credit, 1000);
+        assert.equal(find(lines, "cogs", B1).debit, 399.99);
+        assert.equal(find(lines, "inventory", B1).credit, 400);
+        assert.equal(find(lines, "stock_differences", B1).debit, 0.01);
+        assert.equal(ho(lines, B1).debit, 550);
+        assert.equal(ho(lines, B2).credit, 550);
+        assert.equal(lines.reduce((s, l) => s + toPaisa(l.debit), 0), 195000);
+        assert.equal(total, 0);
+    });
+
+    test("a sold-short offline unit is in COGS but not in Inventory: the difference is a Stock differences credit", () => {
+        // 5 sold, 3 on the shelf @ 100, 2 short costed @ 100 -> costPriceAtSale 100
+        const sale = saleDoc({
+            subtotal: 750, amountPaid: 750,
+            items: [{ quantity: 5, shortQuantity: 2, costPriceAtSale: 100, batchAllocations: [alloc(3, 100)] }],
+        });
+        const d = saleDraft({ sale, money: drawer1 });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, "cogs", B1).debit, 500);
+        assert.equal(find(lines, "inventory", B1).credit, 300);
+        assert.equal(find(lines, "stock_differences", B1).credit, 200);
+    });
+
+    test("gap guard: units from a new OPENING- batch post Dr Inventory / Cr Stock differences", () => {
+        const startedAt = new Date("2026-12-01T00:00:00Z");
+        const made = `OPENING-${new Date("2026-12-03T08:59:00Z").getTime().toString(36).toUpperCase()}`;
+        const sale = saleDoc({
+            subtotal: 600, amountPaid: 600,
+            items: [{ quantity: 4, costPriceAtSale: 100, batchAllocations: [alloc(1, 100, "B-1"), alloc(3, 100, made)] }],
+        });
+        const d = saleDraft({ sale, money: drawer1, ledger: { startedAt } });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        // Inventory: Cr 400 and Dr 300 found = net Cr 100 = the batch value that really left (1 unit).
+        assert.equal(lines.filter((l) => l.account === "inventory").reduce((s, l) => s + l.credit - l.debit, 0), 100);
+        assert.equal(lines.filter((l) => l.account === "stock_differences").reduce((s, l) => s + l.credit - l.debit, 0), 300);
+    });
+
+    test("isFoundBatch: only a numeric OPENING- stamp at or after go-live counts", () => {
+        const startedAt = new Date("2026-12-01T00:00:00Z");
+        const stamp = (iso) => `OPENING-${new Date(iso).getTime().toString(36).toUpperCase()}`;
+        assert.equal(isFoundBatch(stamp("2026-12-02T00:00:00Z"), startedAt), true);
+        assert.equal(isFoundBatch(stamp("2026-11-30T00:00:00Z"), startedAt), false); // made before go-live: already in the opening
+        assert.equal(isFoundBatch("OPENING-SEED-1-1", startedAt), false);
+        assert.equal(isFoundBatch("BATCH-ABC", startedAt), false);
+        assert.equal(isFoundBatch(stamp("2026-11-30T00:00:00Z")), true); // no go-live given: the literal plan rule
+        assert.deepEqual(allocationValue([alloc(2, 10, stamp("2026-12-02T00:00:00Z")), alloc(1, 5)], startedAt), { total: 25, found: 20 });
+    });
+
+    test("a credit balance with no customer is a rule error", () => {
+        const sale = saleDoc({ subtotal: 100, balanceDue: 100, items: [{ quantity: 1, costPriceAtSale: 10, batchAllocations: [alloc(1, 10)] }] });
+        assert.throws(() => saleDraft({ sale, money: null }), /missing customer/);
+    });
+});
+
+describe("#3 return rule (corrected discount split)", () => {
+    const ret = (extra) => ({
+        _id: oid(), branchId: B1, createdAt: AT, createdBy: oid(), ...extra,
+    });
+
+    test("credit return: Dr Sales returns gross, Cr Discounts given its share, Cr AR, Dr Inventory / Cr COGS", () => {
+        const d = returnDraft({
+            saleReturn: ret({ subtotal: 400, discountShare: 20, totalRefund: 380, creditApplied: 380, cashRefund: 0, totalCost: 250 }),
+            customer: { branchId: B2 }, money: drawer1,
+        });
+        assert.equal(d.sourceType, "return");
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, "sales_returns", B1).debit, 400);
+        assert.equal(find(lines, "discounts_given", B1).credit, 20);
+        assert.equal(find(lines, "ar", B2).credit, 380);
+        assert.equal(find(lines, "inventory", B1).debit, 250);
+        assert.equal(find(lines, "cogs", B1).credit, 250);
+        assert.equal(ho(lines, B1).credit, 380);
+        assert.equal(ho(lines, B2).debit, 380);
+    });
+
+    test("part credit, part cash refund from a bank", () => {
+        const d = returnDraft({
+            saleReturn: ret({ subtotal: 500, discountShare: 0, totalRefund: 500, creditApplied: 200, cashRefund: 300, totalCost: 300 }),
+            customer: { branchId: B1 }, money: hbl,
+        });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, "ar", B1).credit, 200);
+        assert.equal(find(lines, `acct:${hbl.moneyAccountId}`, null).credit, 300);
+        assert.equal(find(lines, "discounts_given", B1), undefined);
+    });
+
+    test("a clamped refund (totalRefund above subtotal) debits the residual to Discounts given", () => {
+        const d = returnDraft({
+            saleReturn: ret({ subtotal: 100, discountShare: 0, totalRefund: 105, creditApplied: 0, cashRefund: 105, totalCost: 40 }),
+            money: drawer1,
+        });
+        assertBalanced(d);
+        assert.equal(find(settle(d).lines, "discounts_given", B1).debit, 5);
+    });
+});
+
+describe("#5/#6 stock in (section 6 d)", () => {
+    const batch = (extra) => ({ _id: oid(), branchId: B1, createdAt: AT, createdBy: oid(), initialQuantity: 100, costPrice: 40, ...extra });
+
+    test("d) supplier, 4,000, 1,500 paid from an HBL (Head office) account: both HO AP lines, ho_account Dr 4,000 at HO", () => {
+        const d = stockInDraft({ batch: batch(), supplier: { _id: oid() }, paid: 1500, money: hbl });
+        assert.equal(d.postingKey, `stockin:${d.sourceId}`);
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, "inventory", B1).debit, 4000);
+        assert.deepEqual(lines.filter((l) => l.account === "ap").map((l) => [l.debit, l.credit]).sort(), [[0, 4000], [1500, 0]]);
+        assert.equal(find(lines, `acct:${hbl.moneyAccountId}`, null).credit, 1500);
+        assert.equal(ho(lines, null).debit, 4000);
+        assert.equal(ho(lines, B1).credit, 4000);
+        assert.equal(lines.reduce((s, l) => s + toPaisa(l.debit), 0), 950000);
+    });
+
+    test("supplier, unpaid: Dr Inventory / Cr AP; paid from the drawer when paid and no account", () => {
+        const unpaid = settle(stockInDraft({ batch: batch(), supplier: {}, paid: 0, money: null })).lines;
+        assert.equal(unpaid.filter((l) => l.account === "ap").length, 1);
+        const paid = stockInDraft({ batch: batch(), supplier: {}, paid: 1000, money: { moneyAccountId: null, branchId: B1 } });
+        assertBalanced(paid);
+        assert.equal(find(settle(paid).lines, `drawer:${B1}`, B1).credit, 1000);
+    });
+
+    test("no supplier: Cr Owner capital (HO) with no account or the drawer; Cr the account when a bank/wallet", () => {
+        for (const money of [null, { moneyAccountId: null, branchId: B1 }]) {
+            const d = stockInDraft({ batch: batch(), supplier: null, money });
+            assertBalanced(d);
+            assert.equal(find(settle(d).lines, "owner_capital", null).credit, 4000);
+        }
+        const bank = stockInDraft({ batch: batch(), supplier: null, money: hbl });
+        assertBalanced(bank);
+        const { lines } = settle(bank);
+        assert.equal(find(lines, `acct:${hbl.moneyAccountId}`, null).credit, 4000);
+        assert.equal(find(lines, "owner_capital", null), undefined);
+    });
+
+    test("zero value posts nothing", () => {
+        assert.equal(stockInDraft({ batch: batch({ costPrice: 0 }), supplier: null }), null);
+    });
+});
+
+describe("#10 adjustment", () => {
+    const adj = (extra) => ({
+        _id: oid(), branchId: B1, appliedAt: AT, createdBy: oid(), reason: "damaged", ...extra,
+    });
+
+    test("removal: Dr Stock differences / Cr Inventory; addition: the reverse", () => {
+        const out = adjustmentDraft({ adj: adj({ quantityChange: -3, costValue: 300, batchAllocations: [alloc(3, 100)] }) });
+        assert.equal(out.postingKey, `adj:${out.sourceId}`);
+        assertBalanced(out);
+        let { lines } = settle(out);
+        assert.equal(find(lines, "stock_differences", B1).debit, 300);
+        assert.equal(find(lines, "inventory", B1).credit, 300);
+        const inn = adjustmentDraft({ adj: adj({ quantityChange: 2, costValue: 200 }) });
+        assertBalanced(inn);
+        ({ lines } = settle(inn));
+        assert.equal(find(lines, "inventory", B1).debit, 200);
+        assert.equal(find(lines, "stock_differences", B1).credit, 200);
+    });
+
+    test("a removal from a found (gap) batch nets to zero stock difference", () => {
+        const made = `OPENING-${Date.now().toString(36).toUpperCase()}`;
+        const d = adjustmentDraft({
+            adj: adj({ quantityChange: -2, costValue: 200, batchAllocations: [alloc(2, 100, made)] }),
+            ledger: { startedAt: new Date(Date.now() - 1000) },
+        });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        const sd = lines.filter((l) => l.account === "stock_differences").reduce((s, l) => s + l.debit - l.credit, 0);
+        const inv = lines.filter((l) => l.account === "inventory").reduce((s, l) => s + l.debit - l.credit, 0);
+        assert.equal(sd, 0);
+        assert.equal(inv, 0);
+    });
+});
+
+describe("#11-#13 transfers (section 6 c)", () => {
+    const transfer = (extra = {}) => ({
+        _id: oid(), transferNumber: "TRF-1", fromBranchId: B1, toBranchId: B2, sentAt: AT, receivedAt: AT, cancelledAt: AT,
+        totalValue: 500,
+        items: [{ quantity: 10, costValue: 500, receivedQuantity: 9, batchAllocations: [alloc(10, 50)] }],
+        ...extra,
+    });
+
+    test("send: Dr Stock in transit / Cr Inventory 500 at the sending branch (no ho_account)", () => {
+        const d = transferSendDraft({ transfer: transfer() });
+        assert.equal(d.postingKey, `trf-send:${d.sourceId}`);
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(lines.length, 2);
+        assert.equal(find(lines, "stock_in_transit", B1).debit, 500);
+        assert.equal(find(lines, "inventory", B1).credit, 500);
+    });
+
+    test("receive 9 of 10: exactly the worked example (SD 50, Inventory 450 at B2, ho_account 450)", () => {
+        const d = transferReceiveDraft({ transfer: transfer() });
+        assert.equal(d.postingKey, `trf-recv:${d.sourceId}`);
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(find(lines, "stock_in_transit", B1).credit, 500);
+        assert.equal(find(lines, "stock_differences", B1).debit, 50);
+        assert.equal(ho(lines, B1).debit, 450);
+        assert.equal(find(lines, "inventory", B2).debit, 450);
+        assert.equal(ho(lines, B2).credit, 450);
+    });
+
+    test("receive everything: no stock difference; a lot split takes the oldest lots first", () => {
+        const t = transfer({ items: [{ quantity: 4, costValue: 200, receivedQuantity: 4, batchAllocations: [alloc(1, 20), alloc(3, 60)] }], totalValue: 200 });
+        const { lines } = settle(transferReceiveDraft({ transfer: t }));
+        assert.equal(find(lines, "stock_differences", B1), undefined);
+        assert.equal(find(lines, "inventory", B2).debit, 200);
+        // short by 1 unit: the newest lot (60) is the one missing
+        const t2 = transfer({ items: [{ quantity: 4, costValue: 200, receivedQuantity: 3, batchAllocations: [alloc(1, 20), alloc(3, 60)] }], totalValue: 200 });
+        const l2 = settle(transferReceiveDraft({ transfer: t2 })).lines;
+        assert.equal(find(l2, "inventory", B2).debit, 140);
+        assert.equal(find(l2, "stock_differences", B1).debit, 60);
+    });
+
+    test("cancel: Dr Inventory / Cr Stock in transit, both 500 at the sending branch", () => {
+        const d = transferCancelDraft({ transfer: transfer() });
+        assert.equal(d.postingKey, `trf-cancel:${d.sourceId}`);
+        assertBalanced(d);
+        const { lines } = settle(d);
+        assert.equal(lines.length, 2);
+        assert.equal(find(lines, "inventory", B1).debit, 500);
+        assert.equal(find(lines, "stock_in_transit", B1).credit, 500);
+    });
+
+    test("a send from a found (gap) batch keeps Inventory equal to batch value", () => {
+        const made = `OPENING-${Date.now().toString(36).toUpperCase()}`;
+        const t = transfer({ items: [{ quantity: 10, costValue: 500, batchAllocations: [alloc(10, 50, made)] }] });
+        const d = transferSendDraft({ transfer: t, ledger: { startedAt: new Date(Date.now() - 1000) } });
+        assertBalanced(d);
+        const { lines } = settle(d);
+        // Everything sent was found stock: Inventory nets to 0, the transit debit meets a Stock differences credit.
+        assert.equal(net(lines, "inventory", B1), 0);
+        assert.equal(net(lines, "stock_in_transit", B1), 50000);
+    });
 });

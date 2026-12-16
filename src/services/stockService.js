@@ -6,7 +6,9 @@ import Branch from "../Schemas/branch.js";
 import Supplier from "../Schemas/supplier.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { recordPurchase } from "./supplierService.js";
-import { resolveMoneyAccount } from "./moneyAccountService.js";
+import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
+import { post } from "./ledger/postingService.js";
+import { stockInDraft } from "./ledger/rules.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -124,6 +126,17 @@ export async function addStockInSession(input, session) {
         supplierId: supplier?._id ?? null,
         createdBy: userId,
     }], { session });
+
+    // Ledger #5/#6 (also product-create opening stock). The paid part is
+    // what the supplier ledger got (paidAmount, 0 when none).
+    await post(session, organizationId, async () => stockInDraft({
+        batch, supplier, userId,
+        paid: supplier ? Math.min(round2(paidAmount ?? 0), round2(quantity * batchCost)) : 0,
+        money: {
+            moneyAccountId: paidFrom,
+            branchId: await moneyBranchOf({ organizationId, branchId, accountId: paidFrom, session }),
+        },
+    }));
 
     return {
         stock, batch, movement,

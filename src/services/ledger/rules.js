@@ -1,5 +1,6 @@
 import { EXPENSE_CATEGORIES } from "../../Schemas/expense.js";
 import { round2 } from "../../utils/transaction.js";
+import { splitLots } from "../transferLots.js";
 import { LedgerRuleError } from "./errors.js";
 
 /**
@@ -164,6 +165,273 @@ export function salaryDraft({ doc, index, money }) {
         lines: [
             line("expense:salary", branchId, amount, 0),
             line(moneyRef(money), money.branchId, 0, amount),
+        ],
+    };
+}
+
+// ── Stock and sales rules (step 2b) ──────────────────────────────────────
+
+/** Signed Stock differences line: amount > 0 is a debit (a loss), < 0 a credit (a gain). */
+const sdLine = (branchId, amount) => (amount >= 0
+    ? line("stock_differences", branchId, amount, 0)
+    : line("stock_differences", branchId, 0, -amount));
+
+/**
+ * Is this batch "found stock"? allocateFIFO makes a batch called
+ * OPENING-<Date.now() in base 36> when a branch has fewer batch units than
+ * stock units (legacy stock). Such a batch is stock the ledger never saw, so
+ * taking from it posts Dr Inventory / Cr Stock differences first (the gap
+ * guard). Only a gap batch made AT OR AFTER go-live counts: one made earlier
+ * is already inside the opening Inventory. `since` = ledger.startedAt (a Date
+ * or ms); with no `since` every numeric OPENING- stamp counts.
+ */
+export function isFoundBatch(batchNumber, since = 0) {
+    const m = /^OPENING-([0-9A-Z]+)$/.exec(String(batchNumber ?? ""));
+    if (!m) return false;
+    const madeAt = parseInt(m[1], 36);
+    return Number.isFinite(madeAt) && madeAt >= new Date(since).getTime();
+}
+
+/**
+ * Value of FIFO allocations [{ batchNumber, quantity, costPrice }]:
+ * { total, found } in rupees, `found` = the part from gap batches (see
+ * isFoundBatch). Each is rounded once, over the whole list.
+ */
+export function allocationValue(allocations = [], since = 0) {
+    let total = 0;
+    let found = 0;
+    for (const a of allocations) {
+        const v = a.quantity * a.costPrice;
+        total += v;
+        if (isFoundBatch(a.batchNumber, since)) found += v;
+    }
+    return { total: round2(total), found: round2(found) };
+}
+
+const sum2 = (rows, fn) => round2(rows.reduce((s, r) => s + fn(r), 0));
+
+/**
+ * #1/#2 Sale (online and offline, one rule).
+ *   Dr money (amountPaid)  Dr AR (balanceDue, the customer's home branch)
+ *   Dr Discounts given     Cr Sales (subtotal)
+ *   Dr COGS = sum of round2(qty x costPriceAtSale)
+ *   Cr Inventory = round2(sum of allocation qty x cost)
+ *   Stock differences takes COGS - Inventory (short-sold units are in COGS
+ *   but never left the shelf: a credit; rounding: a few paisa either way)
+ *   gap guard: Dr Inventory / Cr Stock differences for found stock.
+ * `money` = { moneyAccountId (null = drawer), branchId } of the paid part.
+ * `ledger.startedAt` feeds the gap guard. Date = sale.createdAt (soldAt for
+ * an offline sale); postingService clamps it to go-live.
+ */
+export function saleDraft({ sale, customer, money, ledger }) {
+    const branchId = sale.branchId;
+    const paid = round2(sale.amountPaid);
+    const due = round2(sale.balanceDue);
+    const allocs = sale.items.flatMap((i) => i.batchAllocations ?? []);
+    const { total: inventory, found } = allocationValue(allocs, ledger?.startedAt ?? 0);
+    const cogs = sum2(sale.items, (i) => round2(i.quantity * i.costPriceAtSale));
+
+    const lines = [];
+    if (paid > 0) lines.push(line(moneyRef(need(money, "money account")), money.branchId, paid, 0));
+    if (due > 0) lines.push(line("ar", need(customer, "customer").branchId, due, 0));
+    lines.push(
+        line("discounts_given", branchId, sale.discount, 0),
+        line("sales", branchId, 0, sale.subtotal),
+        line("cogs", branchId, cogs, 0),
+        line("inventory", branchId, 0, inventory),
+        sdLine(branchId, round2(inventory - cogs)),
+    );
+    if (found > 0) lines.push(line("inventory", branchId, found, 0), line("stock_differences", branchId, 0, found));
+    return {
+        date: sale.createdAt,
+        sourceType: "sale",
+        sourceId: sale._id,
+        postingKey: `sale:${sale._id}`,
+        memo: sale.offline ? "Sale (offline)" : "Sale",
+        createdBy: sale.createdBy,
+        lines,
+    };
+}
+
+/**
+ * #3 Return of a sale (corrected discount split, plan 1.1 f).
+ *   Dr Sales returns (subtotal, gross)  Cr Discounts given (the discount share)
+ *   Cr AR (creditApplied, customer's branch)  Cr money (cashRefund)
+ *   Dr Inventory / Cr COGS (totalCost)
+ * The residual between subtotal - discountShare and totalRefund (only when
+ * the refund was clamped) goes to Discounts given on the matching side.
+ */
+export function returnDraft({ saleReturn, customer, money }) {
+    const r = saleReturn;
+    const branchId = r.branchId;
+    const subtotal = round2(r.subtotal);
+    const credit = round2(r.creditApplied);
+    const cash = round2(r.cashRefund);
+    const cost = round2(r.totalCost);
+    const discount = round2(subtotal - round2(r.totalRefund)); // = discountShare, plus any clamp residual
+    const lines = [line("sales_returns", branchId, subtotal, 0)];
+    if (discount >= 0) lines.push(line("discounts_given", branchId, 0, discount));
+    else lines.push(line("discounts_given", branchId, -discount, 0));
+    if (credit > 0) lines.push(line("ar", need(customer, "customer").branchId, 0, credit));
+    if (cash > 0) lines.push(line(moneyRef(need(money, "money account")), money.branchId, 0, cash));
+    lines.push(line("inventory", branchId, cost, 0), line("cogs", branchId, 0, cost));
+    return {
+        date: r.createdAt,
+        sourceType: "return",
+        sourceId: r._id,
+        postingKey: `return:${r._id}`,
+        memo: "Sales return",
+        createdBy: r.createdBy,
+        lines,
+    };
+}
+
+/**
+ * #5/#6 Stock in (also product-create opening stock).
+ *   Dr Inventory (quantity x cost, the batch's branch)
+ *   with a supplier: Cr AP (HO); when paid also Dr AP / Cr money (`paid`)
+ *   no supplier + a non-drawer account: Cr that account
+ *   no supplier + drawer or none: Cr Owner capital (owner decision: the
+ *     backend cannot tell "paid from the drawer" from "not paid at all")
+ * `paid` = the paid part from the supplier's payment row (0 without one).
+ * `money` = { moneyAccountId, branchId } of batch.paidFromAccountId, null when absent.
+ */
+export function stockInDraft({ batch, supplier, paid = 0, money = null, userId }) {
+    const value = round2(batch.initialQuantity * batch.costPrice);
+    if (!(value > 0)) return null;
+    const branchId = batch.branchId;
+    const lines = [line("inventory", branchId, value, 0)];
+    if (supplier) {
+        const paidNow = Math.min(round2(paid), value);
+        lines.push(line("ap", null, 0, value));
+        if (paidNow > 0) {
+            lines.push(line("ap", null, paidNow, 0));
+            lines.push(line(moneyRef(money ?? { branchId }), (money ?? { branchId }).branchId, 0, paidNow));
+        }
+    } else if (money?.moneyAccountId) {
+        lines.push(line(moneyRef(money), money.branchId, 0, value));
+    } else {
+        lines.push(line("owner_capital", null, 0, value));
+    }
+    return {
+        date: batch.createdAt,
+        sourceType: "stock_in",
+        sourceId: batch._id,
+        postingKey: `stockin:${batch._id}`,
+        memo: supplier ? "Stock in (supplier)" : "Stock in",
+        createdBy: userId ?? batch.createdBy,
+        lines,
+    };
+}
+
+/**
+ * #10 Applied stock adjustment (create, approve and count correction).
+ * Removal: Dr Stock differences / Cr Inventory (costValue); gap guard for
+ * found stock. Addition: Dr Inventory / Cr Stock differences. A pending or
+ * rejected adjustment never reaches this rule.
+ */
+export function adjustmentDraft({ adj, ledger, userId }) {
+    const value = round2(adj.costValue);
+    if (!(value > 0)) return null;
+    const branchId = adj.branchId;
+    const lines = [];
+    if (adj.quantityChange < 0) {
+        const { found } = allocationValue(adj.batchAllocations ?? [], ledger?.startedAt ?? 0);
+        lines.push(line("stock_differences", branchId, value, 0), line("inventory", branchId, 0, value));
+        if (found > 0) lines.push(line("inventory", branchId, found, 0), line("stock_differences", branchId, 0, found));
+    } else {
+        lines.push(line("inventory", branchId, value, 0), line("stock_differences", branchId, 0, value));
+    }
+    return {
+        date: adj.appliedAt,
+        sourceType: "adjustment",
+        sourceId: adj._id,
+        postingKey: `adj:${adj._id}`,
+        memo: `Stock adjustment (${adj.reason})`,
+        createdBy: userId ?? adj.createdBy,
+        lines,
+    };
+}
+
+/**
+ * #11 Transfer sent: Dr Stock in transit (totalValue) / Cr Inventory
+ * (allocation value) at the SENDING branch; found stock and the rounding
+ * remainder go to Stock differences.
+ */
+export function transferSendDraft({ transfer, ledger, userId }) {
+    const branchId = transfer.fromBranchId;
+    const transit = round2(transfer.totalValue);
+    const allocs = transfer.items.flatMap((i) => i.batchAllocations ?? []);
+    const { total: inventory, found } = allocationValue(allocs, ledger?.startedAt ?? 0);
+    if (!(transit > 0) && !(inventory > 0)) return null;
+    const lines = [
+        line("stock_in_transit", branchId, transit, 0),
+        line("inventory", branchId, 0, inventory),
+        sdLine(branchId, round2(inventory - transit)),
+    ];
+    if (found > 0) lines.push(line("inventory", branchId, found, 0), line("stock_differences", branchId, 0, found));
+    return {
+        date: transfer.sentAt ?? transfer.createdAt,
+        sourceType: "transfer_send",
+        sourceId: transfer._id,
+        postingKey: `trf-send:${transfer._id}`,
+        memo: `Transfer ${transfer.transferNumber} sent`,
+        createdBy: userId ?? transfer.sentBy,
+        lines,
+    };
+}
+
+/** Value of the lots that arrived, from the saved (received) transfer. */
+const receivedValue = (transfer) => sum2(transfer.items, (line_) => {
+    const qty = line_.receivedQuantity ?? line_.quantity;
+    const fallback = line_.quantity > 0 ? line_.costValue / line_.quantity : 0;
+    return splitLots(line_.batchAllocations ?? [], qty, fallback)
+        .received.reduce((s, l) => s + l.quantity * l.costPrice, 0);
+});
+
+/**
+ * #12 Transfer received (from the updated document): Cr Stock in transit
+ * (totalValue) at the sender, Dr Inventory (received lots) at the receiver,
+ * the difference (the shortfall, plus rounding) Dr Stock differences at the
+ * sender.
+ */
+export function transferReceiveDraft({ transfer, userId }) {
+    const transit = round2(transfer.totalValue);
+    const inventory = receivedValue(transfer);
+    const lines = [
+        line("stock_in_transit", transfer.fromBranchId, 0, transit),
+        line("inventory", transfer.toBranchId, inventory, 0),
+        sdLine(transfer.fromBranchId, round2(transit - inventory)),
+    ];
+    return {
+        date: transfer.receivedAt,
+        sourceType: "transfer_receive",
+        sourceId: transfer._id,
+        postingKey: `trf-recv:${transfer._id}`,
+        memo: `Transfer ${transfer.transferNumber} received`,
+        createdBy: userId ?? transfer.receivedBy,
+        lines,
+    };
+}
+
+/** #13 Transfer cancelled: the reverse of the send, at the sending branch. */
+export function transferCancelDraft({ transfer, userId }) {
+    const branchId = transfer.fromBranchId;
+    const transit = round2(transfer.totalValue);
+    const inventory = sum2(transfer.items, (l) => (l.batchAllocations?.length
+        ? l.batchAllocations.reduce((s, a) => s + a.quantity * a.costPrice, 0)
+        : l.costValue));
+    return {
+        date: transfer.cancelledAt,
+        sourceType: "transfer_cancel",
+        sourceId: transfer._id,
+        postingKey: `trf-cancel:${transfer._id}`,
+        memo: `Transfer ${transfer.transferNumber} cancelled`,
+        createdBy: userId ?? transfer.cancelledBy,
+        lines: [
+            line("inventory", branchId, inventory, 0),
+            line("stock_in_transit", branchId, 0, transit),
+            sdLine(branchId, round2(transit - inventory)),
         ],
     };
 }

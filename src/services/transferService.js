@@ -5,6 +5,9 @@ import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
+import { splitLots } from "./transferLots.js";
+import { post } from "./ledger/postingService.js";
+import { transferSendDraft, transferReceiveDraft, transferCancelDraft } from "./ledger/rules.js";
 
 /**
  * Stock transfers between branches of one organization.
@@ -135,31 +138,13 @@ async function sendInSession(input, session) {
     }], { session });
 
     await StockMovement.create(movements, { session, ordered: true });
+
+    // Ledger #11: stock leaves the sending branch into "in transit".
+    await post(session, organizationId, ({ ledger }) => transferSendDraft({ transfer, ledger, userId }));
     return transfer;
 }
 
 // ── Receive ────────────────────────────────────────────────────────────────
-
-/**
- * Split a line's sent lots into what arrived and what is missing. The units
- * that arrived are taken from the oldest lots first; the shortfall comes off
- * the newest lots.
- */
-function splitLots(allocations, receivedQty, fallbackCost) {
-    const lots = allocations.length
-        ? allocations.map((a) => ({ quantity: a.quantity, costPrice: a.costPrice }))
-        : [{ quantity: receivedQty, costPrice: fallbackCost }];
-    const received = [];
-    let shortfallValue = 0;
-    let left = receivedQty;
-    for (const lot of lots) {
-        const take = Math.min(lot.quantity, left);
-        if (take > 0) received.push({ quantity: take, costPrice: lot.costPrice });
-        shortfallValue += (lot.quantity - take) * lot.costPrice;
-        left -= take;
-    }
-    return { received, shortfallValue: round2(shortfallValue) };
-}
 
 /**
  * input: { organizationId, userId, transferId, items?: [{itemId, receivedQuantity}],
@@ -277,6 +262,9 @@ async function receiveInSession(input, session) {
     if (!updated) throw new AppError(409, "Transfer was already received or cancelled");
 
     if (movements.length) await StockMovement.create(movements, { session, ordered: true });
+
+    // Ledger #12: transit cleared, shortfall to stock differences, stock in at the receiving branch.
+    await post(session, organizationId, () => transferReceiveDraft({ transfer: updated, userId }));
     return updated;
 }
 
@@ -343,5 +331,8 @@ async function cancelInSession(input, session) {
         });
     }
     await StockMovement.create(movements, { session, ordered: true });
+
+    // Ledger #13: the reverse of the send.
+    await post(session, organizationId, () => transferCancelDraft({ transfer: updated, userId }));
     return updated;
 }

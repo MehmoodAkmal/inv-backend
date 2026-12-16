@@ -4,6 +4,8 @@ import Organization from "../Schemas/organization.js";
 import Item from "../Schemas/item.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch, currentQuantity } from "./inventoryCore.js";
+import { post } from "./ledger/postingService.js";
+import { adjustmentDraft } from "./ledger/rules.js";
 
 /**
  * Stock adjustments: damaged, expired, stolen, lost or found goods and count
@@ -79,6 +81,10 @@ export async function applyAdjustmentStock(adj, item, userId, session) {
         note: movementNote(adj),
         createdBy: userId,
     }], { session });
+
+    // Ledger #10: one hook for create, approve and a stock count's correction.
+    // Pending and rejected adjustments never get here.
+    await post(session, adj.organizationId, ({ ledger }) => adjustmentDraft({ adj, ledger, userId }));
 }
 
 /**

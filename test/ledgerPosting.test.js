@@ -4,7 +4,10 @@ process.env.LEDGER_STRICT = "1";
 import { test, before, after, describe, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
-import { startApp, stopApp, seedOrg, addBranch } from "./helpers.js";
+import { startApp, stopApp, seedOrg, addBranch, createItem, stockIn, cashSale } from "./helpers.js";
+import Sale from "../src/Schemas/sale.js";
+import Stock from "../src/Schemas/stock.js";
+import StockBatch from "../src/Schemas/stockBatch.js";
 import JournalEntry from "../src/Schemas/journalEntry.js";
 import Account from "../src/Schemas/account.js";
 import Customer from "../src/Schemas/customer.js";
@@ -487,5 +490,264 @@ describe("draft handling", () => {
         assert.equal(one.reversed, 1);
         assert.equal(two.reversed, 0);
         assert.equal(await net(ctx, "ar"), 0);
+    });
+});
+
+// ── Step 2b: the stock and sales hooks end to end ────────────────────────
+
+describe("2b hooks: one entry per event, replays post nothing", () => {
+    const accounts = async (e) => (await linesOf(e)).filter((l) => l.account !== "ho_account");
+    const find = (lines, account, branchId) => lines.find((l) => l.account === account && (branchId === undefined || l.branchId === branchId));
+
+    test("#1 sale: one entry with the sale's figures; a replay with the same Idempotency-Key adds nothing", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const k = key();
+        const body = cashSale(ctx, A._id, 2);
+        const res = await ctx.api.post("/sales", body, k);
+        assert.equal(res.status, 201, res.body.message);
+        const es = await entries(ctx, { sourceType: "sale" });
+        assert.equal(es.length, 1);
+        assert.equal(es[0].postingKey, `sale:${res.body.data._id}`);
+        const lines = await accounts(es[0]);
+        assert.equal(find(lines, `drawer:${id(ctx.branch)}`).debit, 300);
+        assert.equal(find(lines, "sales").credit, 300);
+        assert.equal(find(lines, "cogs").debit, 200);
+        assert.equal(find(lines, "inventory").credit, 200);
+        assert.equal(lines.length, 4);
+
+        const again = await ctx.api.post("/sales", body, k);
+        assert.ok([200, 201].includes(again.status));
+        assert.equal((await entries(ctx, { sourceType: "sale" })).length, 1);
+        await assertAllBalanced(ctx);
+    });
+
+    test("#3 return: one entry; a replay adds nothing", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const sale = await ctx.api.post("/sales", cashSale(ctx, A._id, 3));
+        const k = key();
+        const body = { items: [{ itemId: A._id, quantity: 1 }] };
+        const res = await ctx.api.post(`/sales/${sale.body.data._id}/returns`, body, k);
+        assert.equal(res.status, 201, res.body.message);
+        await ctx.api.post(`/sales/${sale.body.data._id}/returns`, body, k);
+        const es = await entries(ctx, { sourceType: "return" });
+        assert.equal(es.length, 1);
+        assert.equal(es[0].postingKey, `return:${res.body.data._id}`);
+        const lines = await accounts(es[0]);
+        assert.equal(find(lines, "sales_returns").debit, 150);
+        assert.equal(find(lines, `drawer:${id(ctx.branch)}`).credit, 150);
+        assert.equal(find(lines, "inventory").debit, 100);
+        assert.equal(find(lines, "cogs").credit, 100);
+        await assertAllBalanced(ctx);
+    });
+
+    test("#5 stock in with a supplier part-paid from the drawer, #6 without a supplier (Owner capital)", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 40, sellingPrice: 60 });
+        const sup = await supplierWith(ctx, 0);
+        const res = await ctx.api.post("/stock/add", {
+            itemId: A._id, branchId: id(ctx.branch), quantity: 100, costPrice: 40, supplierId: sup._id, paidAmount: 1500,
+        });
+        assert.equal(res.status, 201, res.body.message);
+        const [e] = await entries(ctx, { sourceType: "stock_in" });
+        assert.equal(e.postingKey, `stockin:${res.body.data.batch._id}`);
+        assert.equal(await net(ctx, "inventory"), 4001); // 4000 + the startLedger opening line (Dr 1)
+        assert.equal(await net(ctx, "ap"), -2500);
+        assert.equal(await net(ctx, `drawer:${id(ctx.branch)}`), -1500);
+
+        const none = await ctx.api.post("/stock/add", { itemId: A._id, branchId: id(ctx.branch), quantity: 10, costPrice: 40 });
+        assert.equal(none.status, 201, none.body.message);
+        assert.equal(await net(ctx, "owner_capital"), -400);
+        assert.equal(await net(ctx, `drawer:${id(ctx.branch)}`), -1500, "not paid from the drawer");
+        await assertAllBalanced(ctx);
+    });
+
+    test("#10 adjustment: applied posts, a pending one posts nothing until the owner approves it", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const out = await ctx.api.post("/stock/adjustments", { branchId: id(ctx.branch), itemId: A._id, quantityChange: -2, reason: "damaged" });
+        assert.equal(out.status, 201, out.body.message);
+        assert.equal(await net(ctx, "stock_differences"), 200);
+
+        await Organization.updateOne({ _id: ctx.org._id }, { $set: { adjustmentApprovalLimit: 100 } });
+        const { staffUser } = await import("./helpers.js");
+        const mgr = await staffUser(ctx, "manager", ctx.branch._id);
+        const big = await mgr.api.post("/stock/adjustments", { branchId: id(ctx.branch), itemId: A._id, quantityChange: -8, reason: "lost" });
+        assert.equal(big.status, 201, big.body.message);
+        assert.equal(big.body.data.status, "pending");
+        assert.equal((await entries(ctx, { sourceType: "adjustment" })).length, 1, "pending posts nothing");
+        const ok = await ctx.api.post(`/stock/adjustments/${big.body.data._id}/approve`, {});
+        assert.equal(ok.status, 200, ok.body.message);
+        const es = await entries(ctx, { sourceType: "adjustment" });
+        assert.deepEqual(es.map((e) => e.postingKey), [`adj:${out.body.data._id}`, `adj:${big.body.data._id}`]);
+        assert.equal(await net(ctx, "stock_differences"), 1000);
+        await assertAllBalanced(ctx);
+    });
+
+    test("#11-#13 transfer: send, receive with a shortfall, cancel; replays and double receive post once", async () => {
+        const ctx = await started();
+        const b2 = await addBranch(ctx, "Gulshan");
+        const A = await createItem(ctx, { costPrice: 50, sellingPrice: 80 });
+        await stockIn(ctx, A._id, 30, 50);
+        const k = key();
+        const body = { fromBranchId: id(ctx.branch), toBranchId: id(b2), items: [{ itemId: A._id, quantity: 10 }] };
+        const sent = await ctx.api.post("/transfers", body, k);
+        assert.equal(sent.status, 201, sent.body.message);
+        await ctx.api.post("/transfers", body, k); // replay
+        assert.equal((await entries(ctx, { sourceType: "transfer_send" })).length, 1);
+        assert.equal(await net(ctx, "stock_in_transit"), 500);
+
+        const rec = await ctx.api.post(`/transfers/${sent.body.data._id}/receive`, { items: [{ itemId: A._id, receivedQuantity: 9 }] });
+        assert.equal(rec.status, 200, rec.body.message);
+        const again = await ctx.api.post(`/transfers/${sent.body.data._id}/receive`, {});
+        assert.equal(again.status, 409);
+        const [r] = await entries(ctx, { sourceType: "transfer_receive" });
+        assert.equal(r.postingKey, `trf-recv:${sent.body.data._id}`);
+        const lines = await linesOf(r);
+        assert.equal(lines.find((l) => l.account === "stock_differences").debit, 50);
+        assert.equal(lines.find((l) => l.account === "inventory").branchId, id(b2));
+        assert.equal(await net(ctx, "stock_in_transit"), 0);
+
+        const s2 = await ctx.api.post("/transfers", { ...body, items: [{ itemId: A._id, quantity: 4 }] });
+        const cancel = await ctx.api.post(`/transfers/${s2.body.data._id}/cancel`, {});
+        assert.equal(cancel.status, 200, cancel.body.message);
+        assert.equal((await entries(ctx, { sourceType: "transfer_cancel" })).length, 1);
+        assert.equal(await net(ctx, "stock_in_transit"), 0);
+        await ctx.api.post(`/transfers/${s2.body.data._id}/cancel`, {});
+        assert.equal((await entries(ctx, { sourceType: "transfer_cancel" })).length, 1);
+        await assertAllBalanced(ctx);
+    });
+
+    test("product created with opening stock posts through the stock-in hook (Owner capital)", async () => {
+        const ctx = await started();
+        const res = await ctx.api.post("/items", {
+            categoryId: id(ctx.category), name: "Fresh", costPrice: 20, sellingPrice: 40,
+            openingStock: [{ branchId: id(ctx.branch), quantity: 5 }],
+        });
+        assert.equal(res.status, 201, res.body.message);
+        assert.equal((await entries(ctx, { sourceType: "stock_in" })).length, 1);
+        assert.equal(await net(ctx, "owner_capital"), -100);
+    });
+});
+
+describe("2b hooks: offline sales and the failure policy", () => {
+    const offlineBody = (ctx, itemId, qty, soldAt) => ({
+        branchId: id(ctx.branch), paymentType: "cash", items: [{ itemId, quantity: qty, sellingPrice: 150 }],
+        amountPaid: qty * 150, offline: true, ...(soldAt ? { soldAt } : {}),
+    });
+
+    test("an offline sale sold before go-live and synced after posts at startedAt; sold after go-live keeps soldAt", async () => {
+        const ctx = await seedOrg();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const startedAt = new Date(Date.now() - 60 * 60 * 1000);
+        await startLedger({ organizationId: ctx.org._id, userId: ctx.admin._id, now: startedAt });
+
+        const before = await ctx.api.post("/sales", offlineBody(ctx, A._id, 1, new Date(startedAt.getTime() - 3 * 3600 * 1000).toISOString()), key());
+        assert.equal(before.status, 201, before.body.message);
+        const soldAt = new Date(startedAt.getTime() + 20 * 60 * 1000);
+        const after = await ctx.api.post("/sales", offlineBody(ctx, A._id, 1, soldAt.toISOString()), key());
+        assert.equal(after.status, 201, after.body.message);
+        const [e1, e2] = await entries(ctx, { sourceType: "sale" });
+        assert.equal(String(e1.date), String(startedAt));
+        assert.equal(String(e2.date), String(soldAt));
+        await assertAllBalanced(ctx);
+    });
+
+    test("an offline sale with a short posts COGS, a Stock differences credit and the right Inventory", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 3, 100);
+        const res = await ctx.api.post("/sales", offlineBody(ctx, A._id, 5), key());
+        assert.equal(res.status, 201, res.body.message);
+        assert.equal(res.body.data.items[0].shortQuantity, 2);
+        assert.equal(await net(ctx, "cogs"), 500);
+        assert.equal(await net(ctx, "inventory"), 1, "only the 3 real units (bought, then sold) moved Inventory; 1 = the startLedger opening line");
+        assert.equal(await net(ctx, "stock_differences"), -200);
+        await assertAllBalanced(ctx);
+    });
+
+    test("legacy stock without batches: the gap guard keeps Inventory equal to batch value", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 70, sellingPrice: 150 });
+        await Stock.create({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: A._id, quantity: 5 });
+        const res = await ctx.api.post("/sales", cashSale(ctx, A._id, 2));
+        assert.equal(res.status, 201, res.body.message);
+        assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, itemId: A._id, batchNumber: /^OPENING-/ }));
+        assert.equal(await net(ctx, "cogs"), 140);
+        assert.equal(await net(ctx, "stock_differences"), -140, "the 140 of found stock is a gain that offsets the COGS");
+        assert.equal(await net(ctx, "inventory"), 1, "Inventory unchanged by the gap (1 = the startLedger opening line)");
+        await assertAllBalanced(ctx);
+    });
+
+    test("a rule bug does not fail the sale in production mode; strict mode rethrows", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const realValidate = JournalEntry.prototype.validate;
+        const orig = console.error;
+        const logged = [];
+        console.error = (...a) => logged.push(a.join(" "));
+        JournalEntry.prototype.validate = async function () { throw new Error("JournalEntry: injected rule bug"); };
+        try {
+            delete process.env.LEDGER_STRICT;
+            const ok = await ctx.api.post("/sales", cashSale(ctx, A._id, 1), key());
+            assert.equal(ok.status, 201, ok.body.message);
+            assert.equal(await Sale.countDocuments({ organizationId: ctx.org._id }), 1);
+            assert.equal((await entries(ctx, { sourceType: "sale" })).length, 0);
+            assert.equal(logged.filter((l) => l.startsWith("LEDGER_POST_SKIPPED")).length, 1);
+
+            process.env.LEDGER_STRICT = "1";
+            const bad = await ctx.api.post("/sales", cashSale(ctx, A._id, 1), key());
+            assert.equal(bad.status >= 500, true);
+            assert.equal(await Sale.countDocuments({ organizationId: ctx.org._id }), 1, "strict mode rolled the sale back");
+        } finally {
+            JournalEntry.prototype.validate = realValidate;
+            console.error = orig;
+        }
+    });
+
+    test("a DB failure while saving the entry rolls the whole sale back", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const realSave = JournalEntry.prototype.save;
+        JournalEntry.prototype.save = async function () { throw new Error("connection reset by peer"); };
+        const orig = console.error;
+        console.error = () => {};
+        try {
+            const res = await ctx.api.post("/sales", cashSale(ctx, A._id, 2), key());
+            assert.equal(res.status >= 500, true);
+        } finally {
+            JournalEntry.prototype.save = realSave;
+            console.error = orig;
+        }
+        assert.equal(await Sale.countDocuments({ organizationId: ctx.org._id }), 0);
+        assert.equal((await Stock.findOne({ organizationId: ctx.org._id, itemId: A._id }).lean()).quantity, 10, "stock untouched");
+        const batch = await StockBatch.findOne({ organizationId: ctx.org._id, itemId: A._id }).lean();
+        assert.equal(batch.remainingQuantity, 10);
+    });
+
+    test("kill switch and not-started: sales still work and nothing posts", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        const posted = (await entries(ctx)).length; // the stock in above
+        process.env.LEDGER_POSTING = "off";
+        assert.equal((await ctx.api.post("/sales", cashSale(ctx, A._id, 1))).status, 201);
+        assert.equal((await ctx.api.post("/stock/add", { itemId: A._id, branchId: id(ctx.branch), quantity: 1, costPrice: 100 })).status, 201);
+        delete process.env.LEDGER_POSTING;
+        assert.equal((await entries(ctx)).length, posted);
+
+        const idle = await seedOrg(); // never started
+        const B = await createItem(idle, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(idle, B._id, 5, 100);
+        assert.equal((await idle.api.post("/sales", cashSale(idle, B._id, 1))).status, 201);
+        assert.equal(await JournalEntry.countDocuments({ organizationId: idle.org._id }), 0);
+        assert.equal(await Account.countDocuments({ organizationId: idle.org._id, systemKey: "inventory" }), 0);
     });
 });

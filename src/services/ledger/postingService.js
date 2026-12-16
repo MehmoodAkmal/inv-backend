@@ -147,7 +147,8 @@ export async function insertEntry(session, organizationId, draft, ledger) {
 
 /**
  * Post a draft. `draftOrBuilder` is a draft, or a (possibly async) function
- * that builds it from saved documents; the function only runs when the
+ * that builds it from saved documents (it gets `{ ledger }`, the started
+ * ledger { startedAt, startDate }); the function only runs when the
  * ledger is on and started, and a rule bug inside it counts as a logic error.
  * Returns { posted, reason?, entryId? }.
  */
@@ -159,7 +160,7 @@ export async function post(session, organizationId, draftOrBuilder) {
     let draft = null;
     let entry;
     try {
-        draft = typeof draftOrBuilder === "function" ? await draftOrBuilder() : draftOrBuilder;
+        draft = typeof draftOrBuilder === "function" ? await draftOrBuilder({ ledger }) : draftOrBuilder;
         if (!draft) return { posted: false, reason: "no_draft" };
         if (draft.sourceCreatedAt && new Date(draft.sourceCreatedAt) < ledger.startedAt) {
             return { posted: false, reason: "predates_start" };
