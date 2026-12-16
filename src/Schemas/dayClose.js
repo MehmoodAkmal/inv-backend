@@ -84,6 +84,17 @@ const dayCloseSchema = new mongoose.Schema({
         expensesPaid:         { type: Number },
         supplierPayments:     { type: Number },
         salaryPayments:       { type: Number },
+        // Money accounts (General ledger Phase 1): amounts that went to a
+        // non-drawer account (bank, JazzCash, ...). Shown only, never part
+        // of expectedCash. No defaults: older closes stay without it.
+        notInDrawer: {
+            sales:            { type: Number },
+            customerPayments: { type: Number },
+            refunds:          { type: Number },
+            expenses:         { type: Number },
+            supplierPayments: { type: Number },
+            salary:           { type: Number },
+        },
     },
     expensesIncluded: { type: Boolean, default: false },
     // Opening cash and handover (Step B). New closes get null when not
@@ -94,7 +105,8 @@ const dayCloseSchema = new mongoose.Schema({
     leftInDrawer: { type: Number, min: 0, default: newOnlyNull },
     handedOver:   { type: Number, default: newOnlyNull }, // countedCash − leftInDrawer
     denominations: { type: denominationsSchema, default: undefined }, // only when the note counter was used
-    detail:   { type: mongoose.Schema.Types.Mixed, default: undefined }, // counts and split of the figures above
+    // counts and split of the figures above (Mixed: keeps e.g. notInDrawerCount as given)
+    detail:   { type: mongoose.Schema.Types.Mixed, default: undefined },
     note:     { type: String, trim: true, default: null },
     closedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     closedAt: { type: Date, required: true, default: Date.now },
