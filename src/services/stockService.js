@@ -6,6 +6,7 @@ import Branch from "../Schemas/branch.js";
 import Supplier from "../Schemas/supplier.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { recordPurchase } from "./supplierService.js";
+import { resolveMoneyAccount } from "./moneyAccountService.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -29,7 +30,7 @@ export async function addStock(input) {
 export async function addStockInSession(input, session) {
     const {
         organizationId, userId, itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note,
-        supplierId = null, paidAmount,
+        supplierId = null, paidAmount, paidFromAccountId = null,
     } = input;
 
     if (paidAmount !== undefined && paidAmount !== null && !supplierId) {
@@ -53,6 +54,16 @@ export async function addStockInSession(input, session) {
             throw new AppError(400, `paidAmount cannot be more than the stock value (${value})`, { code: "BUSINESS_RULE", field: "paidAmount" });
         }
     }
+    // "Paid from" matters when part is paid to the supplier, or with no
+    // supplier (the goods were bought with money from that account). With a
+    // supplier and nothing paid it is ignored. Absent = the branch's drawer.
+    const paidNow = supplier ? round2(paidAmount ?? 0) > 0 : true;
+    const paidFrom = paidNow && paidFromAccountId
+        ? (await resolveMoneyAccount({
+            organizationId, branchId, accountId: paidFromAccountId, session, field: "paidFromAccountId",
+        })).moneyAccountId
+        : null;
+
     const batchCode = batchNumber && batchNumber.trim()
         ? batchNumber.trim().toUpperCase()
         : `BATCH-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
@@ -66,6 +77,7 @@ export async function addStockInSession(input, session) {
         status: "active",
         note: note || null,
         supplierId: supplier?._id ?? null,
+        ...(paidFrom ? { paidFromAccountId: paidFrom } : {}),
         createdBy: userId,
     }], { session });
 
@@ -95,6 +107,7 @@ export async function addStockInSession(input, session) {
             note: note || `Stock in: ${quantity} × ${item.name} @ ${batchCost}`,
             userId,
             session,
+            moneyAccountId: paidFrom,
         }));
     }
 

@@ -6,6 +6,7 @@ import { validateInput } from "../utils/validation.js";
 import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
 import { todayLocal } from "../utils/period.js";
 import { checkDayLock, dayOf, logLateChange } from "../services/dayLockService.js";
+import { resolveMoneyAccount } from "../services/moneyAccountService.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -29,9 +30,15 @@ const getQuerySchema = joi.object({
  *     or allowed with closedDayReason (stored on the expense + logged).
  *   - category / description edits are never locked.
  * Log rows: one per affected closed day, cashEffect = the effect on that
- * day's drawer (expense created −amount, deleted +amount).
+ * day's drawer (expense created −amount, deleted +amount; 0 for an expense
+ * paid from another money account). Changing the money account counts as a
+ * money change (it moves the amount in or out of the drawer).
  */
 const KIND = "expense";
+
+/** The drawer effect of an expense on closed day `date`: −amount when paid from the drawer on that day. */
+const drawerEffect = ({ day, amount, fromDrawer }, date) => (fromDrawer && day === date ? -amount : 0);
+const signed = (n) => round2(n) || 0; // no −0
 
 /** Base of a DayCloseChange row for closed day `day`. */
 const logRow = ({ expense, day, userId, override, reason }) => ({
@@ -79,6 +86,9 @@ export const createExpense = async (req, res) => {
                 organizationId, branchId, dates: [day], role, reason, mode, session, requestDay: day,
             });
             const flags = lock.closed.length ? lockFlags({ override: lock.override, reason, userId }) : {};
+            const money = await resolveMoneyAccount({
+                organizationId, branchId, accountId: value.moneyAccountId || null, session,
+            });
 
             const [doc] = await Expense.create([{
                 organizationId,
@@ -88,6 +98,7 @@ export const createExpense = async (req, res) => {
                 description: value.description || null,
                 date:        value.date,
                 createdBy:   userId,
+                ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
                 ...flags,
             }], { session });
 
@@ -95,7 +106,7 @@ export const createExpense = async (req, res) => {
                 ...logRow({ expense: doc, day: d, userId, override: lock.override, reason }),
                 action:     "create",
                 amount:     doc.amount,
-                cashEffect: round2(-doc.amount),
+                cashEffect: money.moneyAccountId ? 0 : round2(-doc.amount),
             })), session);
             return doc;
         });
@@ -195,7 +206,7 @@ export const updateExpense = async (req, res) => {
             filter = { _id: id, organizationId };
         }
 
-        const { closedDayReason, ...changes } = value;
+        const { closedDayReason, moneyAccountId: newAccount, ...changes } = value;
         const reason = closedDayReason ?? null;
 
         const updated = await runInTransaction(async (session) => {
@@ -208,9 +219,18 @@ export const updateExpense = async (req, res) => {
             const newAmount = changes.amount !== undefined ? changes.amount : oldAmount;
             const newDate = changes.date !== undefined ? changes.date : oldDate;
             const newDay = dayOf(newDate);
-            // Only money and day changes touch a close; the same date sent
-            // again (any time on the same Karachi day) is not a change.
-            const moneyChange = round2(newAmount) !== round2(oldAmount) || newDay !== oldDay;
+            // Money account: undefined = unchanged; null/"" = the drawer.
+            const oldAccountId = expense.moneyAccountId ?? null;
+            let newAccountId = oldAccountId;
+            if (newAccount !== undefined) {
+                ({ moneyAccountId: newAccountId } = await resolveMoneyAccount({
+                    organizationId, branchId: expense.branchId, accountId: newAccount || null, session,
+                }));
+            }
+            const accountChange = String(oldAccountId ?? "") !== String(newAccountId ?? "");
+            // Only money, day and account changes touch a close; the same date
+            // sent again (any time on the same Karachi day) is not a change.
+            const moneyChange = round2(newAmount) !== round2(oldAmount) || newDay !== oldDay || accountChange;
 
             let lock = { closed: [], override: false };
             if (moneyChange) {
@@ -221,10 +241,15 @@ export const updateExpense = async (req, res) => {
             }
             const set = { ...changes };
             if (lock.closed.length) Object.assign(set, lockFlags({ override: lock.override, reason, userId }));
+            const update = { $set: set };
+            if (accountChange) {
+                if (newAccountId) set.moneyAccountId = newAccountId;
+                else update.$unset = { moneyAccountId: 1 };
+            }
 
             const doc = await Expense.findOneAndUpdate(
                 { _id: expense._id, organizationId },
-                { $set: set },
+                update,
                 { returnDocument: "after", runValidators: true, session }
             );
             if (!doc) throw new AppError(404, "Expense not found");
@@ -236,17 +261,21 @@ export const updateExpense = async (req, res) => {
                     ...logRow({ expense: doc, day: d, userId, override: lock.override, reason }),
                     action: "edit", before, after,
                 });
+                const oldSide = { day: oldDay, amount: oldAmount, fromDrawer: oldAccountId == null };
+                const newSide = { day: newDay, amount: doc.amount, fromDrawer: newAccountId == null };
                 const rows = [];
                 for (const d of lock.closed) {
+                    // cashEffect = new drawer effect on that day − old drawer effect.
+                    const cashEffect = signed(drawerEffect(newSide, d.date) - drawerEffect(oldSide, d.date));
                     if (oldDay === newDay) {
                         // Same day: one row with the difference.
-                        rows.push({ ...base(d), amount: doc.amount, cashEffect: round2(oldAmount - doc.amount) });
+                        rows.push({ ...base(d), amount: doc.amount, cashEffect });
                     } else if (d.date === oldDay) {
                         // Moved out of (or changed in) the old day: its expense is gone.
-                        rows.push({ ...base(d), amount: oldAmount, cashEffect: round2(oldAmount) });
+                        rows.push({ ...base(d), amount: oldAmount, cashEffect });
                     } else {
                         // Moved into the new day.
-                        rows.push({ ...base(d), amount: doc.amount, cashEffect: round2(-doc.amount) });
+                        rows.push({ ...base(d), amount: doc.amount, cashEffect });
                     }
                 }
                 await logLateChange(rows, session);
@@ -295,7 +324,7 @@ export const deleteExpense = async (req, res) => {
                 ...logRow({ expense, day: d, userId, override: lock.override, reason }),
                 action:     "delete",
                 amount:     expense.amount,
-                cashEffect: round2(expense.amount),
+                cashEffect: expense.moneyAccountId ? 0 : round2(expense.amount),
                 before:     { amount: expense.amount, date: expense.date },
             })), session);
         });

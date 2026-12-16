@@ -10,6 +10,7 @@ import DayClose from "../Schemas/dayClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
 import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
+import { resolveMoneyAccount } from "./moneyAccountService.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
 export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
@@ -93,7 +94,7 @@ async function createSaleInSession(input, session) {
     const {
         organizationId, userId, branchId, paymentType, customerId,
         items, amountPaid, discount = 0, note, idempotencyKey,
-        offline = false, timing = null, canEditPrice = true,
+        offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
     } = input;
     // Offline: the effective time of every record (null = now, set by Mongoose).
     const at = timing?.createdAt ? { createdAt: timing.createdAt } : {};
@@ -151,6 +152,17 @@ async function createSaleInSession(input, session) {
     if (paid > totalAmount) {
         throw new AppError(400, "Amount paid cannot exceed the total amount", { code: "BUSINESS_RULE", field: "amountPaid" });
     }
+
+    // Where amountPaid went (only when something was paid). Absent = the
+    // branch's drawer. Offline: an invalid account never refuses the sale,
+    // it is booked to the drawer with moneyAccountFallback: true.
+    const money = paid > 0
+        ? await resolveMoneyAccount({ organizationId, branchId, accountId: moneyAccountId, offline, session })
+        : { moneyAccountId: null, fallback: false };
+    const moneyFields = {
+        ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
+        ...(money.fallback ? { moneyAccountFallback: true } : {}),
+    };
 
     const saleId = new mongoose.Types.ObjectId();
     const saleItems = [];
@@ -229,6 +241,7 @@ async function createSaleInSession(input, session) {
         balanceDue,
         createdBy: userId,
         note: note || null,
+        ...moneyFields,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(offline ? {
             offline: true,
@@ -275,6 +288,7 @@ async function createSaleInSession(input, session) {
                 referenceSaleId: saleId,
                 note: "Partial payment at time of sale",
                 atSale: true,
+                ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
                 createdBy: userId,
                 ...at,
             });

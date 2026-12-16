@@ -32,6 +32,11 @@ const createSaleSchema = joi.object({
     // header required; soldAt = when the sale really happened.
     offline:    joi.boolean().default(false),
     soldAt:     joi.date().iso().optional().allow(null),
+    // Money account amountPaid went to (null/absent = the branch's cash
+    // drawer). A plain string on purpose: a bad id must never refuse an
+    // OFFLINE sale (it falls back to the drawer in the service); online it
+    // is a 400 BUSINESS_RULE errors.moneyAccountId there.
+    moneyAccountId: joi.string().max(64).optional().allow(null, ""),
 });
 
 const getSalesQuerySchema = joi.object({
@@ -81,6 +86,7 @@ export const createSale = async (req, res) => {
             idempotencyKey: getIdempotencyKey(req),
             offline:        value.offline,
             soldAt:         value.soldAt || null,
+            moneyAccountId: value.moneyAccountId || null,
             // Only the owner and people with sales.editPrice may charge a
             // price other than the product's price (discounts are separate).
             canEditPrice:   role === "admin" || Boolean(req.permissions?.sales?.editPrice),

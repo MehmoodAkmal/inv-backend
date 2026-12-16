@@ -14,6 +14,9 @@ const createSchema = joi.object({
         .messages({ "array.unique": "Each item can appear only once in a return" }),
     reason: joi.string().trim().max(200).optional().allow("", null),
     note:   joi.string().trim().max(500).optional().allow("", null),
+    // Money account the cash refund was paid from (null/absent = the
+    // branch's drawer). Used only when part of the refund is paid out.
+    refundAccountId: objectId().optional().allow(null, ""),
 });
 
 const ownBranch = (req) => (req.user.role === "admin" ? null : resolveBranch(req, null));
@@ -32,6 +35,7 @@ export const createSaleReturn = async (req, res) => {
             items: value.items,
             reason: value.reason,
             note: value.note,
+            refundAccountId: value.refundAccountId || null,
             idempotencyKey: getIdempotencyKey(req),
             allowedBranchId: ownBranch(req),
         });

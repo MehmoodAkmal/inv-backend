@@ -5,6 +5,7 @@ import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
+import { resolveMoneyAccount } from "./moneyAccountService.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
@@ -49,11 +50,17 @@ export async function recordPayment(input) {
 }
 
 async function recordPaymentInSession(input, session) {
-    const { organizationId, userId, branchId, customerId, amount, referenceSaleId, note, idempotencyKey } = input;
+    const {
+        organizationId, userId, branchId, customerId, amount, referenceSaleId, note, idempotencyKey,
+        moneyAccountId = null,
+    } = input;
     const paymentAmount = round2(amount);
 
     const branch = await Branch.findOne({ _id: branchId, organizationId }).session(session).lean();
     if (!branch) throw new AppError(400, "Branch not found");
+
+    // Absent = the branch's drawer; online, so an invalid account is a 400.
+    const money = await resolveMoneyAccount({ organizationId, branchId, accountId: moneyAccountId, session });
 
     const customer = await Customer.findOne({ _id: customerId, organizationId }).session(session).lean();
     if (!customer) throw new AppError(404, "Customer not found");
@@ -91,14 +98,16 @@ async function recordPaymentInSession(input, session) {
         referenceSaleId: referenceSaleId || null,
         note: note || null,
         createdBy: userId,
+        ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 
     if (closed) {
+        // cashEffect is the effect on the drawer: 0 when paid into another account.
         await logNowChange(closed, {
             organizationId, branchId, kind: "customer_payment", refId: entry._id,
-            amount: paymentAmount, cashEffect: paymentAmount, userId,
+            amount: paymentAmount, cashEffect: money.moneyAccountId ? 0 : paymentAmount, userId,
         }, session);
     }
 

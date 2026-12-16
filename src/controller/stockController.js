@@ -25,6 +25,10 @@ const addStockSchema = joi.object({
     // quantity × costPrice − paidAmount (services/stockService.js).
     supplierId:   objectId().optional().allow(null, ""),
     paidAmount:   joi.number().min(0).optional(),
+    // Money account the paid part came from (null/absent = the branch's
+    // drawer). Used only when something is paid to the supplier, or when
+    // there is no supplier; ignored otherwise.
+    paidFromAccountId: objectId().optional().allow(null, ""),
 });
 
 const movementQuerySchema = joi.object({
@@ -53,7 +57,10 @@ export const addStock = async (req, res) => {
             }
         }
 
-        const data = await stockService.addStock({ ...value, supplierId: value.supplierId || null, organizationId, userId });
+        const data = await stockService.addStock({
+            ...value, supplierId: value.supplierId || null, paidFromAccountId: value.paidFromAccountId || null,
+            organizationId, userId,
+        });
 
         return res.status(201).json({
             success: true,

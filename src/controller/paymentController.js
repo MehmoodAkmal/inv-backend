@@ -16,6 +16,8 @@ const recordPaymentSchema = joi.object({
     branchId:        objectId().required(),
     referenceSaleId: objectId().optional().allow(null, ""),
     note:            joi.string().max(500).optional().allow("", null),
+    // Money account the customer paid into (null/absent = the branch's drawer).
+    moneyAccountId:  objectId().optional().allow(null, ""),
 });
 
 const ledgerQuerySchema = joi.object({
@@ -51,6 +53,7 @@ export const recordPayment = async (req, res) => {
             amount:          value.amount,
             referenceSaleId: value.referenceSaleId || null,
             note:            value.note,
+            moneyAccountId:  value.moneyAccountId || null,
             idempotencyKey:  getIdempotencyKey(req),
         });
 

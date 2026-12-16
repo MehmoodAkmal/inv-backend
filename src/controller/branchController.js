@@ -3,6 +3,8 @@ import Organization from "../Schemas/organization.js";
 import { createBranchSchema, updateBranchSchema } from "../validation/branch.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
+import { runInTransaction } from "../utils/transaction.js";
+import { ensureDrawer } from "../services/moneyAccountService.js";
 
 // POST /branches — admin only
 export const createBranch = async (req, res) => {
@@ -22,25 +24,34 @@ export const createBranch = async (req, res) => {
             });
         }
 
-        const activeBranchCount = await Branch.countDocuments({
-            organizationId,
-            isActive: true,
+        // The branch and its cash drawer (money account) are saved together.
+        const result = await runInTransaction(async (session) => {
+            const activeBranchCount = await Branch.countDocuments({
+                organizationId,
+                isActive: true,
+            }).session(session);
+
+            const maxBranches = organization.maxBranches ?? 1;
+            if (activeBranchCount >= maxBranches) return { limit: { maxBranches, activeBranchCount } };
+
+            const [created] = await Branch.create([{
+                organizationId,
+                name,
+                ...(address !== undefined && { address }),
+            }], { session });
+            await ensureDrawer(created, session, { createdBy: req.user.id });
+            return { branch: created };
         });
 
-        const maxBranches = organization.maxBranches ?? 1;
         // Plan limit: a whole-form error, deliberately left without code/field.
-        if (activeBranchCount >= maxBranches) {
+        if (result.limit) {
+            const { maxBranches, activeBranchCount } = result.limit;
             return res.status(400).json({
                 success: false,
                 message: `Your plan allows ${maxBranches} active branch${maxBranches === 1 ? "" : "es"} and you already have ${activeBranchCount}. Deactivate a branch or upgrade your plan to add another.`,
             });
         }
-
-        const branch = await Branch.create({
-            organizationId,
-            name,
-            ...(address !== undefined && { address }),
-        });
+        const { branch } = result;
 
         return res.status(201).json({
             success: true,

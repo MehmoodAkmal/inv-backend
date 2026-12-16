@@ -34,10 +34,12 @@ export const createExpenseSchema = joi.object({
     description: joi.string().max(300).trim().optional().allow("", null),
     date:        expenseDate().default(() => new Date()),
     closedDayReason: closedDayReason().optional(),
+    // Money account the expense was paid from (null/absent = the branch's drawer).
+    moneyAccountId: joi.string().hex().length(24).optional().allow(null, ""),
 });
 
 /** The fields an edit can change (closedDayReason alone is not an edit). */
-export const EXPENSE_EDIT_FIELDS = ["category", "amount", "description", "date"];
+export const EXPENSE_EDIT_FIELDS = ["category", "amount", "description", "date", "moneyAccountId"];
 
 export const updateExpenseSchema = joi.object({
     category:    joi.string().valid(...EXPENSE_CATEGORIES).optional(),
@@ -45,6 +47,8 @@ export const updateExpenseSchema = joi.object({
     description: joi.string().max(300).trim().optional().allow("", null),
     date:        expenseDate().optional(),
     closedDayReason: closedDayReason().optional(),
+    // null or "" = back to the branch's drawer.
+    moneyAccountId: joi.string().hex().length(24).optional().allow(null, ""),
 })
     .min(1) // at least one field required
     // ...and the reason alone does not count: same error as an empty body.

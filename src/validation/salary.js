@@ -13,6 +13,8 @@ export const recordSalaryPaymentSchema = joi.object({
     amount:     joi.number().min(0.01).required(),
     status:     joi.string().valid("paid", "partial", "pending").default("paid"),
     note:       joi.string().max(300).trim().optional().allow("", null),
+    // Money account this payout came from (null/absent = the branch's drawer).
+    moneyAccountId: objectId().optional().allow(null, ""),
 });
 
 export const getSalaryPaymentsSchema = joi.object({

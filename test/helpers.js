@@ -76,6 +76,8 @@ function makeApi(token) {
             request(app).put(`/api/v1${path}`).set("Authorization", `Bearer ${token}`).set(headers).send(body),
         get: (path) =>
             request(app).get(`/api/v1${path}`).set("Authorization", `Bearer ${token}`),
+        delete: (path, body, headers = {}) =>
+            request(app).delete(`/api/v1${path}`).set("Authorization", `Bearer ${token}`).set(headers).send(body),
     };
 }
 

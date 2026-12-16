@@ -26,6 +26,8 @@ const paymentSchema = joi.object({
     branchId:     objectId().optional(),
     note:         joi.string().max(500).optional().allow("", null),
     allowAdvance: joi.boolean().default(false),
+    // Money account the supplier was paid from (null/absent = the branch's drawer).
+    moneyAccountId: objectId().optional().allow(null, ""),
 });
 
 const listSchema = joi.object({
@@ -180,6 +182,7 @@ export const paySupplier = async (req, res) => {
             amount: value.amount,
             note: value.note,
             allowAdvance: value.allowAdvance,
+            moneyAccountId: value.moneyAccountId || null,
             idempotencyKey: getIdempotencyKey(req),
         });
         return res.status(replayed ? 200 : 201).json({

@@ -3,8 +3,9 @@ import SalaryPayment from "../Schemas/salaryPayment.js";
 import { recordSalaryPaymentSchema, getSalaryPaymentsSchema } from "../validation/salary.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
-import { round2, runInTransaction } from "../utils/transaction.js";
+import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
 import { closedToday, logNowChange } from "../services/dayLockService.js";
+import { resolveMoneyAccount } from "../services/moneyAccountService.js";
 
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
@@ -15,7 +16,7 @@ export const recordSalaryPayment = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
-        const { employeeId, month, amount, status, note } = value;
+        const { employeeId, month, amount, status, note, moneyAccountId } = value;
 
         // Verify employee belongs to this org
         const employee = await Employee.findOne({ _id: employeeId, organizationId, isActive: true });
@@ -47,11 +48,16 @@ export const recordSalaryPayment = async (req, res) => {
             const existing = await SalaryPayment.findOne({ organizationId, employeeId, month }, null, { session });
 
             const now = new Date();
+            // Absent = the employee's branch drawer; an invalid account is a 400.
+            const money = await resolveMoneyAccount({
+                organizationId, branchId, accountId: moneyAccountId || null, session,
+            });
             const closed = await closedToday({ organizationId, branchId, session, now });
             // One payout entry per request: when, from which branch, by whom.
             // The day close subtracts these from that branch's drawer on that day.
             const entry = {
                 amount, paidAt: now, branchId, createdBy: userId, note: note || null,
+                ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
                 ...(closed ? { afterDayClose: true } : {}),
             };
 
@@ -108,7 +114,7 @@ export const recordSalaryPayment = async (req, res) => {
             if (closed) {
                 await logNowChange(closed, {
                     organizationId, branchId, kind: "salary", refId: doc._id,
-                    amount, cashEffect: round2(-amount), userId,
+                    amount, cashEffect: money.moneyAccountId ? 0 : round2(-amount), userId,
                 }, session);
             }
             return { salaryPayment: doc, created: !existing };
@@ -125,6 +131,7 @@ export const recordSalaryPayment = async (req, res) => {
             const msg = "A salary payment for this employee and month already exists";
             return fail(res, 409, msg, { code: "DUPLICATE", errors: { month: msg } });
         }
+        if (err instanceof AppError) return sendError(res, err, "recordSalaryPayment");
         console.error("recordSalaryPayment error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }

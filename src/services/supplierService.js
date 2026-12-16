@@ -3,6 +3,7 @@ import SupplierLedger from "../Schemas/supplierLedger.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
+import { resolveMoneyAccount } from "./moneyAccountService.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -56,7 +57,10 @@ export async function createSupplier({ organizationId, userId, name, phone, addr
  * cashEffect −paid); the result then has afterDayClose: true.
  * Returns { balance, afterDayClose? }.
  */
-export async function recordPurchase({ organizationId, supplierId, branchId, value, paidAmount = 0, refType, refId, note, userId, session }) {
+export async function recordPurchase({
+    organizationId, supplierId, branchId, value, paidAmount = 0, refType, refId, note, userId, session,
+    moneyAccountId = null,
+}) {
     const amount = round2(value);
     const paid = round2(paidAmount);
     if (paid < 0 || paid > amount) {
@@ -77,6 +81,7 @@ export async function recordPurchase({ organizationId, supplierId, branchId, val
             organizationId, supplierId, branchId,
             type: "payment", amount: paid, balanceAfter: finalBalance,
             refType, refId, note: "Paid at stock in", createdBy: userId,
+            ...(moneyAccountId ? { moneyAccountId } : {}),
             ...(closed ? { afterDayClose: true } : {}),
         });
     }
@@ -84,7 +89,7 @@ export async function recordPurchase({ organizationId, supplierId, branchId, val
     if (closed) {
         await logNowChange(closed, {
             organizationId, branchId, kind: "stock_in_payment", refId: created[1]._id,
-            amount: paid, cashEffect: round2(-paid), userId,
+            amount: paid, cashEffect: moneyAccountId ? 0 : round2(-paid), userId,
         }, session);
         return { balance: finalBalance, afterDayClose: true };
     }
@@ -131,11 +136,17 @@ export async function paySupplier(input) {
 }
 
 async function paySupplierInSession(input, session) {
-    const { organizationId, userId, supplierId, branchId, amount, note, allowAdvance = false, idempotencyKey } = input;
+    const {
+        organizationId, userId, supplierId, branchId, amount, note, allowAdvance = false, idempotencyKey,
+        moneyAccountId = null,
+    } = input;
     const payment = round2(amount);
 
     const branch = await Branch.findOne({ _id: branchId, organizationId }).session(session).lean();
     if (!branch) throw new AppError(400, "Branch not found");
+
+    // Absent = the branch's drawer; an invalid account is a 400.
+    const money = await resolveMoneyAccount({ organizationId, branchId, accountId: moneyAccountId, session });
 
     const supplier = await Supplier.findOne({ _id: supplierId, organizationId }).session(session).lean();
     if (!supplier) throw new AppError(404, "Supplier not found");
@@ -159,14 +170,16 @@ async function paySupplierInSession(input, session) {
         refType: null, refId: null,
         note: note || null,
         createdBy: userId,
+        ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 
     if (closed) {
+        // cashEffect is the effect on the drawer: 0 when paid from another account.
         await logNowChange(closed, {
             organizationId, branchId, kind: "supplier_payment", refId: entry._id,
-            amount: payment, cashEffect: round2(-payment), userId,
+            amount: payment, cashEffect: money.moneyAccountId ? 0 : round2(-payment), userId,
         }, session);
     }
 

@@ -8,6 +8,7 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
+import { resolveMoneyAccount } from "./moneyAccountService.js";
 
 /**
  * Customer returns against a sale. One transaction per return:
@@ -73,7 +74,10 @@ function returnLots(line, alreadyReturned, qty) {
 }
 
 async function createReturnInSession(input, session) {
-    const { organizationId, userId, saleId, items, reason, note, idempotencyKey, allowedBranchId } = input;
+    const {
+        organizationId, userId, saleId, items, reason, note, idempotencyKey, allowedBranchId,
+        refundAccountId = null,
+    } = input;
 
     const sale = await Sale.findOne({ _id: saleId, organizationId }).session(session);
     if (!sale) throw new AppError(404, "Sale not found");
@@ -241,6 +245,13 @@ async function createReturnInSession(input, session) {
         }
     }
     const cashRefund = round2(totalRefund - creditApplied);
+    // Where the cash refund came from (absent = the branch's drawer); only
+    // when money is actually paid out. An invalid account is a 400.
+    const refundFrom = cashRefund > 0 && refundAccountId
+        ? (await resolveMoneyAccount({
+            organizationId, branchId: sale.branchId, accountId: refundAccountId, session, field: "refundAccountId",
+        })).moneyAccountId
+        : null;
     const closed = await closedToday({ organizationId, branchId: sale.branchId, session });
 
     const [saleReturn] = await SaleReturn.create([{
@@ -260,6 +271,7 @@ async function createReturnInSession(input, session) {
         reason: reason || null,
         note: note || null,
         createdBy: userId,
+        ...(refundFrom ? { refundAccountId: refundFrom } : {}),
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
@@ -269,7 +281,7 @@ async function createReturnInSession(input, session) {
     if (closed) {
         await logNowChange(closed, {
             organizationId, branchId: sale.branchId, kind: "return", refId: saleReturn._id,
-            amount: cashRefund, cashEffect: round2(-cashRefund) || 0, userId,
+            amount: cashRefund, cashEffect: refundFrom ? 0 : (round2(-cashRefund) || 0), userId,
         }, session);
     }
 
