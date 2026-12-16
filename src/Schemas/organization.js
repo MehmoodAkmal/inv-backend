@@ -20,6 +20,33 @@ const organizationSchema = new mongoose.Schema({
         type: String,
         enum: ["trial", "active", "expired", "cancelled"],
         default: "trial",
+        // LEGACY, not used for access and hidden in the UI. Kept only so old
+        // data is not lost. Access comes from subscriptionType + paidUntil
+        // (see utils/subscription.js).
+    },
+    subscriptionType: {
+        type: String,
+        enum: ["trial", "paid", "unlimited"],
+        // NO default on purpose: toggleOrganizationStatus does findById +
+        // save, and a default would be written into old orgs then. A missing
+        // type is read as "paid" when paidUntil is set, else "unlimited"
+        // (utils/subscription.js subscriptionType / typeExpr), and
+        // `npm run backfill:subscriptions` stores it once.
+    },
+    subscriptionStart: {
+        type: Date,
+        default: null,
+        // Local (Karachi) midnight of the first day of the plan. Missing on
+        // old orgs: the helpers fall back to createdAt.
+    },
+    graceDays: {
+        type: Number,
+        default: 3,
+        min: 2,
+        max: 5,
+        validate: { validator: Number.isInteger, message: "graceDays must be a whole number" },
+        // Days after the paid-until day during which the org still has full
+        // access (status "grace"). Not used for "unlimited".
     },
     maxBranches: {
         type: Number,
@@ -28,8 +55,26 @@ const organizationSchema = new mongoose.Schema({
     paidUntil: {
         type: Date,
         default: null,
-        // Paid up to this date. Billing is handled by hand for now; nothing
-        // is suspended automatically when it passes.
+        // Last day of access before grace, for "trial" and "paid" (null for
+        // "unlimited"). New writes store the END of the Karachi day
+        // (endOfKarachiDay), but older rows may hold UTC midnight, so code
+        // must always reason on the Karachi day: karachiDay(paidUntil).
+        // Access runs to the end of paidUntil + graceDays (Karachi time);
+        // blocking only happens when SUBSCRIPTION_ENFORCE=true.
+    },
+    renewals: {
+        type: [{
+            _id: false,
+            at: { type: Date, required: true },
+            by: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+            months: { type: Number, required: true },
+            from: { type: Date, default: null }, // paidUntil before the renewal
+            to: { type: Date, required: true },  // paidUntil after it
+        }],
+        // Absent until the first renewal (keeps old docs untouched and small).
+        // Written only by the renew endpoint with $push + $slice: -24, so at
+        // most the last 24 are kept. Never select it in the auth middleware.
+        default: undefined,
     },
     adjustmentApprovalLimit: {
         type: Number,

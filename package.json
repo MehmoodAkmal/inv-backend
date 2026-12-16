@@ -10,7 +10,8 @@
     "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
     "seed": "node src/db/seed.js",
     "migrate:indexes": "node src/db/migrateIndexes.js",
-    "backfill:category-keys": "node src/db/backfillCategoryKeys.js"
+    "backfill:category-keys": "node src/db/backfillCategoryKeys.js",
+    "backfill:subscriptions": "node src/db/backfillSubscriptions.js"
   },
   "keywords": [],
   "author": "",

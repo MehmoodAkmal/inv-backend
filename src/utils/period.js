@@ -107,6 +107,19 @@ export function addMonthsToFirst(dateStr, n) {
     return toDateString({ y: Math.floor(idx / 12), m: (idx % 12) + 1, d: 1 });
 }
 
+/**
+ * Same day `n` calendar months later (or earlier, n < 0), clamped to the end
+ * of the target month: 31 Jan + 1 → 28/29 Feb, 29 Feb 2028 + 12 → 28 Feb 2029.
+ * Used for subscription renewals.
+ */
+export function addMonthsClamped(dateStr, n) {
+    const { y, m, d } = parseLoose(dateStr);
+    const idx = y * 12 + (m - 1) + n;
+    const ty = Math.floor(idx / 12);
+    const tm = idx - ty * 12 + 1;
+    return toDateString({ y: ty, m: tm, d: Math.min(d, daysInMonth(ty, tm)) });
+}
+
 /** Same date one year earlier (29 Feb → 28 Feb). */
 export function minusOneYear(dateStr) {
     const { y, m, d } = parseLoose(dateStr);
