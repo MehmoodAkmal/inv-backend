@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { AppError } from "../utils/transaction.js";
+import JournalEntry from "./journalEntry.js";
 
 /**
  * Account — one line of an organization's chart of accounts (General ledger
@@ -144,15 +145,16 @@ accountSchema.path("last4").validate(function last4OnlyOnNonCashMoney(v) {
 }, "last4 is only for bank, wallet or other money accounts");
 
 /**
- * HOOK POINT for the "locked after first use" rule (plan §2, §5).
- * Phase 1 has no journal, so no account is ever "used" and this returns
- * false. Phase 2 replaces the body with a check on the journal, e.g.
- *   JournalEntry.exists({ organizationId, "lines.accountId": account._id })
- *       .session(session)
- * (served by the { organizationId, "lines.accountId", date } index).
+ * The "locked after first use" check (plan §2, §5): true when any journal
+ * line uses this account. Served by the { organizationId, "lines.accountId",
+ * date, _id } index. journalEntry.js imports nothing from here, so there
+ * is no import cycle and the model is always registered with Account.
  */
-accountSchema.statics.hasJournalLines = async function hasJournalLines(_account, _session) {
-    return false;
+accountSchema.statics.hasJournalLines = async function hasJournalLines(account, session) {
+    const hit = await JournalEntry
+        .exists({ organizationId: account.organizationId, "lines.accountId": account._id })
+        .session(session ?? null);
+    return Boolean(hit);
 };
 
 // Changing branchId or type on save(): system accounts never move; other

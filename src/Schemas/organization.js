@@ -89,6 +89,19 @@ const organizationSchema = new mongoose.Schema({
         // Optional setup steps the owner chose to skip for now
         // (see services/setupService.js). Required steps can't be skipped.
     },
+    // General ledger go-live (plans/general-ledger-phase2.md). ABSENT means the
+    // ledger is not started and nothing posts. Written once by the Start
+    // endpoint with a compare-and-set on "ledger.startedAt" not existing.
+    // Never select it in the auth middleware.
+    ledger: {
+        type: new mongoose.Schema({
+            startedAt: { type: Date, required: true },
+            startDate: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ }, // Karachi day of startedAt
+            startedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+            openingEntryId: { type: mongoose.Schema.Types.ObjectId, ref: "JournalEntry" },
+        }, { _id: false }),
+        default: undefined,
+    },
     currency: {
         code: {
             type: String,

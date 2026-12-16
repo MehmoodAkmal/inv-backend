@@ -49,6 +49,16 @@
  *      SaleReturn need no index.)
  *     Run this BEFORE `npm run backfill:money-accounts`, so the unique
  *     systemKey index exists when the drawers are written.
+ *   - Journal (General ledger Phase 2a, Dec 2026): new JournalEntry
+ *     collection, JournalEntry is new to this list. Five new indexes,
+ *     nothing dropped:
+ *       JournalEntry { organizationId, postingKey } unique
+ *       JournalEntry { organizationId, date }
+ *       JournalEntry { organizationId, lines.accountId, date, _id }
+ *       JournalEntry { organizationId, sourceId }
+ *       JournalEntry { organizationId, reversalOf } unique,
+ *                    partial { reversalOf: { $exists: true } }
+ *     (Organization.ledger is a new optional field and needs no index.)
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that
