@@ -33,7 +33,7 @@ function movementNote(adj) {
  * on `adj` (not saved here). Throws AppError 400 when a removal is larger
  * than the stock now in the branch.
  */
-export async function applyAdjustmentStock(adj, item, userId, session) {
+export async function applyAdjustmentStock(adj, item, userId, session, { skipPost = false } = {}) {
     const qty = Math.abs(adj.quantityChange);
     let result;
     let batchId = null;
@@ -84,7 +84,11 @@ export async function applyAdjustmentStock(adj, item, userId, session) {
 
     // Ledger #10: one hook for create, approve and a stock count's correction.
     // Pending and rejected adjustments never get here.
+    // skipPost: the caller (stock count approval) posts ONE aggregated entry
+    // and gets what this adjustment would have posted.
+    if (skipPost) return { costValue: adj.costValue, direction: adj.quantityChange < 0 ? "removal" : "addition" };
     await post(session, adj.organizationId, ({ ledger }) => adjustmentDraft({ adj, ledger, userId }));
+    return null;
 }
 
 /**

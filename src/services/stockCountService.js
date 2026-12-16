@@ -1,3 +1,5 @@
+import { post, getLedger, ledgerEnabled } from "./ledger/postingService.js";
+import { stockCountDraft } from "./ledger/rules.js";
 import StockCount from "../Schemas/stockCount.js";
 import StockAdjustment from "../Schemas/stockAdjustment.js";
 import Item from "../Schemas/item.js";
@@ -125,6 +127,10 @@ export async function approveCount({ organizationId, userId, countId }) {
             .session(session).lean();
         const itemMap = new Map(items.map((i) => [i._id.toString(), i]));
 
+        // One ledger read for the whole count; the lines post ONE aggregated entry below.
+        const ledger = ledgerEnabled() ? await getLedger(session, organizationId) : null;
+        const applied = [];
+
         for (const line of count.lines) {
             if (line.difference === null || line.difference === undefined) {
                 line.resultNote = "Not counted";
@@ -174,8 +180,9 @@ export async function approveCount({ organizationId, userId, countId }) {
                 approvedBy: userId,
                 approvedAt: new Date(),
             }], { session });
-            await applyAdjustmentStock(adj, item, userId, session);
+            await applyAdjustmentStock(adj, item, userId, session, { skipPost: true });
             await adj.save({ session });
+            applied.push(adj);
 
             line.appliedChange = change;
             line.adjustmentId = adj._id;
@@ -183,6 +190,9 @@ export async function approveCount({ organizationId, userId, countId }) {
         }
 
         await count.save({ session });
+        if (ledger && applied.length) {
+            await post(session, organizationId, () => stockCountDraft({ count, adjustments: applied, ledger, userId }), { ledger });
+        }
         return count;
     });
 }

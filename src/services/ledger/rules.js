@@ -178,15 +178,19 @@ const sdLine = (branchId, amount) => (amount >= 0
 
 /**
  * Is this batch "found stock"? allocateFIFO makes a batch called
- * OPENING-<Date.now() in base 36> when a branch has fewer batch units than
+ * GAPFILL-<Date.now() in base 36> when a branch has fewer batch units than
  * stock units (legacy stock). Such a batch is stock the ledger never saw, so
  * taking from it posts Dr Inventory / Cr Stock differences first (the gap
  * guard). Only a gap batch made AT OR AFTER go-live counts: one made earlier
  * is already inside the opening Inventory. `since` = ledger.startedAt (a Date
- * or ms); with no `since` every numeric OPENING- stamp counts.
+ * or ms); with no `since` every numeric GAPFILL- stamp counts.
+ * Old gap batches were called OPENING-<stamp>; they all predate go-live, so they are
+ * already in the opening Inventory and never count. stockService refuses user batch
+ * numbers that start with GAPFILL-, so a typed name cannot fake found stock.
+ * Step 2c: fillBatchGaps (the go-live batches) MUST use a different prefix, GOLIVE-.
  */
 export function isFoundBatch(batchNumber, since = 0) {
-    const m = /^OPENING-([0-9A-Z]+)$/.exec(String(batchNumber ?? ""));
+    const m = /^GAPFILL-([0-9A-Z]+)$/.exec(String(batchNumber ?? ""));
     if (!m) return false;
     const madeAt = parseInt(m[1], 36);
     return Number.isFinite(madeAt) && madeAt >= new Date(since).getTime();
@@ -432,6 +436,48 @@ export function transferCancelDraft({ transfer, userId }) {
             line("inventory", branchId, inventory, 0),
             line("stock_in_transit", branchId, 0, transit),
             sdLine(branchId, round2(transit - inventory)),
+        ],
+    };
+}
+
+/**
+ * #10 Stock count approval: ONE entry for the whole count (key count:<id>)
+ * instead of one per corrected line. `adjustments` = the applied
+ * count_correction adjustments (with costValue and batchAllocations).
+ * Removals: Dr Stock differences / Cr Inventory (sum of costValue), with the
+ * found-stock part (gap guard) summed over the lines; additions: the reverse.
+ * Sums are taken in integer paisa of the per-line costValue, so the total
+ * equals the per-line figures. Nothing to post when there is no value.
+ */
+export function stockCountDraft({ count, adjustments, ledger, userId }) {
+    const branchId = count.branchId;
+    let removed = 0;
+    let added = 0;
+    let found = 0;
+    let at = null;
+    for (const a of adjustments) {
+        const cents = Math.round(round2(a.costValue) * 100);
+        if (a.quantityChange < 0) {
+            removed += cents;
+            found += Math.round(allocationValue(a.batchAllocations ?? [], ledger?.startedAt ?? 0).found * 100);
+        } else added += cents;
+        if (a.appliedAt && (!at || a.appliedAt > at)) at = a.appliedAt;
+    }
+    if (removed === 0 && added === 0) return null;
+    return {
+        date: at ?? count.approvedAt ?? new Date(),
+        sourceType: "adjustment",
+        sourceId: count._id,
+        postingKey: `count:${count._id}`,
+        memo: "Stock count correction",
+        createdBy: userId,
+        lines: [
+            line("stock_differences", branchId, removed / 100, 0),
+            line("inventory", branchId, 0, removed / 100),
+            line("inventory", branchId, found / 100, 0),
+            line("stock_differences", branchId, 0, found / 100),
+            line("inventory", branchId, added / 100, 0),
+            line("stock_differences", branchId, 0, added / 100),
         ],
     };
 }

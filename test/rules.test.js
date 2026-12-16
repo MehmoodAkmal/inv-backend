@@ -383,9 +383,9 @@ describe("#1/#2 sale rule (section 6 a and b)", () => {
         assert.equal(find(lines, "stock_differences", B1).credit, 200);
     });
 
-    test("gap guard: units from a new OPENING- batch post Dr Inventory / Cr Stock differences", () => {
+    test("gap guard: units from a new GAPFILL- batch post Dr Inventory / Cr Stock differences", () => {
         const startedAt = new Date("2026-12-01T00:00:00Z");
-        const made = `OPENING-${new Date("2026-12-03T08:59:00Z").getTime().toString(36).toUpperCase()}`;
+        const made = `GAPFILL-${new Date("2026-12-03T08:59:00Z").getTime().toString(36).toUpperCase()}`;
         const sale = saleDoc({
             subtotal: 600, amountPaid: 600,
             items: [{ quantity: 4, costPriceAtSale: 100, batchAllocations: [alloc(1, 100, "B-1"), alloc(3, 100, made)] }],
@@ -398,12 +398,16 @@ describe("#1/#2 sale rule (section 6 a and b)", () => {
         assert.equal(lines.filter((l) => l.account === "stock_differences").reduce((s, l) => s + l.credit - l.debit, 0), 300);
     });
 
-    test("isFoundBatch: only a numeric OPENING- stamp at or after go-live counts", () => {
+    test("isFoundBatch: only a numeric GAPFILL- stamp at or after go-live counts", () => {
         const startedAt = new Date("2026-12-01T00:00:00Z");
-        const stamp = (iso) => `OPENING-${new Date(iso).getTime().toString(36).toUpperCase()}`;
+        const stamp = (iso) => `GAPFILL-${new Date(iso).getTime().toString(36).toUpperCase()}`;
         assert.equal(isFoundBatch(stamp("2026-12-02T00:00:00Z"), startedAt), true);
         assert.equal(isFoundBatch(stamp("2026-11-30T00:00:00Z"), startedAt), false); // made before go-live: already in the opening
         assert.equal(isFoundBatch("OPENING-SEED-1-1", startedAt), false);
+        // An old gap batch (named OPENING-<stamp>) is already in the opening, even with a late stamp.
+        assert.equal(isFoundBatch(`OPENING-${new Date("2026-12-02T00:00:00Z").getTime().toString(36).toUpperCase()}`, startedAt), false);
+        // A typed name is not a valid stamp-after-go-live unless it is GAPFILL-: OPENING-ZZZZZZZZZ is never found.
+        assert.equal(isFoundBatch("OPENING-ZZZZZZZZZ", startedAt), false);
         assert.equal(isFoundBatch("BATCH-ABC", startedAt), false);
         assert.equal(isFoundBatch(stamp("2026-11-30T00:00:00Z")), true); // no go-live given: the literal plan rule
         assert.deepEqual(allocationValue([alloc(2, 10, stamp("2026-12-02T00:00:00Z")), alloc(1, 5)], startedAt), { total: 25, found: 20 });
@@ -521,7 +525,7 @@ describe("#10 adjustment", () => {
     });
 
     test("a removal from a found (gap) batch nets to zero stock difference", () => {
-        const made = `OPENING-${Date.now().toString(36).toUpperCase()}`;
+        const made = `GAPFILL-${Date.now().toString(36).toUpperCase()}`;
         const d = adjustmentDraft({
             adj: adj({ quantityChange: -2, costValue: 200, batchAllocations: [alloc(2, 100, made)] }),
             ledger: { startedAt: new Date(Date.now() - 1000) },
@@ -588,7 +592,7 @@ describe("#11-#13 transfers (section 6 c)", () => {
     });
 
     test("a send from a found (gap) batch keeps Inventory equal to batch value", () => {
-        const made = `OPENING-${Date.now().toString(36).toUpperCase()}`;
+        const made = `GAPFILL-${Date.now().toString(36).toUpperCase()}`;
         const t = transfer({ items: [{ quantity: 10, costValue: 500, batchAllocations: [alloc(10, 50, made)] }] });
         const d = transferSendDraft({ transfer: t, ledger: { startedAt: new Date(Date.now() - 1000) } });
         assertBalanced(d);

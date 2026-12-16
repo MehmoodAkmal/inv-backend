@@ -152,9 +152,10 @@ export async function insertEntry(session, organizationId, draft, ledger) {
  * ledger is on and started, and a rule bug inside it counts as a logic error.
  * Returns { posted, reason?, entryId? }.
  */
-export async function post(session, organizationId, draftOrBuilder) {
+export async function post(session, organizationId, draftOrBuilder, options = {}) {
     if (!ledgerEnabled()) return { posted: false, reason: "off" };
-    const ledger = await getLedger(session, organizationId);
+    // A caller that already read the ledger (stock count approval) passes it: no second read.
+    const ledger = options.ledger !== undefined ? options.ledger : await getLedger(session, organizationId);
     if (!ledger) return { posted: false, reason: "not_started" };
 
     let draft = null;

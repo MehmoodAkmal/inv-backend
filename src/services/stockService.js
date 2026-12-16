@@ -39,6 +39,10 @@ export async function addStockInSession(input, session) {
         throw new AppError(400, "paidAmount needs a supplierId");
     }
 
+    if (batchNumber && /^GAPFILL-/i.test(batchNumber.trim())) {
+        throw new AppError(400, "Batch numbers starting with GAPFILL- are reserved", { code: "BUSINESS_RULE", field: "batchNumber" });
+    }
+
     const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session);
     if (!item) throw new AppError(400, "Invalid item");
 

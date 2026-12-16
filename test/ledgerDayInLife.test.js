@@ -113,7 +113,7 @@ test("a day in the life: every event posts, and the books agree with the busines
     // Legacy stock that has no batches (gap guard): 5 of C at B2, sell 2.
     await Stock.create({ organizationId: ctx.org._id, branchId: B2._id, itemId: C._id, quantity: 5 });
     must(await ctx.api.post("/sales", { branchId: id(B2), paymentType: "cash", amountPaid: 120, items: [{ itemId: C._id, quantity: 2, sellingPrice: 60 }] }));
-    assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, branchId: B2._id, itemId: C._id, batchNumber: /^OPENING-/ }));
+    assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, branchId: B2._id, itemId: C._id, batchNumber: /^GAPFILL-/ }));
 
     // Expense: create, edit (amount and account), delete.
     const exp = must(await ctx.api.post("/expenses", { branchId: id(B1), category: "rent", amount: 1000, date: today() }));

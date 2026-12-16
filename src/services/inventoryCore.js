@@ -68,7 +68,7 @@ export async function removeStockFIFO({ organizationId, branchId, item, qty, use
 /**
  * Allocate `qty` units (already taken off the stock total) over the branch's
  * active batches, oldest first. Stock that predates batches is covered by an
- * auto-created opening batch at the item's cost price.
+ * auto-created GAPFILL- batch (older ones were called OPENING-) at the item's cost price.
  * Returns { allocations, totalCost }.
  */
 async function allocateFIFO({ organizationId, branchId, item, qty, userId, session }) {
@@ -84,7 +84,7 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
         const missingQty = qty - batchQty;
         const [openingBatch] = await StockBatch.create([{
             organizationId, branchId, itemId: item._id,
-            batchNumber: `OPENING-${Date.now().toString(36).toUpperCase()}`,
+            batchNumber: `GAPFILL-${Date.now().toString(36).toUpperCase()}`,
             costPrice: item.costPrice,
             initialQuantity: missingQty,
             remainingQuantity: missingQty,

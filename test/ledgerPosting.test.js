@@ -677,11 +677,26 @@ describe("2b hooks: offline sales and the failure policy", () => {
         await Stock.create({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: A._id, quantity: 5 });
         const res = await ctx.api.post("/sales", cashSale(ctx, A._id, 2));
         assert.equal(res.status, 201, res.body.message);
-        assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, itemId: A._id, batchNumber: /^OPENING-/ }));
+        assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, itemId: A._id, batchNumber: /^GAPFILL-/ }));
         assert.equal(await net(ctx, "cogs"), 140);
         assert.equal(await net(ctx, "stock_differences"), -140, "the 140 of found stock is a gain that offsets the COGS");
         assert.equal(await net(ctx, "inventory"), 1, "Inventory unchanged by the gap (1 = the startLedger opening line)");
         await assertAllBalanced(ctx);
+    });
+
+    test("a user cannot type a GAPFILL- batch number (400 errors.batchNumber); an OPENING-ZZZZZZZZZ name is normal stock", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        const bad = await ctx.api.post("/stock/add", { itemId: A._id, branchId: id(ctx.branch), quantity: 2, costPrice: 100, batchNumber: "gapfill-zzzzzzzzz" });
+        assert.equal(bad.status, 400);
+        assert.ok(bad.body.errors?.batchNumber);
+        assert.equal(await StockBatch.countDocuments({ organizationId: ctx.org._id }), 0);
+        const ok = await ctx.api.post("/stock/add", { itemId: A._id, branchId: id(ctx.branch), quantity: 2, costPrice: 100, batchNumber: "OPENING-ZZZZZZZZZ" });
+        assert.equal(ok.status, 201, ok.body.message);
+        const sale = await ctx.api.post("/sales", cashSale(ctx, A._id, 2));
+        assert.equal(sale.status, 201, sale.body.message);
+        assert.equal(await net(ctx, "stock_differences"), 0, "no found stock was posted");
+        assert.equal(await net(ctx, "inventory"), 1);
     });
 
     test("a rule bug does not fail the sale in production mode; strict mode rethrows", async () => {
@@ -749,5 +764,75 @@ describe("2b hooks: offline sales and the failure policy", () => {
         assert.equal((await idle.api.post("/sales", cashSale(idle, B._id, 1))).status, 201);
         assert.equal(await JournalEntry.countDocuments({ organizationId: idle.org._id }), 0);
         assert.equal(await Account.countDocuments({ organizationId: idle.org._id, systemKey: "inventory" }), 0);
+    });
+});
+
+describe("2b hooks: a stock count posts ONE aggregated entry", () => {
+    const runCount = async (ctx, counted) => {
+        const count = (await ctx.api.post("/stock-counts", { branchId: id(ctx.branch) })).body.data;
+        const saved = await ctx.api.put(`/stock-counts/${count._id}/lines`, counted);
+        assert.equal(saved.status, 200, saved.body.message);
+        assert.equal((await ctx.api.post(`/stock-counts/${count._id}/submit`, {})).status, 200);
+        return { count, approve: () => ctx.api.post(`/stock-counts/${count._id}/approve`, {}) };
+    };
+
+    test("3 lines (a gain, a loss, found stock): 1 entry count:<id>, balanced, right totals; a replay posts nothing", async () => {
+        const ctx = await started();
+        const X = await createItem(ctx, { costPrice: 10, sellingPrice: 20 });
+        const Y = await createItem(ctx, { costPrice: 20, sellingPrice: 40 });
+        const Z = await createItem(ctx, { costPrice: 30, sellingPrice: 60 });
+        await stockIn(ctx, X._id, 10, 10);
+        await stockIn(ctx, Y._id, 10, 20);
+        await Stock.create({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: Z._id, quantity: 5 }); // legacy, no batch
+        const { count, approve } = await runCount(ctx, [
+            { itemId: X._id, countedQuantity: 12 }, { itemId: Y._id, countedQuantity: 8 }, { itemId: Z._id, countedQuantity: 3 },
+        ]);
+        const res = await approve();
+        assert.equal(res.status, 200, res.body.message);
+        const es = await entries(ctx, { sourceType: "adjustment" });
+        assert.equal(es.length, 1);
+        assert.equal(es[0].postingKey, `count:${count._id}`);
+        assert.equal(String(es[0].sourceId), String(count._id));
+        // removals 40 + 60, found 60, additions 20: Stock differences net Dr 20, Inventory net Cr 20.
+        assert.equal(await net(ctx, "stock_differences"), 20);
+        assert.equal(await net(ctx, "inventory"), 1 + 300 - 20);
+        await assertAllBalanced(ctx);
+        assert.equal((await ctx.api.post(`/stock-counts/${count._id}/approve`, {})).status, 409);
+        assert.equal((await entries(ctx, { sourceType: "adjustment" })).length, 1);
+    });
+
+    test("a 150-line count posts exactly one entry (and a count with no net value posts none)", async () => {
+        const ctx = await seedOrg();
+        const items = [];
+        for (let i = 0; i < 150; i += 1) items.push(await createItem(ctx, { costPrice: 10, sellingPrice: 20 }));
+        await Stock.insertMany(items.map((it) => ({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: it._id, quantity: 5 })));
+        await StockBatch.insertMany(items.map((it, i) => ({
+            organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: it._id, batchNumber: `B-${i}`, costPrice: 10,
+            initialQuantity: 5, remainingQuantity: 5, status: "active", createdBy: ctx.admin._id,
+        })));
+        await startLedger({ organizationId: ctx.org._id, userId: ctx.admin._id });
+        const { count, approve } = await runCount(ctx, items.map((it) => ({ itemId: it._id, countedQuantity: 4 })));
+        const res = await approve();
+        assert.equal(res.status, 200, res.body.message);
+        const es = await entries(ctx, { sourceType: "adjustment" });
+        assert.equal(es.length, 1);
+        assert.equal(es[0].postingKey, `count:${count._id}`);
+        assert.equal(await net(ctx, "stock_differences"), 1500);
+        assert.equal(await net(ctx, "inventory"), 1 - 1500);
+        await assertAllBalanced(ctx);
+
+        const none = await runCount(ctx, items.slice(0, 3).map((it) => ({ itemId: it._id, countedQuantity: 4 })));
+        assert.equal((await none.approve()).status, 200);
+        assert.equal((await entries(ctx, { sourceType: "adjustment" })).length, 1, "no differences, no entry");
+    });
+
+    test("single adjustments still post one entry each", async () => {
+        const ctx = await started();
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 150 });
+        await stockIn(ctx, A._id, 10, 100);
+        for (const q of [-1, 2]) {
+            assert.equal((await ctx.api.post("/stock/adjustments", { branchId: id(ctx.branch), itemId: A._id, quantityChange: q, reason: q < 0 ? "lost" : "found" })).status, 201);
+        }
+        assert.equal((await entries(ctx, { sourceType: "adjustment" })).length, 2);
     });
 });
