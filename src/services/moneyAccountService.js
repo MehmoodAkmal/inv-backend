@@ -271,5 +271,16 @@ export async function drawerIdsOf(organizationId, branchId) {
     return new Set(rows.filter((a) => a.systemKey === key).map((a) => String(a._id)));
 }
 
+/**
+ * ObjectIds of the drawer accounts of one branch (branchId given) or of
+ * every branch of the organization (branchId null), for aggregations.
+ * One read on { organizationId, isMoney, branchId }.
+ */
+export async function drawerAccountIds(organizationId, branchId = null) {
+    const rows = await Account.find({ organizationId, isMoney: true, ...(branchId ? { branchId } : {}) })
+        .select("systemKey branchId").lean();
+    return rows.filter((a) => a.branchId && a.systemKey === drawerSystemKey(a.branchId)).map((a) => a._id);
+}
+
 /** A record's money is in the drawer when it has no account or the drawer's. */
 export const inDrawer = (drawerIds, accountId) => accountId == null || drawerIds.has(String(accountId));

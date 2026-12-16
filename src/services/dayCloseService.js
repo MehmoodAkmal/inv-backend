@@ -9,7 +9,7 @@ import SupplierLedger from "../Schemas/supplierLedger.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
 import { AppError, round2 } from "../utils/transaction.js";
-import { drawerIdsOf, inDrawer } from "./moneyAccountService.js";
+import { drawerIdsOf, inDrawer, drawerAccountIds } from "./moneyAccountService.js";
 import {
     addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
 } from "../utils/period.js";
@@ -488,17 +488,30 @@ export async function listMonth({ organizationId, branchId = null, month }) {
     const late = new Map();
     if (first < salesEnd) {
         const isLate = { $eq: ["$afterDayClose", true] };
+        // Late cash counts drawer money only (same rule as expectedCash): a
+        // sale with no money account, or with its branch drawer's own id.
+        // The rest (JazzCash, bank, ...) is lateSales.notInDrawer.
+        const drawers = await drawerAccountIds(organizationId, branchId);
+        const toDrawer = { $or: [
+            { $eq: [{ $ifNull: ["$moneyAccountId", null] }, null] },
+            { $in: ["$moneyAccountId", drawers] },
+        ] };
         const rows = await Sale.aggregate([
             { $match: { ...scope, createdAt: { $gte: localMidnight(first, tz), $lt: localMidnight(salesEnd, tz) } } },
             { $group: {
                 _id: { b: "$branchId", d: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: tz } } },
                 saleCount: { $sum: 1 },
                 lateCount: { $sum: { $cond: [isLate, 1, 0] } },
-                lateCash: { $sum: { $cond: [isLate, "$amountPaid", 0] } },
+                lateCash: { $sum: { $cond: [{ $and: [isLate, toDrawer] }, "$amountPaid", 0] } },
+                lateOther: { $sum: { $cond: [{ $and: [isLate, { $not: [toDrawer] }] }, "$amountPaid", 0] } },
             } },
         ]);
         for (const r of rows) {
-            if (r.lateCount > 0) late.set(`${String(r._id.b)}|${r._id.d}`, { count: r.lateCount, cash: round2(r.lateCash) });
+            if (r.lateCount > 0) {
+                late.set(`${String(r._id.b)}|${r._id.d}`, {
+                    count: r.lateCount, cash: round2(r.lateCash), notInDrawer: round2(r.lateOther),
+                });
+            }
         }
 
         // Loaded here (not inside the unclosedDays branch) so todayStatus
@@ -541,7 +554,7 @@ export async function listMonth({ organizationId, branchId = null, month }) {
         timeZone: tz,
         closes: closes.map((c) => ({
             ...shape(c),
-            lateSales: late.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`) ?? { count: 0, cash: 0 },
+            lateSales: late.get(`${String(c.branchId?._id ?? c.branchId)}|${c.date}`) ?? { count: 0, cash: 0, notInDrawer: 0 },
             lateChanges: lateChanges.get(String(c._id)) ?? { count: 0, cashEffect: 0, items: [] },
         })),
         unclosedDays,

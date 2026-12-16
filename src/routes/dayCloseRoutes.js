@@ -46,9 +46,12 @@ dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpec
 dayCloseRouter.post("/day-close", ...staff("dayClose", "close"), postDayClose);
 
 // GET /day-close?branchId&month=YYYY-MM   permission dayClose.view; month default this month
-//   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash },
+//   data { month, branchId, today, timeZone, closes [...as above..., lateSales { count, cash, notInDrawer },
 //          lateChanges { count, cashEffect, items [{ kind, action, amount, cashEffect, before, after,
 //                        reason, override, by { id, name }, at }] }],
+//   (lateSales: sales made after the day was closed (afterDayClose). cash = their amountPaid that
+//    went to the drawer (no moneyAccountId, or the branch drawer's id); notInDrawer = the rest
+//    (JazzCash, bank, ...). count covers every late sale.)
 //   (lateChanges: money changes to the day after it was closed, from the DayCloseChange log:
 //    expenses dated today after today's close, owner overrides of a closed day (with reason).
 //    Only rows logged after the close's closedAt (a re-close already counts the older ones).

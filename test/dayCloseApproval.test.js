@@ -302,7 +302,7 @@ describe("day close approval: late sales", () => {
 
         const list = await listMonth(ctx, ctx.branch, monthOf(todayLocal()));
         const today = list.closes.find((x) => x.date === todayLocal());
-        assert.deepEqual(today.lateSales, { count: 1, cash: 300 });
+        assert.deepEqual(today.lateSales, { count: 1, cash: 300, notInDrawer: 0 });
     });
 
     test("offline sale into a pending or approved day is flagged; into a sent-back day it is not", async () => {

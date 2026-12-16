@@ -191,4 +191,32 @@ describe("day close with money accounts", () => {
         const cat = await ctx.api.put(`/expenses/${exp._id}`, { category: "rent" });
         assert.equal(cat.status, 200, cat.body.message);
     });
+
+    test("late sales: lateSales.cash counts drawer money only; JazzCash / bank goes to lateSales.notInDrawer", async () => {
+        const ctx = await seedOrg();
+        const drawer = await ensureDrawer(ctx.branch._id);
+        const jazz = await post(ctx, "/money-accounts", { name: "JazzCash", moneyKind: "jazzcash", branchId: id(ctx.branch) });
+        const bank = await post(ctx, "/money-accounts", { name: "Meezan", moneyKind: "bank" });
+        const A = await createItem(ctx, { costPrice: 100, sellingPrice: 250 });
+        await stockIn(ctx, A._id, 20, 100);
+        const close = await ctx.api.post("/day-close", { branchId: id(ctx.branch), countedCash: 0, openingCash: 0, leftInDrawer: 0 });
+        assert.ok([200, 201].includes(close.status), close.body.message);
+
+        await post(ctx, "/sales", cash(ctx.branch, [line(A._id, 1, 250)]));                                   // drawer
+        await post(ctx, "/sales", { ...cash(ctx.branch, [line(A._id, 2, 250)]), moneyAccountId: id(jazz) }); // 500 JazzCash
+        await post(ctx, "/sales", { ...cash(ctx.branch, [line(A._id, 1, 250)]), moneyAccountId: id(bank) }); // 250 bank (HO)
+        const s4 = await post(ctx, "/sales", cash(ctx.branch, [line(A._id, 2, 250)]));
+        // A record storing the drawer's own id still counts as drawer money.
+        await M("Sale").collection.updateOne({ _id: oid(s4) }, { $set: { moneyAccountId: drawer._id } });
+
+        const res = await ctx.api.get(`/day-close?branchId=${id(ctx.branch)}`);
+        assert.equal(res.status, 200, res.body.message);
+        const today = res.body.data.closes.find((c) => c.date === res.body.data.today);
+        assert.deepEqual(today.lateSales, { count: 4, cash: 750, notInDrawer: 750 });
+
+        // All branches view gives the same answer.
+        const all = await ctx.api.get("/day-close");
+        const t2 = all.body.data.closes.find((c) => c.date === all.body.data.today && c.branchId === id(ctx.branch));
+        assert.deepEqual(t2.lateSales, { count: 4, cash: 750, notInDrawer: 750 });
+    });
 });
