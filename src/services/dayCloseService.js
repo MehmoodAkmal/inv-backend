@@ -50,7 +50,9 @@ import {
  * is not the branch's drawer is left out, and its amount is shown in
  * breakdown.notInDrawer { sales, customerPayments, refunds, expenses,
  * supplierPayments, salary } instead. Records without the field (all old
- * ones) are drawer money. The detail counts still count every record.
+ * ones) are drawer money. The detail counts are drawer-only too (each
+ * count matches its breakdown amount); detail.notInDrawerCount counts the
+ * records whose money went to another account.
  *
  * Opening cash (Step B): expectedCash() stays the day's NET (no opening
  * cash). It also returns openingSuggested = leftInDrawer of the previous
@@ -145,35 +147,38 @@ export async function expectedCash({ organizationId, branchId, date }) {
 
     // Split each list into drawer money and money in other accounts.
     const drawerMoney = (accountId) => inDrawer(drawerIds, accountId);
-    const sumBy = (rows, amountOf, accountOf) => {
+    // countOf: how many records a row stands for (salary rows are grouped).
+    const sumBy = (rows, amountOf, accountOf, countOf = () => 1) => {
         let drawer = 0;
         let other = 0;
+        let drawerCount = 0;
         let otherCount = 0;
         for (const r of rows) {
             const amt = amountOf(r) || 0;
-            if (drawerMoney(accountOf(r))) drawer += amt;
-            else { other += amt; if (amt > 0) otherCount += 1; }
+            const n = countOf(r);
+            if (drawerMoney(accountOf(r))) { drawer += amt; drawerCount += n; }
+            else { other += amt; if (amt > 0) otherCount += n; }
         }
-        return { drawer: round2(drawer), other: round2(other), otherCount };
+        return { drawer: round2(drawer), other: round2(other), drawerCount, otherCount };
     };
 
     let cashSalesFull = 0;
     let creditUpfront = 0;
     let cashSaleCount = 0;
     let creditSaleCount = 0;
+    // Drawer sales only, so each count matches its amount (a sale paid into
+    // another account is in notInDrawer / notInDrawerCount instead).
     for (const s of sales) {
-        if (s.paymentType === "cash") cashSaleCount += 1;
-        else creditSaleCount += 1;
         if (!drawerMoney(s.moneyAccountId)) continue;
-        if (s.paymentType === "cash") cashSalesFull += s.amountPaid;
-        else creditUpfront += s.amountPaid || 0;
+        if (s.paymentType === "cash") { cashSalesFull += s.amountPaid; cashSaleCount += 1; }
+        else { creditUpfront += s.amountPaid || 0; creditSaleCount += 1; }
     }
     const salesOut = sumBy(sales, (s) => s.amountPaid, (s) => s.moneyAccountId);
-    const refundsOut = sumBy(returns, (r) => r.cashRefund, (r) => r.refundAccountId);
+    const refundsOut = sumBy(returns, (r) => r.cashRefund, (r) => r.refundAccountId, (r) => (r.cashRefund > 0 ? 1 : 0));
     const paymentsOut = sumBy(payments, (p) => p.amount, (p) => p.moneyAccountId);
     const expensesOut = sumBy(expenses, (e) => e.amount, (e) => e.moneyAccountId);
     const supplierOut = sumBy(supplierPaid, (p) => p.amount, (p) => p.moneyAccountId);
-    const salaryOut = sumBy(salary.byAccount, (r) => r.total, (r) => r.moneyAccountId);
+    const salaryOut = sumBy(salary.byAccount, (r) => r.total, (r) => r.moneyAccountId, (r) => r.count);
 
     const cashRefunds = refundsOut.drawer;
     const customerPaymentsCash = paymentsOut.drawer;
@@ -219,15 +224,14 @@ export async function expectedCash({ organizationId, branchId, date }) {
             creditSaleCount,
             cashSalesFull: round2(cashSalesFull),
             creditSalesUpfront: round2(creditUpfront),
-            refundCount: returns.filter((r) => r.cashRefund > 0).length,
-            customerPaymentCount: payments.length,
-            expenseCount: expenses.length,
-            supplierPaymentCount: supplierPaid.length,
-            salaryPaymentCount: salary.count,
+            refundCount: refundsOut.drawerCount,
+            customerPaymentCount: paymentsOut.drawerCount,
+            expenseCount: expensesOut.drawerCount,
+            supplierPaymentCount: supplierOut.drawerCount,
+            salaryPaymentCount: salaryOut.drawerCount,
             // Records (any kind above) whose money went to another account.
             notInDrawerCount: salesOut.otherCount + paymentsOut.otherCount + refundsOut.otherCount
-                + expensesOut.otherCount + supplierOut.otherCount
-                + salary.byAccount.filter((r) => !drawerMoney(r.moneyAccountId)).reduce((t, r) => t + r.count, 0),
+                + expensesOut.otherCount + supplierOut.otherCount + salaryOut.otherCount,
         },
     };
 }

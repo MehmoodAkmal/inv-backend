@@ -107,11 +107,14 @@ describe("day close with money accounts", () => {
             salary: 700,
         });
 
-        // Counts still cover every record.
-        assert.equal(exp.detail.cashSaleCount, 3);
-        assert.equal(exp.detail.creditSaleCount, 1);
-        assert.equal(exp.detail.customerPaymentCount, 2);
-        assert.equal(exp.detail.salaryPaymentCount, 2);
+        // Counts are drawer-only (each matches its amount); the rest is notInDrawerCount.
+        assert.equal(exp.detail.cashSaleCount, 2);       // 1000 + the drawer-id sale 250
+        assert.equal(exp.detail.creditSaleCount, 0);     // its up-front 200 went to JazzCash
+        assert.equal(exp.detail.customerPaymentCount, 1);
+        assert.equal(exp.detail.refundCount, 1);
+        assert.equal(exp.detail.expenseCount, 1);
+        assert.equal(exp.detail.supplierPaymentCount, 1);
+        assert.equal(exp.detail.salaryPaymentCount, 1);
         assert.equal(exp.detail.notInDrawerCount, 2 + 1 + 1 + 1 + 2 + 1);
         assert.equal(exp.detail.cashSalesFull, 1250);
         assert.equal(exp.detail.creditSalesUpfront, 0);
@@ -218,5 +221,31 @@ describe("day close with money accounts", () => {
         const all = await ctx.api.get("/day-close");
         const t2 = all.body.data.closes.find((c) => c.date === all.body.data.today && c.branchId === id(ctx.branch));
         assert.deepEqual(t2.lateSales, { count: 4, cash: 750, notInDrawer: 750 });
+    });
+
+    test("repro: one drawer sale + one JazzCash sale → 1 cash sale counted; the saved close keeps the same counts", async () => {
+        const ctx = await seedOrg();
+        const jazz = await post(ctx, "/money-accounts", { name: "JazzCash", moneyKind: "jazzcash", branchId: id(ctx.branch) });
+        const A = await createItem(ctx, { costPrice: 10000, sellingPrice: 13900 });
+        await stockIn(ctx, A._id, 5, 10000);
+        await post(ctx, "/sales", cash(ctx.branch, [line(A._id, 1, 13900)]));
+        await post(ctx, "/sales", { ...cash(ctx.branch, [line(A._id, 1, 13900)]), moneyAccountId: id(jazz) });
+
+        const exp = await expected(ctx);
+        assert.equal(exp.breakdown.cashSales, 13900);
+        assert.equal(exp.breakdown.notInDrawer.sales, 13900);
+        assert.equal(exp.detail.cashSaleCount, 1);
+        assert.equal(exp.detail.cashSalesFull, 13900);
+        assert.equal(exp.detail.notInDrawerCount, 1);
+
+        const close = await ctx.api.post("/day-close", { branchId: id(ctx.branch), countedCash: 13900, openingCash: 0, leftInDrawer: 0 });
+        assert.ok([200, 201].includes(close.status), close.body.message);
+        assert.equal(close.body.data.detail.cashSaleCount, 1);
+        assert.equal(close.body.data.detail.notInDrawerCount, 1);
+        assert.equal(close.body.data.breakdown.notInDrawer.sales, 13900);
+        const month = await ctx.api.get(`/day-close?branchId=${id(ctx.branch)}`);
+        const saved = month.body.data.closes.find((c) => c.date === month.body.data.today);
+        assert.equal(saved.detail.cashSaleCount, 1);
+        assert.equal(saved.detail.notInDrawerCount, 1);
     });
 });

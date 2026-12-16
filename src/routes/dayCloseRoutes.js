@@ -31,8 +31,14 @@ const staff = (module, action) => [
 //
 // GET /day-close/expected?branchId&date   permission dayClose.view; date default today, never in the future
 //   data { branchId, date, timeZone, from, to, expectedCash, breakdown { cashSales, cashRefunds,
-//          customerPaymentsCash, expensesPaid, supplierPayments, salaryPayments, expensesPaidCash (= expensesPaid) },
-//          expensesIncluded: true, detail { …, expenseCount, supplierPaymentCount, salaryPaymentCount } }
+//          customerPaymentsCash, expensesPaid, supplierPayments, salaryPayments, expensesPaidCash (= expensesPaid),
+//          notInDrawer { sales, customerPayments, refunds, expenses, supplierPayments, salary } },
+//          expensesIncluded: true, detail { cashSaleCount, creditSaleCount, cashSalesFull, creditSalesUpfront,
+//          refundCount, customerPaymentCount, expenseCount, supplierPaymentCount, salaryPaymentCount,
+//          notInDrawerCount } }
+//   Money accounts: every figure and every detail count is DRAWER money only (no money account,
+//   or the branch drawer's id); money in other accounts (JazzCash, bank, ...) is in
+//   breakdown.notInDrawer and counted in detail.notInDrawerCount.
 dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpectedCash);
 
 // POST /day-close { branchId, date?, countedCash, note? }   permission dayClose.close
