@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 
-const EXPENSE_CATEGORIES = ["rent", "utilities", "transport", "maintenance", "supplies", "misc"];
+export const EXPENSE_CATEGORIES = Object.freeze(["rent", "utilities", "transport", "maintenance", "supplies", "misc"]);
 
 const expenseSchema = new mongoose.Schema({
     organizationId: {

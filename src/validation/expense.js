@@ -1,7 +1,6 @@
 import joi from "joi";
 import { localDateString, todayLocal } from "../utils/period.js";
-
-const EXPENSE_CATEGORIES = ["rent", "utilities", "transport", "maintenance", "supplies", "misc"];
+import { EXPENSE_CATEGORIES } from "../Schemas/expense.js";
 
 const FUTURE_DATE = "date cannot be after today";
 

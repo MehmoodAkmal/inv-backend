@@ -5,6 +5,9 @@ import { createCustomerSchema, updateCustomerSchema } from "../validation/custom
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
+import { runInTransaction } from "../utils/transaction.js";
+import { post } from "../services/ledger/postingService.js";
+import { customerOpeningDraft } from "../services/ledger/rules.js";
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
@@ -30,14 +33,20 @@ export const createCustomer = async (req, res) => {
         const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true });
         if (!branch) return fail(res, 400, "Invalid branch");
 
-        const customer = await Customer.create({
-            organizationId,
-            branchId,
-            name:           value.name,
-            phone:          value.phone || null,
-            address:        value.address || null,
-            openingBalance: value.openingBalance || 0,
-            currentBalance: value.openingBalance || 0,
+        // In a transaction so the general-ledger entry of the opening balance
+        // (#9) is saved or lost together with the customer.
+        const customer = await runInTransaction(async (session) => {
+            const [created] = await Customer.create([{
+                organizationId,
+                branchId,
+                name:           value.name,
+                phone:          value.phone || null,
+                address:        value.address || null,
+                openingBalance: value.openingBalance || 0,
+                currentBalance: value.openingBalance || 0,
+            }], { session });
+            await post(session, organizationId, () => customerOpeningDraft({ customer: created, userId: req.user.id }));
+            return created;
         });
 
         return res.status(201).json({

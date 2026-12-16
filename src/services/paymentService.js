@@ -6,6 +6,8 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
+import { post } from "./ledger/postingService.js";
+import { customerPaymentDraft } from "./ledger/rules.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
@@ -110,6 +112,9 @@ async function recordPaymentInSession(input, session) {
             amount: paymentAmount, cashEffect: money.moneyAccountId ? 0 : paymentAmount, userId,
         }, session);
     }
+
+    // General ledger #4: Dr money, Cr customer dues. Same transaction.
+    await post(session, organizationId, () => customerPaymentDraft({ entry, customer, money }));
 
     return { entry, currentBalance: newBalance };
 }

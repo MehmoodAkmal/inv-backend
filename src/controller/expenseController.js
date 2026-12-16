@@ -1,5 +1,5 @@
 import joi from "joi";
-import Expense from "../Schemas/expense.js";
+import Expense, { EXPENSE_CATEGORIES } from "../Schemas/expense.js";
 import { createExpenseSchema, updateExpenseSchema, deleteExpenseSchema } from "../validation/expense.js";
 import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
@@ -7,12 +7,13 @@ import { AppError, round2, runInTransaction, sendError } from "../utils/transact
 import { todayLocal } from "../utils/period.js";
 import { checkDayLock, dayOf, logLateChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
+import { postExpenseCreate, postExpenseDelete, postExpenseEdit } from "../services/ledger/expenseHooks.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 const getQuerySchema = joi.object({
     branchId:  joi.string().hex().length(24).optional(),
-    category:  joi.string().valid("rent","utilities","transport","maintenance","supplies","misc").optional(),
+    category:  joi.string().valid(...EXPENSE_CATEGORIES).optional(),
     startDate: joi.date().iso().optional(),
     endDate:   joi.date().iso().optional(),
     page:      joi.number().integer().min(1).default(1),
@@ -108,6 +109,8 @@ export const createExpense = async (req, res) => {
                 amount:     doc.amount,
                 cashEffect: money.moneyAccountId ? 0 : round2(-doc.amount),
             })), session);
+            // General ledger #14 (create): Dr category account, Cr money.
+            await postExpenseCreate(session, doc, userId);
             return doc;
         });
 
@@ -280,6 +283,8 @@ export const updateExpense = async (req, res) => {
                 }
                 await logLateChange(rows, session);
             }
+            // General ledger #14 (edit): reverse the live entry and post the new state.
+            await postExpenseEdit(session, { before: expense, after: doc, userId });
             return doc;
         });
 
@@ -327,6 +332,8 @@ export const deleteExpense = async (req, res) => {
                 cashEffect: expense.moneyAccountId ? 0 : round2(expense.amount),
                 before:     { amount: expense.amount, date: expense.date },
             })), session);
+            // General ledger #14 (delete): reverse the live entry.
+            await postExpenseDelete(session, { expense, userId });
         });
 
         return res.status(200).json({

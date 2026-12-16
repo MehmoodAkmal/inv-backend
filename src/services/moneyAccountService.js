@@ -218,7 +218,11 @@ export async function deactivateAccount({ organizationId, id }) {
  * Valid: an active money account of this organization whose branchId is
  * `branchId` or null (Head office).
  *
- * Returns { moneyAccountId, fallback }:
+ * Returns { moneyAccountId, fallback, branchId }. branchId is the branch
+ * partition of the money line in the ledger: the record's branch for the
+ * drawer (and for a fallback), the account's own branch (null = Head
+ * office) for another account.
+ *
  *   - no account given, or the branch's own drawer → moneyAccountId null
  *     (store nothing: absent = drawer);
  *   - another valid account → its _id;
@@ -232,7 +236,7 @@ export async function resolveMoneyAccount({
     organizationId, branchId, accountId, offline = false, session = null, field = "moneyAccountId",
 }) {
     if (accountId === undefined || accountId === null || accountId === "") {
-        return { moneyAccountId: null, fallback: false };
+        return { moneyAccountId: null, fallback: false, branchId: branchId ?? null };
     }
 
     let problem = null;
@@ -252,11 +256,23 @@ export async function resolveMoneyAccount({
     }
 
     if (problem) {
-        if (offline) return { moneyAccountId: null, fallback: true };
+        if (offline) return { moneyAccountId: null, fallback: true, branchId: branchId ?? null };
         throw new AppError(400, problem, { code: "BUSINESS_RULE", field });
     }
-    if (account.systemKey === drawerSystemKey(branchId)) return { moneyAccountId: null, fallback: false };
-    return { moneyAccountId: account._id, fallback: false };
+    if (account.systemKey === drawerSystemKey(branchId)) {
+        return { moneyAccountId: null, fallback: false, branchId: branchId ?? null };
+    }
+    return { moneyAccountId: account._id, fallback: false, branchId: account.branchId ?? null };
+}
+
+/**
+ * Branch partition of a stored money account id (null = Head office), or
+ * `branchId` itself when no account is stored (absent = the drawer).
+ */
+export async function moneyBranchOf({ organizationId, branchId, accountId, session = null }) {
+    if (!accountId) return branchId ?? null;
+    const account = await Account.findOne({ _id: accountId, organizationId }).select("branchId").session(session).lean();
+    return account ? (account.branchId ?? null) : (branchId ?? null);
 }
 
 /**

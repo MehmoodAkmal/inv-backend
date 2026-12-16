@@ -4,6 +4,8 @@ import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
+import { post } from "./ledger/postingService.js";
+import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -43,6 +45,8 @@ export async function createSupplier({ organizationId, userId, name, phone, addr
                 refType: null, refId: null, note: "Opening balance", createdBy: userId,
             }], { session });
         }
+        // General ledger #8: Dr opening balance equity, Cr supplier dues.
+        await post(session, organizationId, () => supplierOpeningDraft({ supplier, userId }));
         return supplier;
     });
 }
@@ -182,6 +186,9 @@ async function paySupplierInSession(input, session) {
             amount: payment, cashEffect: money.moneyAccountId ? 0 : round2(-payment), userId,
         }, session);
     }
+
+    // General ledger #7: Dr supplier dues, Cr money. Same transaction.
+    await post(session, organizationId, () => supplierPaymentDraft({ entry, money }));
 
     return { entry, currentBalance: newBalance };
 }

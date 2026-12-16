@@ -42,9 +42,9 @@ describe("resolveMoneyAccount", () => {
         const base = { organizationId: ctx.org._id, branchId: ctx.branch._id };
         assert.equal(String((await resolveMoneyAccount({ ...base, accountId: id(jazz) })).moneyAccountId), id(jazz));
         assert.equal(String((await resolveMoneyAccount({ ...base, accountId: id(bank) })).moneyAccountId), id(bank));
-        assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: null }), { moneyAccountId: null, fallback: false });
+        assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: null }), { moneyAccountId: null, fallback: false, branchId: base.branchId });
         const drawer = await ensureDrawer(ctx.branch._id);
-        assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: id(drawer) }), { moneyAccountId: null, fallback: false });
+        assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: id(drawer) }), { moneyAccountId: null, fallback: false, branchId: base.branchId });
     });
 
     test("another branch's account, an inactive one, a missing or foreign one → 400 BUSINESS_RULE online", async () => {
@@ -73,7 +73,7 @@ describe("resolveMoneyAccount", () => {
         const { ctx, other, off } = await setup();
         const base = { organizationId: ctx.org._id, branchId: ctx.branch._id, offline: true };
         for (const acc of [id(other), id(off), "garbage", String(new mongoose.Types.ObjectId())]) {
-            assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: acc }), { moneyAccountId: null, fallback: true });
+            assert.deepEqual(await resolveMoneyAccount({ ...base, accountId: acc }), { moneyAccountId: null, fallback: true, branchId: base.branchId });
         }
     });
 });

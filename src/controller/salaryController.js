@@ -6,6 +6,8 @@ import { validateInput } from "../utils/validation.js";
 import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
 import { closedToday, logNowChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
+import { post } from "../services/ledger/postingService.js";
+import { salaryDraft } from "../services/ledger/rules.js";
 
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
@@ -117,6 +119,9 @@ export const recordSalaryPayment = async (req, res) => {
                     amount, cashEffect: money.moneyAccountId ? 0 : round2(-amount), userId,
                 }, session);
             }
+            // General ledger #15: this payout is the last entry of payments[]
+            // (append-only, so its index is a stable key). Legacy entries never post.
+            await post(session, organizationId, () => salaryDraft({ doc, index: doc.payments.length - 1, money }));
             return { salaryPayment: doc, created: !existing };
         });
 
