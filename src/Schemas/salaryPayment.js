@@ -21,6 +21,9 @@ const salaryPayoutSchema = new mongoose.Schema({
     // true when paid out after the branch's day was already closed (see
     // DayCloseChange). No default: old and normal payouts stay without it.
     afterDayClose: { type: Boolean },
+    // The money account this payout came from. Absent = the branch's cash
+    // drawer (legacy entries never have it). No default.
+    moneyAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
 }, { _id: false });
 
 const salaryPaymentSchema = new mongoose.Schema({

@@ -48,6 +48,9 @@ const expenseSchema = new mongoose.Schema({
     afterDayClose:   { type: Boolean },
     closedDayReason: { type: String, trim: true, maxlength: 300 },
     closedDayBy:     { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    // The money account the expense was paid from. Absent = the branch's
+    // cash drawer. No default.
+    moneyAccountId:  { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
 }, { timestamps: true });
 
 // Primary reporting query: expenses for a branch within a date range

@@ -84,6 +84,13 @@ const ledgerEntrySchema = new mongoose.Schema({
         // true when written after the branch's day was already closed (see
         // DayCloseChange). No default: old and normal entries stay without it.
     },
+    moneyAccountId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Account",
+        // "payment" entries: the money account the customer paid into.
+        // Absent = the branch's cash drawer. Set at create time only (this
+        // collection is immutable). No default.
+    },
 }, { timestamps: true }); // createdAt is the canonical transaction timestamp
 
 // Customer statement query: "show full ledger for customer X, newest first"

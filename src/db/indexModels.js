@@ -19,11 +19,12 @@ import SupplierLedger from "../Schemas/supplierLedger.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
 import Category from "../Schemas/category.js";
+import Account from "../Schemas/account.js";
 
 export const INDEX_MODELS = [
     Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose,
     StockBatch, StockMovement, DayClose, Supplier, SupplierLedger, SalaryPayment,
-    DayCloseChange, Category,
+    DayCloseChange, Category, Account,
 ];
 
 /** Dry-run plan: what syncIndexes() would create and drop, per model. */

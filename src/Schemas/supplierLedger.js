@@ -24,6 +24,10 @@ const supplierLedgerSchema = new mongoose.Schema({
     // true when written after the branch's day was already closed (see
     // DayCloseChange). No default: old and normal entries stay without it.
     afterDayClose:  { type: Boolean },
+    // "payment" entries (incl. the part paid at stock in): the money account
+    // the supplier was paid from. Absent = the branch's cash drawer. Set at
+    // create time only (immutable collection). No default.
+    moneyAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
 }, { timestamps: true });
 
 supplierLedgerSchema.index({ organizationId: 1, supplierId: 1, createdAt: -1 });

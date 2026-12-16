@@ -202,6 +202,15 @@ const saleSchema = new mongoose.Schema({
     reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     reviewedAt: { type: Date, default: null },
     reviewNote: { type: String, trim: true, default: null },
+
+    // ── Money account (General ledger Phase 1) ────────────────────────────
+    // Where amountPaid went (Account with isMoney). Absent = the branch's
+    // cash drawer. No defaults: old and drawer sales store neither field.
+    // moneyAccountFallback: true on an OFFLINE sale whose chosen account was
+    // invalid at sync, so the money was booked to the drawer instead (an
+    // offline sale is never refused for this).
+    moneyAccountId:       { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+    moneyAccountFallback: { type: Boolean },
 }, { timestamps: true });
 
 // One sale per idempotency key per organization. Partial (not sparse): a

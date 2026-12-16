@@ -36,6 +36,19 @@
  *       drop    Category organizationId_1_name_1 (old case-sensitive unique)
  *     Run `npm run backfill:category-keys` FIRST (dry run, then real), so
  *     existing categories have nameKey before the new index is built.
+ *   - Money accounts (General ledger Phase 1, Dec 2026): new Account
+ *     collection, Account is new to this list. Three new indexes, nothing
+ *     dropped:
+ *       Account { organizationId, code } unique
+ *       Account { organizationId, systemKey } unique,
+ *               partial { systemKey: { $exists: true } }
+ *       Account { organizationId, isMoney, branchId }
+ *     (the new optional moneyAccountId / moneyAccountFallback /
+ *      paidFromAccountId / refundAccountId fields on Sale, LedgerEntry,
+ *      SupplierLedger, StockBatch, Expense, SalaryPayment.payments[] and
+ *      SaleReturn need no index.)
+ *     Run this BEFORE `npm run backfill:money-accounts`, so the unique
+ *     systemKey index exists when the drawers are written.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

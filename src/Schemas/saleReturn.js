@@ -51,6 +51,9 @@ const saleReturnSchema = new mongoose.Schema({
     // true when saved after the branch's day was already closed (see
     // DayCloseChange). No default: old and normal returns stay without it.
     afterDayClose: { type: Boolean },
+    // The money account cashRefund was paid from. Absent = the branch's cash
+    // drawer. No default.
+    refundAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
 }, { timestamps: true });
 
 saleReturnSchema.index(

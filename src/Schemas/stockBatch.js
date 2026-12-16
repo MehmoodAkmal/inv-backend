@@ -57,6 +57,12 @@ const stockBatchSchema = new mongoose.Schema({
         ref: "User",
         required: true,
     },
+    paidFromAccountId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Account",
+        // Stock in: the money account the paid part came from. Absent = the
+        // branch's cash drawer (or nothing paid). No default.
+    },
 }, { timestamps: true });
 
 // Compound index for ultra-fast FIFO retrieval (oldest active batches first)
