@@ -3,17 +3,58 @@ import mongoose from "mongoose";
 import Organization from "../Schemas/organization.js";
 import User from "../Schemas/auth.js";
 import { orgStatusCache, userTokenCache } from "../utils/ttlCache.js";
+import {
+    ORG_ACCESS_FIELDS, expiredBody, subscriptionSummary, suspendedBody,
+} from "../utils/subscriptionAccess.js";
 
-// Whether the organization is active (a missing org counts as active, as before)
-const loadOrgActive = async (organizationId) => {
+// The raw access fields of the organization (isActive + subscription dates),
+// cached per instance (TTL, cleared by the Organization write hooks). The
+// status is computed from them on every request, so a cached entry never
+// keeps a stale "active" past midnight. null = the org no longer exists
+// (counts as active, and as "no_date" for the subscription, as before).
+// `renewals` is never selected here.
+const loadOrgAccess = async (organizationId) => {
     const key = String(organizationId);
-    let isActive = orgStatusCache.get(key);
-    if (isActive === undefined) {
-        const org = await Organization.findById(organizationId).select("isActive").lean();
-        isActive = org ? org.isActive !== false : true;
-        orgStatusCache.set(key, isActive);
+    let access = orgStatusCache.get(key);
+    if (access === undefined) {
+        access = await Organization.findById(organizationId).select(ORG_ACCESS_FIELDS).lean();
+        access = access ?? null;
+        orgStatusCache.set(key, access);
     }
-    return isActive;
+    return access;
+};
+
+// Routes an expired owner (role "admin") may still use: see the plan, their
+// own subscription summary, their profile, and change their password.
+// Matched on "METHOD /path" without the /api/v1 prefix and without the query.
+export const EXPIRED_OWNER_ROUTES = new Set([
+    "GET /account/subscription",
+    "GET /account/profile",
+    "PUT /account/change-password",
+]);
+
+const API_PREFIX = "/api/v1";
+
+/** "/api/v1/account/profile/?x=1" → "/account/profile" */
+export const routePath = (req) => {
+    let path = String(req.originalUrl ?? req.url ?? "").split("?")[0];
+    if (path.startsWith(API_PREFIX)) path = path.slice(API_PREFIX.length);
+    if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+    return path || "/";
+};
+
+/**
+ * An offline Counter sale made BEFORE access ended may still sync after the
+ * org expired (any role). Replays of such a sale (same Idempotency-Key and
+ * body) pass too and get the original back. Everything else is blocked.
+ */
+const isPreExpiryOfflineSale = (req, accessEndsAt) => {
+    if (req.method !== "POST" || routePath(req) !== "/sales") return false;
+    const body = req.body;
+    if (!body || body.offline !== true || !body.soldAt || !accessEndsAt) return false;
+    const soldAt = new Date(body.soldAt);
+    if (Number.isNaN(soldAt.getTime())) return false;
+    return soldAt.getTime() < new Date(accessEndsAt).getTime();
 };
 
 // The user's current tokenVersion, or null when the user no longer exists or
@@ -58,7 +99,8 @@ export const authentication = async (req, res, next) => {
         };
 
         // ── Session and organization checks ────────────────────────────────
-        // Skipped for superAdmin, who is not scoped to a tenant. Both results
+        // Skipped for superAdmin, who is not scoped to a tenant (no
+        // subscription either). Order: session, suspension, subscription. Both results
         // are cached per instance for a short time (see utils/ttlCache.js) so
         // most requests skip these database round trips; when both are cold
         // they are fetched in parallel.
@@ -66,9 +108,9 @@ export const authentication = async (req, res, next) => {
             if (!mongoose.isValidObjectId(decode.id)) {
                 return res.status(401).json({ success: false, message: SESSION_ENDED });
             }
-            const [currentVersion, isActive] = await Promise.all([
+            const [currentVersion, org] = await Promise.all([
                 loadTokenVersion(decode.id),
-                req.user.organizationId ? loadOrgActive(req.user.organizationId) : true,
+                req.user.organizationId ? loadOrgAccess(req.user.organizationId) : null,
             ]);
 
             // A password reset bumps tokenVersion, which ends every older
@@ -77,11 +119,18 @@ export const authentication = async (req, res, next) => {
                 return res.status(401).json({ success: false, message: SESSION_ENDED });
             }
 
-            if (!isActive) {
-                return res.status(403).json({
-                    success: false,
-                    message: "Your organization has been suspended. Please contact support.",
-                });
+            if (org && org.isActive === false) {
+                return res.status(403).json(suspendedBody());
+            }
+
+            // Subscription: computed on every request from the cached fields.
+            // Only blocks when SUBSCRIPTION_ENFORCE=true (see subscriptionAccess).
+            req.subscription = subscriptionSummary(org);
+            if (req.subscription.blocked) {
+                const allowed =
+                    isPreExpiryOfflineSale(req, req.subscription.accessEndsAt) ||
+                    (req.user.role === "admin" && EXPIRED_OWNER_ROUTES.has(`${req.method} ${routePath(req)}`));
+                if (!allowed) return res.status(403).json(expiredBody(req.subscription));
             }
         }
 

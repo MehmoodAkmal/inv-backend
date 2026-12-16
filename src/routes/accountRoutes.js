@@ -6,6 +6,7 @@ import {
   updateOrganizationSettings,
   getSetupStatus,
   skipSetupStep,
+  getAccountSubscription,
 } from "../controller/accountController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -13,6 +14,9 @@ import { authorization } from "../middleware/authorization.js";
 const accountRouter = express.Router();
 
 accountRouter.get("/account/profile", authentication, getAccountProfile);
+// Subscription summary (type, status, dates, blocked) — every role; an
+// expired owner may still call it (see EXPIRED_OWNER_ROUTES)
+accountRouter.get("/account/subscription", authentication, getAccountSubscription);
 accountRouter.put("/account/profile", authentication, updateAccountProfile);
 accountRouter.put("/account/change-password", authentication, changePassword);
 accountRouter.put(

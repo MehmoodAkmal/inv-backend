@@ -12,6 +12,20 @@ import * as setupService from "../services/setupService.js";
 import { sendError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { subscriptionSummary } from "../utils/subscriptionAccess.js";
+
+/**
+ * GET /account/subscription
+ * The caller's subscription summary, already computed by the authentication
+ * middleware from its cached org fields: no extra database read. An expired
+ * owner can still call it (EXPIRED_OWNER_ROUTES), e.g. for "Check again".
+ */
+export const getAccountSubscription = (req, res) => {
+  // superAdmin has no org: the middleware skips them, so fall back here
+  const data = req.subscription ?? subscriptionSummary(null);
+  res.set("Cache-Control", "no-store");
+  return res.status(200).json({ success: true, data });
+};
 
 /**
  * GET /account/profile

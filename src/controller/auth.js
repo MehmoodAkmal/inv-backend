@@ -6,6 +6,9 @@ import Organization from "../Schemas/organization.js";
 import mongoose from "mongoose";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
+import { endOfKarachiDay, TRIAL_DAYS } from "../utils/subscription.js";
+import { addDays, localMidnight, todayLocal } from "../utils/period.js";
+import { expiredBody, subscriptionSummary, suspendedBody } from "../utils/subscriptionAccess.js";
 
 export const login = async (req, res) => {
     try {
@@ -34,6 +37,22 @@ export const login = async (req, res) => {
                 message: "Your account has been deactivated. Please contact your administrator."
             });
         }
+
+        // Read the org BEFORE signing: a suspended org (every role) and an
+        // expired one (staff only, when SUBSCRIPTION_ENFORCE=true) get no
+        // token. An expired owner signs in and only sees the renew page
+        // (see EXPIRED_OWNER_ROUTES in middleware/authentication.js).
+        const org = user.organizationId
+            ? await Organization.findById(user.organizationId).select("-renewals").lean()
+            : null;
+        if (org && org.isActive === false) {
+            return res.status(403).json(suspendedBody());
+        }
+        const subscription = user.role === "superAdmin" ? null : subscriptionSummary(org);
+        if (subscription?.blocked && user.role !== "admin") {
+            return res.status(403).json(expiredBody(subscription));
+        }
+
         const token = accessToken(
             {
                 id: user._id,
@@ -52,7 +71,6 @@ export const login = async (req, res) => {
                 message: "jwt failed"
             });
         }
-        const org = user.organizationId ? await Organization.findById(user.organizationId).lean() : null;
         const currency = org?.currency || { code: "PKR", symbol: "Rs." };
 
         return res.status(200).json({
@@ -68,6 +86,8 @@ export const login = async (req, res) => {
                 branchId: user.branchId,
                 currency: currency,
                 mustChangePassword: user.mustChangePassword === true,
+                // { type, status, ..., accessEndsAt, blocked }; null for superAdmin
+                subscription,
             },
             token: token
         })
@@ -103,10 +123,15 @@ export const signUp = async (req, res) => {
             symbol: (currency?.symbol || currencySymbol || 'Rs.').trim(),
         };
 
-        // Step 1: create the Organization
+        // Step 1: create the Organization, on a TRIAL_DAYS free trial
+        // (start today, access until the end of today + 14, Karachi days)
+        const today = todayLocal();
         const newOrg = await Organization.create({
             name: organizationName,
             currency: resolvedCurrency,
+            subscriptionType: "trial",
+            subscriptionStart: localMidnight(today),
+            paidUntil: endOfKarachiDay(addDays(today, TRIAL_DAYS)),
         });
 
         // Step 2: create the owner user, tied to that org
@@ -147,6 +172,7 @@ export const signUp = async (req, res) => {
                 branchId: newUser.branchId,
                 currency: newOrg.currency,
                 mustChangePassword: false,
+                subscription: subscriptionSummary(newOrg.toObject()),
             },
         });
 

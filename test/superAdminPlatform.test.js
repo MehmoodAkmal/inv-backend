@@ -1,6 +1,6 @@
 // Super Admin platform pages: stats cards, signup trend and search.
-// Days and months follow Karachi time, never UTC; billing counts on the stats
-// cards use the same rule as the ?billing= list filter.
+// Days and months follow Karachi time, never UTC; subscription counts on the
+// stats cards use the same $expr rule as the ?type= / ?subscription= filters.
 import { test, before, after, describe } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
@@ -9,6 +9,7 @@ import request from "supertest";
 import { startApp, stopApp, seedOrg, staffUser } from "./helpers.js";
 import { escapeRegex } from "../src/utils/escapeRegex.js";
 import { addDays, localMidnight, todayLocal } from "../src/utils/period.js";
+import { endOfKarachiDay } from "../src/utils/subscription.js";
 
 const M = (name) => mongoose.model(name);
 const DAY = 24 * 60 * 60 * 1000;
@@ -65,34 +66,59 @@ const insertOrg = async (fields = {}) => {
 };
 
 describe("GET /admin/stats", () => {
-    test("keeps the old fields and adds billing counts", async () => {
+    test("keeps the old fields and adds subscription counts", async () => {
         const res = await get("/admin/stats");
         assert.equal(res.status, 200, res.body.message);
         for (const key of [
             "totalOrganizations", "activeOrganizations", "suspendedOrganizations",
             "newOrganizationsThisMonth", "totalUsers", "totalBranches",
-            "overdueOrganizations", "dueSoonOrganizations",
+            "overdueOrganizations", "dueSoonOrganizations", "trialsEndingSoon",
         ]) {
             assert.equal(typeof res.body.data[key], "number", key);
         }
+        assert.deepEqual(Object.keys(res.body.data.subscriptionCounts).sort(),
+            ["active", "due_soon", "expired", "grace", "no_date", "unlimited"]);
+        assert.deepEqual(Object.keys(res.body.data.typeCounts).sort(), ["paid", "trial", "unlimited"]);
     });
 
-    test("overdue and dueSoon counts match the ?billing= list totals", async () => {
-        await insertOrg({ paidUntil: new Date(Date.now() - 3 * DAY) });
-        await insertOrg({ paidUntil: new Date(Date.now() - 1 * DAY) });
-        await insertOrg({ paidUntil: new Date(Date.now() + 2 * DAY) });
-        await insertOrg({ paidUntil: new Date(Date.now() + 40 * DAY) });
-        await insertOrg();
+    test("subscriptionCounts, typeCounts and trialsEndingSoon match the list filters", async () => {
+        const today = todayLocal();
+        const day = (n) => endOfKarachiDay(addDays(today, n));
+        // Legacy orgs (no stored type): date → paid, none → unlimited
+        await insertOrg({ paidUntil: day(-10) });                  // paid, expired
+        await insertOrg({ paidUntil: day(-1) });                   // paid, grace
+        await insertOrg({ paidUntil: new Date(Date.now() + 2 * DAY) }); // paid, due_soon (UTC instant)
+        await insertOrg({ paidUntil: day(40) });                   // paid, active
+        await insertOrg();                                         // unlimited
+        // Typed orgs
+        await insertOrg({ subscriptionType: "trial", paidUntil: day(3) });   // trial ending soon
+        await insertOrg({ subscriptionType: "trial", paidUntil: day(12) });  // trial active
+        await insertOrg({ subscriptionType: "trial", paidUntil: day(-2), graceDays: 5 }); // trial grace
+        await insertOrg({ subscriptionType: "paid" });                       // no_date
+        await insertOrg({ subscriptionType: "unlimited", paidUntil: day(-100) }); // never blocked
 
         const stats = await get("/admin/stats");
-        const overdue = await get("/admin/organizations?billing=overdue&limit=1");
-        const dueSoon = await get("/admin/organizations?billing=dueSoon&limit=1");
         assert.equal(stats.status, 200, stats.body.message);
+        const { subscriptionCounts: sc, typeCounts: tc, trialsEndingSoon, totalOrganizations } = stats.body.data;
 
-        assert.ok(stats.body.data.overdueOrganizations >= 2);
-        assert.ok(stats.body.data.dueSoonOrganizations >= 1);
-        assert.equal(stats.body.data.overdueOrganizations, overdue.body.pagination.total);
-        assert.equal(stats.body.data.dueSoonOrganizations, dueSoon.body.pagination.total);
+        const total = async (q) => (await get(`/admin/organizations?limit=1&${q}`)).body.pagination.total;
+        for (const status of Object.keys(sc)) {
+            assert.equal(sc[status], await total(`subscription=${status}`), status);
+        }
+        for (const type of Object.keys(tc)) {
+            assert.equal(tc[type], await total(`type=${type}`), type);
+        }
+        assert.equal(trialsEndingSoon, await total("type=trial&subscription=due_soon"));
+        assert.ok(trialsEndingSoon >= 1);
+        assert.ok(sc.expired >= 1 && sc.grace >= 2 && sc.due_soon >= 2 && sc.no_date >= 1 && sc.unlimited >= 2);
+
+        const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+        assert.equal(sum(sc), totalOrganizations);
+        assert.equal(sum(tc), totalOrganizations);
+
+        // Kept for one release
+        assert.equal(stats.body.data.overdueOrganizations, sc.grace + sc.expired);
+        assert.equal(stats.body.data.dueSoonOrganizations, sc.due_soon);
     });
 
     test("new this month starts at Karachi midnight on the 1st, not UTC", async () => {
@@ -126,14 +152,12 @@ describe("GET /admin/stats", () => {
         );
     });
 
-    test("billingMatch uses one rule for stats and the list", () => {
-        const now = new Date("2026-06-01T00:00:00.000Z");
-        assert.deepEqual(controller.billingMatch("overdue", now), { paidUntil: { $lt: now } });
-        const soon = controller.billingMatch("dueSoon", now);
-        assert.equal(soon.paidUntil.$gte.getTime(), now.getTime());
-        assert.equal(soon.paidUntil.$lte.getTime(), now.getTime() + 7 * DAY);
-        assert.equal(controller.billingMatch("all", now), null);
-        assert.equal(controller.billingMatch(undefined, now), null);
+    test("subscriptionFilterExpr: unknown values mean no filter", () => {
+        assert.equal(controller.subscriptionFilterExpr({}), null);
+        assert.equal(controller.subscriptionFilterExpr({ type: "gold", subscription: "overdue" }), null);
+        assert.ok(controller.subscriptionFilterExpr({ type: "trial" }).$eq);
+        assert.equal(controller.subscriptionFilterExpr({ type: "paid", subscription: "grace" }).$and.length, 2);
+        assert.equal(controller.billingMatch, undefined);
     });
 
     test("only the super admin can read platform stats", async () => {

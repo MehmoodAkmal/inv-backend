@@ -3,7 +3,7 @@ import Organization from "../Schemas/organization.js";
 import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Sale from "../Schemas/sale.js";
-import { createClientSchema, updatePlanSchema } from "../validation/superAdmin.js";
+import { createClientSchema, updatePlanSchema, renewSchema } from "../validation/superAdmin.js";
 import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
@@ -11,29 +11,60 @@ import { generateTemporaryPassword } from "../utils/password.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
 import {
     addDays,
+    addMonthsClamped,
     businessTimeZone,
     localDateString,
     localMidnight,
     todayLocal,
 } from "../utils/period.js";
+import {
+    DEFAULT_GRACE_DAYS,
+    SUBSCRIPTION_STATUSES,
+    SUBSCRIPTION_TYPES,
+    TRIAL_DAYS,
+    checkSubscriptionDates,
+    endOfKarachiDay,
+    karachiDay,
+    subscriptionStatusExpr,
+    subscriptionType,
+    typeExpr,
+} from "../utils/subscription.js";
+import { subscriptionSummary } from "../utils/subscriptionAccess.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
 
-const DUE_SOON_MS = 7 * 24 * 60 * 60 * 1000;
-
-// Billing is tracked by hand through paidUntil. One rule for both the stats
-// cards and the ?billing= list filter, so the counts always match the list.
-// Orgs without a paidUntil match neither. Returns null for any other value.
-export const billingMatch = (billing, now = new Date()) => {
-    if (billing === "overdue") return { paidUntil: { $lt: now } };
-    if (billing === "dueSoon") {
-        return { paidUntil: { $gte: now, $lte: new Date(now.getTime() + DUE_SOON_MS) } };
+// Subscription filters for the list. The same $expr rules (utils/
+// subscription.js) feed the stats counts, so the cards always match the list.
+// ?type=trial|paid|unlimited and ?subscription=<status>; anything else is
+// ignored (all). Returns an $expr condition or null.
+export const subscriptionFilterExpr = ({ type, subscription } = {}, now = new Date()) => {
+    const conds = [];
+    if (SUBSCRIPTION_TYPES.includes(type)) conds.push({ $eq: [typeExpr(), type] });
+    if (SUBSCRIPTION_STATUSES.includes(subscription)) {
+        conds.push({ $eq: [subscriptionStatusExpr(now), subscription] });
     }
-    return null;
+    if (conds.length === 0) return null;
+    return conds.length === 1 ? conds[0] : { $and: conds };
 };
+
+/** The org's type/date fields for API responses (effective type, days as "YYYY-MM-DD" in `subscription`). */
+const subscriptionFields = (org, now = new Date()) => ({
+    subscriptionType:  subscriptionType(org),
+    subscriptionStart: org.subscriptionStart ?? null,
+    paidUntil:         org.paidUntil ?? null,
+    graceDays:         org.graceDays ?? DEFAULT_GRACE_DAYS,
+    subscription:      subscriptionSummary(org, now),
+});
+
+/** 400 BUSINESS_RULE for a date problem from checkSubscriptionDates. */
+const dateRuleError = (problem) => new AppError(400, problem.message, {
+    code: "BUSINESS_RULE",
+    field: problem.field,
+    ...(problem.needsConfirm ? { details: { needsConfirm: true } } : {}),
+});
 
 // The instant the current month starts in the business time zone (Karachi),
 // never UTC: an org created at 00:30 Karachi on the 1st belongs to that month.
@@ -54,8 +85,7 @@ export const getPlatformStats = async (req, res) => {
             newOrganizationsThisMonth,
             totalUsers,
             totalBranches,
-            overdueOrganizations,
-            dueSoonOrganizations,
+            subscriptionGroups,
         ] = await Promise.all([
             Organization.countDocuments({}),
             Organization.countDocuments({ isActive: true }),
@@ -65,9 +95,28 @@ export const getPlatformStats = async (req, res) => {
             // platform operators, not tenant users
             User.countDocuments({ role: { $ne: "superAdmin" } }),
             Branch.countDocuments({}),
-            Organization.countDocuments(billingMatch("overdue", now)),
-            Organization.countDocuments(billingMatch("dueSoon", now)),
+            // One pass over the (small) org collection, grouped by
+            // effective type and status — same $expr as the list filters
+            Organization.aggregate([
+                { $group: {
+                    _id: { type: typeExpr(), status: subscriptionStatusExpr(now) },
+                    n:   { $sum: 1 },
+                }},
+            ]),
         ]);
+
+        const subscriptionCounts = Object.fromEntries(SUBSCRIPTION_STATUSES.map((k) => [k, 0]));
+        const typeCounts = Object.fromEntries(SUBSCRIPTION_TYPES.map((k) => [k, 0]));
+        let trialsEndingSoon = 0;
+        for (const { _id, n } of subscriptionGroups) {
+            if (_id.status in subscriptionCounts) subscriptionCounts[_id.status] += n;
+            if (_id.type in typeCounts) typeCounts[_id.type] += n;
+            // Trials whose last day is within DUE_SOON_DAYS (not yet in grace)
+            if (_id.type === "trial" && _id.status === "due_soon") trialsEndingSoon += n;
+        }
+        // Kept for one release (old frontend cards)
+        const overdueOrganizations = subscriptionCounts.grace + subscriptionCounts.expired;
+        const dueSoonOrganizations = subscriptionCounts.due_soon;
 
         return res.status(200).json({
             success: true,
@@ -81,6 +130,9 @@ export const getPlatformStats = async (req, res) => {
                 totalBranches,
                 overdueOrganizations,
                 dueSoonOrganizations,
+                subscriptionCounts,
+                typeCounts,
+                trialsEndingSoon,
             },
         });
     } catch (err) {
@@ -94,7 +146,7 @@ export const getPlatformStats = async (req, res) => {
 export const getOrganizations = async (req, res) => {
     try {
         const {
-            search, status, plan, billing,
+            search, status, plan, type, subscription,
             page  = 1,
             limit = 20,
             sortBy = "newest",
@@ -114,8 +166,10 @@ export const getOrganizations = async (req, res) => {
         if (plan && ["free","basic","pro"].includes(plan)) {
             match.subscriptionPlan = plan;
         }
-        // Billing filters help the team see who to chase (see billingMatch).
-        Object.assign(match, billingMatch(billing) ?? {});
+        // Type / subscription status filters (see subscriptionFilterExpr)
+        const now = new Date();
+        const subExpr = subscriptionFilterExpr({ type, subscription }, now);
+        if (subExpr) match.$expr = subExpr;
 
         // ── Sort stage ─────────────────────────────────────────────────────
         const sortMap = {
@@ -163,9 +217,12 @@ export const getOrganizations = async (req, res) => {
                         name:               1,
                         isActive:           1,
                         subscriptionPlan:   1,
-                        subscriptionStatus: 1,
                         maxBranches:        1,
+                        // Effective type (legacy orgs without one included)
+                        subscriptionType:   typeExpr(),
+                        subscriptionStart:  { $ifNull: ["$subscriptionStart", null] },
                         paidUntil:          { $ifNull: ["$paidUntil", null] },
+                        graceDays:          { $ifNull: ["$graceDays", DEFAULT_GRACE_DAYS] },
                         createdAt:          1,
                         branchCount: { $ifNull: [{ $arrayElemAt: ["$branchAgg.n", 0] }, 0] },
                         userCount:   { $ifNull: [{ $arrayElemAt: ["$userAgg.n",   0] }, 0] },
@@ -177,7 +234,10 @@ export const getOrganizations = async (req, res) => {
             }},
         ]);
 
-        const organizations = result?.data  ?? [];
+        const organizations = (result?.data ?? []).map((org) => ({
+            ...org,
+            subscription: subscriptionSummary(org, now),
+        }));
         const total         = result?.total[0]?.n ?? 0;
 
         return res.status(200).json({
@@ -212,7 +272,11 @@ export const getOrganizationDetail = async (req, res) => {
         const org = await Organization.findById(id).lean();
         if (!org) return fail(res, 404, "Organization not found");
 
-        const [branches, users] = await Promise.all([
+        // Renewal history, newest first, with the Super Admin's name (one read)
+        const renewals = [...(org.renewals ?? [])].reverse();
+        const byIds = [...new Set(renewals.map((r) => r.by && String(r.by)).filter(Boolean))];
+
+        const [branches, users, renewedBy] = await Promise.all([
             // Branches: name + status only — no address or financial data
             Branch.find({ organizationId: id })
                 .select("name isActive createdAt")
@@ -224,7 +288,11 @@ export const getOrganizationDetail = async (req, res) => {
                 .select("firstName lastName email role isActive branchId createdAt")
                 .sort({ createdAt: -1 })
                 .lean(),
+            byIds.length
+                ? User.find({ _id: { $in: byIds } }).select("firstName lastName").lean()
+                : [],
         ]);
+        const names = new Map(renewedBy.map((u) => [String(u._id), `${u.firstName} ${u.lastName}`.trim()]));
 
         return res.status(200).json({
             success: true,
@@ -235,9 +303,15 @@ export const getOrganizationDetail = async (req, res) => {
                 name:               org.name,
                 isActive:           org.isActive,
                 subscriptionPlan:   org.subscriptionPlan,
-                subscriptionStatus: org.subscriptionStatus,
                 maxBranches:        org.maxBranches,
-                paidUntil:          org.paidUntil ?? null,
+                ...subscriptionFields(org),
+                renewals: renewals.map((r) => ({
+                    at:     r.at,
+                    months: r.months,
+                    from:   r.from ?? null,
+                    to:     r.to,
+                    by:     r.by ? { id: r.by, name: names.get(String(r.by)) ?? null } : null,
+                })),
                 currency:           org.currency,
                 createdAt:          org.createdAt,
                 updatedAt:          org.updatedAt,
@@ -297,9 +371,19 @@ export const toggleOrganizationStatus = async (req, res) => {
 
 // ── 5. updateOrganizationPlan ──────────────────────────────────────────────
 // PATCH /admin/organizations/:id/plan — superAdmin only
-// Body: { subscriptionPlan, maxBranches, paidUntil? } — paidUntil null clears it.
+// Body (all optional): { subscriptionPlan, maxBranches, subscriptionType,
+//   subscriptionStart, paidUntil, graceDays, confirmPastDate }.
 // Lowering maxBranches below the active branch count is allowed: existing
 // branches keep working, the owner just can't add more.
+// Type rules:
+//   → unlimited: paidUntil is cleared (never blocked).
+//   unlimited → trial/paid: a paidUntil date is required in the body.
+//   paid ↔ trial: allowed.
+// Date rules (checkSubscriptionDates) run only when a type/date field is sent:
+// paidUntil must be after the start; a paid-until day in the past needs
+// confirmPastDate (else 400 with needsConfirm: true), unless it is unchanged.
+// Manual edits are NOT recorded in `renewals` (only the renew endpoint is).
+// The $set goes through findOneAndUpdate, whose hook clears the org cache.
 export const updateOrganizationPlan = async (req, res) => {
     try {
         const { id } = req.params;
@@ -311,14 +395,65 @@ export const updateOrganizationPlan = async (req, res) => {
         const { error, value } = validateInput(updatePlanSchema, req.body);
         if (error) return failValidation(res, error);
 
-        const update = { subscriptionPlan: value.subscriptionPlan, maxBranches: value.maxBranches };
-        if (value.paidUntil !== undefined) update.paidUntil = value.paidUntil;
+        const current = await Organization.findById(id)
+            .select("subscriptionType subscriptionStart paidUntil graceDays createdAt")
+            .lean();
+        if (!current) return fail(res, 404, "Organization not found");
+
+        const update = {};
+        if (value.subscriptionPlan !== undefined) update.subscriptionPlan = value.subscriptionPlan;
+        if (value.maxBranches !== undefined) update.maxBranches = value.maxBranches;
+        if (value.graceDays !== undefined) update.graceDays = value.graceDays;
+
+        const touchesDates = value.subscriptionType !== undefined
+            || value.subscriptionStart !== undefined
+            || value.paidUntil !== undefined;
+
+        if (touchesDates) {
+            const oldType = subscriptionType(current);
+            const newType = value.subscriptionType ?? oldType;
+            update.subscriptionType = newType; // also pins the type of legacy orgs
+
+            if (value.subscriptionStart !== undefined) {
+                update.subscriptionStart = value.subscriptionStart
+                    ? localMidnight(karachiDay(value.subscriptionStart))
+                    : null;
+            }
+
+            if (newType === "unlimited") {
+                update.paidUntil = null;
+            } else {
+                const startDay = value.subscriptionStart !== undefined
+                    ? (karachiDay(value.subscriptionStart) ?? karachiDay(current.createdAt))
+                    : (karachiDay(current.subscriptionStart) ?? karachiDay(current.createdAt));
+                const currentPaidDay = karachiDay(current.paidUntil);
+                // Coming from unlimited, the date must be given now
+                const paidDay = value.paidUntil !== undefined
+                    ? karachiDay(value.paidUntil)
+                    : (oldType === "unlimited" ? null : currentPaidDay);
+
+                const problem = checkSubscriptionDates({
+                    type: newType,
+                    startDay,
+                    paidDay,
+                    today: todayLocal(),
+                    isCreate: false,
+                    // An unchanged past day (e.g. editing only the start or
+                    // the plan of an expired client) needs no confirmation
+                    confirmPastDate: value.confirmPastDate
+                        || (paidDay === currentPaidDay && oldType !== "unlimited"),
+                });
+                if (problem) throw dateRuleError(problem);
+
+                if (value.paidUntil !== undefined) update.paidUntil = endOfKarachiDay(paidDay);
+            }
+        }
 
         const org = await Organization.findByIdAndUpdate(
             id,
             { $set: update },
-            { new: true, runValidators: true }
-        );
+            { new: true, runValidators: true, projection: { renewals: 0 } }
+        ).lean();
         if (!org) return fail(res, 404, "Organization not found");
 
         return res.status(200).json({
@@ -329,12 +464,87 @@ export const updateOrganizationPlan = async (req, res) => {
                 name:             org.name,
                 subscriptionPlan: org.subscriptionPlan,
                 maxBranches:      org.maxBranches,
-                paidUntil:        org.paidUntil ?? null,
+                ...subscriptionFields(org),
             },
         });
     } catch (err) {
-        console.error("updateOrganizationPlan error:", err);
-        return fail(res, 500, "An unexpected error occurred");
+        return sendError(res, err, "updateOrganizationPlan");
+    }
+};
+
+// ── 5b. renewOrganization ──────────────────────────────────────────────────
+// POST /admin/organizations/:id/renew — superAdmin only
+// Body: { months: 1|3|6|12, expectedPaidUntil: "YYYY-MM-DD" | null }.
+// New paid-until day = max(today, current paid-until day) + months (clamped to
+// the month's last day). A trial becomes "paid". One compare-and-set write on
+// the stored paidUntil + type: if someone changed them meanwhile (or the
+// expectedPaidUntil the Super Admin saw is stale) → 409, nothing written.
+// The renewal is pushed to `renewals` (last 24 kept). The write's hook clears
+// the org access cache on this instance.
+export const RENEW_STALE_MESSAGE = "This client's date changed. Reload and try again.";
+
+export const renewOrganization = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.isValidObjectId(id)) {
+            return fail(res, 400, "Invalid organization ID");
+        }
+
+        const { error, value } = validateInput(renewSchema, req.body);
+        if (error) return failValidation(res, error);
+
+        const current = await Organization.findById(id)
+            .select("subscriptionType paidUntil")
+            .lean();
+        if (!current) return fail(res, 404, "Organization not found");
+
+        if (subscriptionType(current) === "unlimited") {
+            throw new AppError(400, "Unlimited clients don't need renewing", { code: "BUSINESS_RULE" });
+        }
+
+        const currentDay = karachiDay(current.paidUntil);
+        const stale = () => new AppError(409, RENEW_STALE_MESSAGE, { code: "BUSINESS_RULE" });
+        if ((value.expectedPaidUntil ?? null) !== currentDay) throw stale();
+
+        const today = todayLocal();
+        const base = currentDay && currentDay > today ? currentDay : today;
+        const newDay = addMonthsClamped(base, value.months);
+        const to = endOfKarachiDay(newDay);
+        const renewal = {
+            at:     new Date(),
+            by:     mongoose.isValidObjectId(req.user?.id) ? req.user.id : undefined,
+            months: value.months,
+            from:   current.paidUntil ?? null,
+            to,
+        };
+
+        const org = await Organization.findOneAndUpdate(
+            {
+                _id: id,
+                // null also matches a missing field (legacy orgs)
+                paidUntil:        current.paidUntil ?? null,
+                subscriptionType: current.subscriptionType ?? null,
+            },
+            {
+                $set:  { paidUntil: to, subscriptionType: "paid" },
+                $push: { renewals: { $each: [renewal], $slice: -24 } },
+            },
+            { new: true, runValidators: true, projection: { renewals: 0 } }
+        ).lean();
+        if (!org) throw stale();
+
+        return res.status(200).json({
+            success: true,
+            message: "Subscription renewed",
+            data: {
+                _id:  org._id,
+                name: org.name,
+                ...subscriptionFields(org),
+                renewal: { at: renewal.at, months: renewal.months, from: renewal.from, to: renewal.to },
+            },
+        });
+    } catch (err) {
+        return sendError(res, err, "renewOrganization");
     }
 };
 
@@ -532,19 +742,35 @@ export const createClient = async (req, res) => {
         const { error, value } = validateInput(createClientSchema, req.body);
         if (error) return failValidation(res, error);
 
+        // Type and dates (all Karachi days). A trial without a date runs
+        // TRIAL_DAYS from its start; unlimited has no date at all.
+        const today = todayLocal();
+        const type = value.subscriptionType;
+        const startDay = value.subscriptionStart ? karachiDay(value.subscriptionStart) : today;
+        let paidDay = null;
+        if (type !== "unlimited") {
+            paidDay = value.paidUntil ? karachiDay(value.paidUntil) : null;
+            if (!paidDay && type === "trial") paidDay = addDays(startDay, TRIAL_DAYS);
+        }
+        const problem = checkSubscriptionDates({ type, startDay, paidDay, today, isCreate: true });
+        if (problem) throw dateRuleError(problem);
+
         const temporaryPassword = generateTemporaryPassword();
 
         // One transaction: if the owner can't be created (the email is taken),
         // the organization is rolled back too, so no empty tenant is left.
         // The unique index on User.email is what detects the duplicate.
+        // (The legacy subscriptionStatus is no longer set here.)
         const { org, owner } = await runInTransaction(async (session) => {
             const [org] = await Organization.create([{
                 name:               value.businessName,
                 currency:           value.currency,
                 subscriptionPlan:   value.subscriptionPlan,
-                subscriptionStatus: value.subscriptionStatus,
                 maxBranches:        value.maxBranches,
-                paidUntil:          value.paidUntil ?? null,
+                subscriptionType:   type,
+                subscriptionStart:  localMidnight(startDay),
+                paidUntil:          paidDay ? endOfKarachiDay(paidDay) : null,
+                graceDays:          value.graceDays,
             }], { session });
 
             const [owner] = await User.create([{
@@ -572,9 +798,8 @@ export const createClient = async (req, res) => {
                     name:               org.name,
                     isActive:           org.isActive,
                     subscriptionPlan:   org.subscriptionPlan,
-                    subscriptionStatus: org.subscriptionStatus,
                     maxBranches:        org.maxBranches,
-                    paidUntil:          org.paidUntil ?? null,
+                    ...subscriptionFields(org.toObject()),
                     currency:           org.currency,
                     createdAt:          org.createdAt,
                 },

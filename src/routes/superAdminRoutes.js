@@ -10,6 +10,7 @@ import {
     getAllUsers,
     createClient,
     resetOwnerPassword,
+    renewOrganization,
 } from "../controller/superAdminController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -25,6 +26,8 @@ const guard = [authentication, authorization("superAdmin"), superAdminGuard];
 superAdminRouter.get("/admin/stats",                             ...guard, getPlatformStats);
 
 // Organization list (paginated, filtered, sorted — meta only)
+// ?status=active|suspended &plan= &type=trial|paid|unlimited
+// &subscription=active|due_soon|grace|expired|no_date|unlimited
 superAdminRouter.get("/admin/organizations",                     ...guard, getOrganizations);
 
 // Create a client: organization + owner account with a temporary password
@@ -36,8 +39,11 @@ superAdminRouter.get("/admin/organizations/:id",                 ...guard, getOr
 // Flip isActive: true <-> false (suspend / reactivate)
 superAdminRouter.patch("/admin/organizations/:id/toggle-status", ...guard, toggleOrganizationStatus);
 
-// Update subscriptionPlan + maxBranches (+ optional paidUntil)
+// Update plan, branch limit, subscription type / dates / grace days
 superAdminRouter.patch("/admin/organizations/:id/plan",          ...guard, updateOrganizationPlan);
+
+// Renew by 1/3/6/12 months (compare-and-set; a trial becomes paid)
+superAdminRouter.post("/admin/organizations/:id/renew",          ...guard, renewOrganization);
 
 // New temporary password for the owner; ends their open sessions
 superAdminRouter.post("/admin/organizations/:id/reset-owner-password", ...guard, resetOwnerPassword);

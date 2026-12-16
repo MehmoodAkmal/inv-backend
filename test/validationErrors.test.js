@@ -53,6 +53,7 @@ const clientBody = (overrides = {}) => {
         ownerLastName: "Raza",
         ownerEmail: `validation${counter}@example.com`,
         maxBranches: 1,
+        subscriptionType: "trial",
         ...overrides,
     };
 };

@@ -1,4 +1,11 @@
 import joi from "joi";
+import {
+  DEFAULT_GRACE_DAYS, MAX_GRACE_DAYS, MIN_GRACE_DAYS, SUBSCRIPTION_TYPES,
+} from "../utils/subscription.js";
+
+export const RENEW_MONTHS = Object.freeze([1, 3, 6, 12]);
+
+const graceDays = joi.number().integer().min(MIN_GRACE_DAYS).max(MAX_GRACE_DAYS);
 
 // POST /admin/organizations — the super admin sets up a new client
 export const createClientSchema = joi.object({
@@ -15,14 +22,42 @@ export const createClientSchema = joi.object({
     .default({ code: "PKR", symbol: "Rs." }),
   subscriptionPlan: joi.string().valid("free", "basic", "pro").default("basic"),
   maxBranches: joi.number().integer().min(1).required(),
-  subscriptionStatus: joi.string().valid("trial", "active", "expired", "cancelled").default("active"),
-  paidUntil: joi.date().allow(null).optional(),
+  // LEGACY, not used for access: still accepted from older clients, ignored
+  subscriptionStatus: joi.any().strip(),
+  subscriptionType: joi.string().valid(...SUBSCRIPTION_TYPES).required(),
+  // Dates: "YYYY-MM-DD" (read as a Karachi day) or an ISO date-time
+  subscriptionStart: joi.date().allow(null).optional(),
+  // paid: required. trial: optional (the server uses start + TRIAL_DAYS).
+  // unlimited: ignored (stored as null).
+  paidUntil: joi.when("subscriptionType", {
+    switch: [
+      { is: "paid", then: joi.date().required() },
+      { is: "trial", then: joi.date().allow(null).optional() },
+    ],
+    otherwise: joi.any().strip(),
+  }),
+  graceDays: graceDays.default(DEFAULT_GRACE_DAYS),
 });
 
-// PATCH /admin/organizations/:id/plan
+// PATCH /admin/organizations/:id/plan — every field optional. Date rules
+// depend on the resulting type (see superAdminController.updateOrganizationPlan).
 export const updatePlanSchema = joi.object({
-  subscriptionPlan: joi.string().valid("free", "basic", "pro").required(),
-  maxBranches: joi.number().integer().min(1).required(),
-  // Optional; null clears it
+  subscriptionPlan: joi.string().valid("free", "basic", "pro").optional(),
+  maxBranches: joi.number().integer().min(1).optional(),
+  subscriptionType: joi.string().valid(...SUBSCRIPTION_TYPES).optional(),
+  subscriptionStart: joi.date().allow(null).optional(),
+  // null clears it (only valid when the type ends up "unlimited")
   paidUntil: joi.date().allow(null).optional(),
+  graceDays: graceDays.optional(),
+  // Needed to save a paid-until day in the past (can block the client at once)
+  confirmPastDate: joi.boolean().default(false),
+});
+
+// POST /admin/organizations/:id/renew
+export const renewSchema = joi.object({
+  months: joi.number().valid(...RENEW_MONTHS).required(),
+  // The paid-until day the Super Admin saw ("YYYY-MM-DD", null = none):
+  // a different stored day means someone changed it meanwhile → 409
+  expectedPaidUntil: joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).allow(null).required()
+    .messages({ "string.pattern.base": '"expectedPaidUntil" must be a date (YYYY-MM-DD)' }),
 });
