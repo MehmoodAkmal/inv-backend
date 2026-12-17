@@ -1,5 +1,5 @@
 import express from "express";
-import { getStatus, getOpeningProposal, startLedger } from "../controller/ledgerController.js";
+import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -23,5 +23,15 @@ const owner = [authentication, authorization("admin"), branchScope];
 ledgerRouter.get("/ledger/status", ...owner, getStatus);
 ledgerRouter.get("/ledger/opening-proposal", ...owner, getOpeningProposal);
 ledgerRouter.post("/ledger/start", ...owner, startLedger);
+
+// Reports (2e), read only, owner only. Errors: 400 VALIDATION_ERROR (bad date/branch/limit/cursor), 404, 503 REPORT_TOO_SLOW.
+// GET /ledger/trial-balance?asOf&branch  -> see services/ledger/reports.js (trialBalance)
+// GET /ledger/accounts                   -> the chart list
+// GET /ledger/accounts/:id/lines         -> opening, rows with runningBalance, closing, nextCursor
+// GET /ledger/entries/:id                -> one entry with its lines
+ledgerRouter.get("/ledger/trial-balance", ...owner, getTrialBalance);
+ledgerRouter.get("/ledger/accounts", ...owner, getAccounts);
+ledgerRouter.get("/ledger/accounts/:id/lines", ...owner, getAccountLines);
+ledgerRouter.get("/ledger/entries/:id", ...owner, getEntry);
 
 export default ledgerRouter;

@@ -3,6 +3,7 @@ import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { startLedgerSchema } from "../validation/ledger.js";
 import * as opening from "../services/ledger/openingService.js";
+import * as reports from "../services/ledger/reports.js";
 
 // GET /ledger/status — owner: { started, startedAt, startDate, openingPending }
 export const getStatus = async (req, res) => {
@@ -50,3 +51,32 @@ export const startLedger = async (req, res) => {
         return sendError(res, err, "startLedger");
     }
 };
+
+// ── Reports (2e): read only, owner only ────────────────────────────────────
+const report = (label, run) => async (req, res) => {
+    try {
+        const data = await run(req);
+        return res.status(200).json({ success: true, message: `${label} fetched`, data });
+    } catch (err) {
+        return sendError(res, err, label);
+    }
+};
+
+// GET /ledger/trial-balance?asOf=YYYY-MM-DD&branch=all|head|<branchId>
+export const getTrialBalance = report("Trial balance", (req) => reports.trialBalance({
+    organizationId: req.user.organizationId, asOf: req.query.asOf, branch: req.query.branch,
+}));
+
+// GET /ledger/accounts
+export const getAccounts = report("Ledger accounts", (req) => reports.listAccounts({ organizationId: req.user.organizationId }));
+
+// GET /ledger/accounts/:id/lines?from&to&branch&limit&after
+export const getAccountLines = report("Account ledger", (req) => reports.accountLines({
+    organizationId: req.user.organizationId, accountId: req.params.id,
+    from: req.query.from, to: req.query.to, branch: req.query.branch, limit: req.query.limit, after: req.query.after,
+}));
+
+// GET /ledger/entries/:id
+export const getEntry = report("Journal entry", (req) => reports.entryDetail({
+    organizationId: req.user.organizationId, entryId: req.params.id,
+}));
