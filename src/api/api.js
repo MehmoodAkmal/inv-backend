@@ -23,6 +23,7 @@ import posRouter          from "../routes/posRoutes.js";
 import dayCloseRouter     from "../routes/dayCloseRoutes.js";
 import supplierRouter     from "../routes/supplierRoutes.js";
 import moneyAccountRouter from "../routes/moneyAccountRoutes.js";
+import ledgerRouter       from "../routes/ledgerRoutes.js";
 
 const prepareRoutes = (app) => {
     const prefix = "/api/v1"
@@ -43,6 +44,7 @@ const prepareRoutes = (app) => {
     app.use(`${prefix}`, dayCloseRouter)
     app.use(`${prefix}`, supplierRouter)
     app.use(`${prefix}`, moneyAccountRouter)
+    app.use(`${prefix}`, ledgerRouter)
     app.use(`${prefix}`, paymentRouter)
     app.use(`${prefix}`, expenseRouter)
     app.use(`${prefix}`, employeeRouter)
