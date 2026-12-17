@@ -13,7 +13,9 @@
     "backfill:category-keys": "node src/db/backfillCategoryKeys.js",
     "backfill:subscriptions": "node src/db/backfillSubscriptions.js",
     "backfill:money-accounts": "node src/db/backfillMoneyAccounts.js",
-    "backfill:opening-batches": "node src/db/backfillOpeningBatches.js"
+    "backfill:opening-batches": "node src/db/backfillOpeningBatches.js",
+    "ledger:repost-missing": "node src/db/ledgerRepostMissing.js",
+    "ledger:check": "node src/db/ledgerCheck.js"
   },
   "keywords": [],
   "author": "",
