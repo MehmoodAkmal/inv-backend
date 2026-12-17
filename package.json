@@ -12,7 +12,8 @@
     "migrate:indexes": "node src/db/migrateIndexes.js",
     "backfill:category-keys": "node src/db/backfillCategoryKeys.js",
     "backfill:subscriptions": "node src/db/backfillSubscriptions.js",
-    "backfill:money-accounts": "node src/db/backfillMoneyAccounts.js"
+    "backfill:money-accounts": "node src/db/backfillMoneyAccounts.js",
+    "backfill:opening-batches": "node src/db/backfillOpeningBatches.js"
   },
   "keywords": [],
   "author": "",

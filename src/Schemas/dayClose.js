@@ -58,6 +58,7 @@ const attemptSchema = new mongoose.Schema({
     openingFrom:      { type: String },
     leftInDrawer:     { type: Number },
     handedOver:       { type: Number },
+    handedToAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
     denominations:    { type: mongoose.Schema.Types.Mixed },
     note:             { type: String },
     closedBy:         { type: mongoose.Schema.Types.ObjectId, ref: "User" },
@@ -104,6 +105,10 @@ const dayCloseSchema = new mongoose.Schema({
     openingFrom:  { type: String, match: /^\d{4}-\d{2}-\d{2}$/, default: newOnlyNull }, // date of the close the suggestion came from
     leftInDrawer: { type: Number, min: 0, default: newOnlyNull },
     handedOver:   { type: Number, default: newOnlyNull }, // countedCash − leftInDrawer
+    // General ledger Phase 2c: the money account the handed-over cash went to.
+    // Absent or null = "Cash with owner". No default, so older closes stay
+    // without it. Only meaningful when handedOver > 0 (the service enforces it).
+    handedToAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
     denominations: { type: denominationsSchema, default: undefined }, // only when the note counter was used
     // counts and split of the figures above (Mixed: keeps e.g. notInDrawerCount as given)
     detail:   { type: mongoose.Schema.Types.Mixed, default: undefined },
@@ -153,7 +158,7 @@ const WORKFLOW_FIELDS = ["status", "decidedBy", "decidedAt", "decisionNote", "at
 // go into attempts[] first).
 const FIGURE_FIELDS = [
     "countedCash", "expectedCash", "difference", "breakdown", "detail", "expensesIncluded",
-    "openingCash", "openingFrom", "leftInDrawer", "handedOver", "denominations", "note",
+    "openingCash", "openingFrom", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
     "closedBy", "closedAt",
 ];
 const SET_ALLOWED = new Set([...WORKFLOW_FIELDS.filter((f) => f !== "attempts"), ...FIGURE_FIELDS, "updatedAt"]);
