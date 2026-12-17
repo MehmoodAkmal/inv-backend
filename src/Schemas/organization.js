@@ -99,6 +99,12 @@ const organizationSchema = new mongoose.Schema({
             startDate: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ }, // Karachi day of startedAt
             startedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
             openingEntryId: { type: mongoose.Schema.Types.ObjectId, ref: "JournalEntry" },
+            // Step 2c. Start has two phases (see services/ledger/openingService.js):
+            // phase 1 sets the ledger with openingPending true, phase 2 writes the
+            // opening entry and removes the flag. Absent = not pending.
+            openingPending: { type: Boolean },
+            // The Idempotency-Key of the Start request: a replay returns the same result.
+            startKey: { type: String, maxlength: 100 },
         }, { _id: false }),
         default: undefined,
     },

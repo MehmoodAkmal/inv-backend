@@ -8,8 +8,9 @@ import Expense from "../Schemas/expense.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
-import { AppError, round2 } from "../utils/transaction.js";
-import { drawerIdsOf, inDrawer, drawerAccountIds } from "./moneyAccountService.js";
+import { AppError, round2, runInTransaction } from "../utils/transaction.js";
+import { drawerIdsOf, inDrawer, drawerAccountIds, resolveHandoverAccount } from "./moneyAccountService.js";
+import { postApprovedCloses } from "./ledger/dayCloseHooks.js";
 import {
     addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
 } from "../utils/period.js";
@@ -266,6 +267,8 @@ function shape(doc) {
         openingFrom: doc.openingFrom,
         leftInDrawer: doc.leftInDrawer,
         handedOver: doc.handedOver,
+        // General ledger 2c: the account the handed-over cash went to; null = "Cash with owner".
+        handedToAccountId: doc.handedToAccountId ? String(doc.handedToAccountId) : null,
         denominations: doc.denominations,
         note: doc.note,
         closedBy: person(doc.closedBy),
@@ -301,7 +304,7 @@ function closedConflict(existing, date) {
 function attemptSnapshot(doc) {
     const keys = [
         "expectedCash", "countedCash", "difference", "breakdown", "detail", "expensesIncluded",
-        "openingCash", "openingFrom", "leftInDrawer", "handedOver", "denominations", "note",
+        "openingCash", "openingFrom", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
         "closedBy", "closedAt", "status", "decidedBy", "decidedAt", "decisionNote",
     ];
     const snap = {};
@@ -318,16 +321,23 @@ function attemptSnapshot(doc) {
  * openingCash missing (old app) → the suggested opening, or 0.
  * leftInDrawer optional; when given 0 ≤ left ≤ counted, handedOver = counted − left.
  * |difference| > DIFF_REASON_THRESHOLD needs a note.
+ * handedToAccountId (General ledger 2c): where the handed-over cash went.
+ * Only the owner may choose; it is stored only when handedOver > 0; absent
+ * or null = "Cash with owner". Validated by resolveHandoverAccount.
+ *
+ * The write (create or re-close) and the ledger posting (postApprovedCloses)
+ * are ONE transaction. This runs for every organization, started or not:
+ * before the ledger starts the sweep is a single Organization read.
  */
 export async function closeDay({
     organizationId, branchId, date, countedCash, note, userId,
-    openingCash, leftInDrawer, denominations, role,
+    openingCash, leftInDrawer, denominations, role, handedToAccountId,
 }) {
     const branch = await requireBranch(organizationId, branchId);
     if (!branch.isActive) throw new AppError(400, "Branch is inactive");
 
-    const existing = await DayClose.findOne({ organizationId, branchId, date }).lean();
-    if (existing && existing.status !== "rejected") throw closedConflict(existing, date);
+    const early = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();
+    if (early && early.status !== "rejected") throw closedConflict(early, date);
 
     const counted = round2(countedCash);
     let left = null;
@@ -338,6 +348,12 @@ export async function closeDay({
                 { code: "BUSINESS_RULE", field: "leftInDrawer" });
         }
     }
+    const handedOver = left === null ? null : round2(counted - left);
+    // Only the owner chooses, and only when cash was handed over. Anyone else,
+    // or no choice, means "Cash with owner" (stored as nothing).
+    const handedTo = role === "admin" && handedOver > 0 && handedToAccountId
+        ? await resolveHandoverAccount({ organizationId, branchId, accountId: handedToAccountId })
+        : null;
 
     const exp = await expectedCash({ organizationId, branchId, date });
     const opening = round2(openingCash ?? exp.openingSuggested ?? 0);
@@ -362,47 +378,61 @@ export async function closeDay({
         openingCash: opening,
         openingFrom: exp.openingFrom,
         leftInDrawer: left,
-        handedOver: left === null ? null : round2(counted - left),
+        handedOver,
         detail: exp.detail,
         note: reason || null,
         closedBy: userId,
         closedAt: now,
     };
 
-    if (existing) {
-        // Re-close after the owner sent it back (compare-and-set on "rejected").
-        // Users stay ids here, as in the response of a new close.
-        const updated = await DayClose.findOneAndUpdate(
-            { _id: existing._id, organizationId, status: "rejected" },
-            {
-                $push: { attempts: attemptSnapshot(existing) },
-                $set: {
-                    ...figures,
-                    denominations: denominations ?? null,
-                    decidedBy: null, decidedAt: null, decisionNote: null,
-                    ...decision,
-                },
-            },
-            { dayCloseWorkflow: true, returnDocument: "after" },
-        ).lean();
-        if (!updated) {
-            // Someone else closed it again (or it changed) in the meantime.
-            const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();
-            throw closedConflict(now2, date);
-        }
-        return { ...shape(updated), branchName: branch.name };
-    }
-
     try {
-        const [doc] = await DayClose.create([{
-            organizationId, branchId, date,
-            ...figures,
-            ...(denominations ? { denominations } : {}),
-            ...decision,
-        }]);
-        return { ...shape(doc.toObject()), branchName: branch.name };
+        const saved = await runInTransaction(async (session) => {
+            // Read again inside the transaction: this is the version we compare and set.
+            const existing = await DayClose.findOne({ organizationId, branchId, date }).session(session).lean();
+            if (existing && existing.status !== "rejected") throw closedConflict(existing, date);
+
+            let doc;
+            if (existing) {
+                // Re-close after the owner sent it back (compare-and-set on "rejected").
+                // Users stay ids here, as in the response of a new close.
+                doc = await DayClose.findOneAndUpdate(
+                    { _id: existing._id, organizationId, status: "rejected" },
+                    {
+                        $push: { attempts: attemptSnapshot(existing) },
+                        $set: {
+                            ...figures,
+                            handedToAccountId: handedTo, // null clears an older choice
+                            denominations: denominations ?? null,
+                            decidedBy: null, decidedAt: null, decisionNote: null,
+                            ...decision,
+                        },
+                    },
+                    { dayCloseWorkflow: true, returnDocument: "after", session },
+                ).lean();
+                if (!doc) {
+                    // Someone else closed it again (or it changed) in the meantime.
+                    const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").session(session).lean();
+                    throw closedConflict(now2, date);
+                }
+            } else {
+                const [created] = await DayClose.create([{
+                    organizationId, branchId, date,
+                    ...figures,
+                    ...(handedTo ? { handedToAccountId: handedTo } : {}),
+                    ...(denominations ? { denominations } : {}),
+                    ...decision,
+                }], { session });
+                doc = created.toObject();
+            }
+            // Ledger #16: the owner's close is approved at once and posts here;
+            // a pending one posts nothing (the sweep stops at it).
+            await postApprovedCloses(session, organizationId, branchId);
+            return doc;
+        });
+        return { ...shape(saved), branchName: branch.name };
     } catch (err) {
-        if (err?.code === 11000) {
+        // The unique {organizationId, branchId, date} index: another request closed the same day.
+        if (err?.code === 11000 && err.keyPattern && "date" in err.keyPattern) {
             const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();
             throw closedConflict(now2, date);
         }
@@ -416,14 +446,23 @@ export async function closeDay({
  * can't both land. 404 when the close is not in the organization, 409 when it
  * is no longer pending. A sent-back close keeps its figures; they are pushed
  * into attempts[] when it is closed again.
+ * The decision and the ledger sweep (postApprovedCloses) are one transaction.
+ * Both outcomes run the sweep: an approval posts this close (and any later
+ * approved ones that were waiting behind it); a rejection frees the closes
+ * that were waiting behind it.
  */
 async function decide({ organizationId, closeId, userId, status, note }) {
-    const updated = await populateClose(DayClose.findOneAndUpdate(
-        { _id: closeId, organizationId, status: "pending" },
-        { $set: { status, decidedBy: userId, decidedAt: new Date(), decisionNote: note || null } },
-        { dayCloseWorkflow: true, returnDocument: "after" },
-    )).lean();
-    if (updated) return shape(updated);
+    const decidedId = await runInTransaction(async (session) => {
+        const updated = await DayClose.findOneAndUpdate(
+            { _id: closeId, organizationId, status: "pending" },
+            { $set: { status, decidedBy: userId, decidedAt: new Date(), decisionNote: note || null } },
+            { dayCloseWorkflow: true, returnDocument: "after", session },
+        ).select("_id branchId").lean();
+        if (!updated) return null;
+        await postApprovedCloses(session, organizationId, updated.branchId);
+        return updated._id;
+    });
+    if (decidedId) return shape(await populateClose(DayClose.findById(decidedId)).lean());
 
     const existing = await DayClose.findOne({ _id: closeId, organizationId }).select("status").lean();
     if (!existing) throw new AppError(404, "Day close not found");

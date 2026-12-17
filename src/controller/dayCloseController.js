@@ -23,6 +23,8 @@ const closeSchema = joi.object({
     // Optional at the server so an old cached app (no opening / left) still closes.
     openingCash:  joi.number().min(0).optional(),
     leftInDrawer: joi.number().min(0).optional(),
+    // General ledger 2c: where the handed-over cash went. Owner only; null / absent = Cash with owner.
+    handedToAccountId: objectId().optional().allow(null, ""),
     denominations: joi.object({
         counts: joi.object({
             5000: noteCount(), 1000: noteCount(), 500: noteCount(), 100: noteCount(),
@@ -63,7 +65,7 @@ export const getExpectedCash = async (req, res) => {
     }
 };
 
-// POST /day-close { branchId, date, countedCash, note, openingCash?, leftInDrawer?, denominations? }
+// POST /day-close { branchId, date, countedCash, note, openingCash?, leftInDrawer?, handedToAccountId?, denominations? }
 export const postDayClose = async (req, res) => {
     try {
         const { error, value } = validateInput(closeSchema, req.body ?? {});
@@ -77,6 +79,7 @@ export const postDayClose = async (req, res) => {
             note: value.note,
             openingCash: value.openingCash,
             leftInDrawer: value.leftInDrawer,
+            handedToAccountId: value.handedToAccountId || null,
             denominations: value.denominations,
             userId: req.user.id,
             role: req.user.role,

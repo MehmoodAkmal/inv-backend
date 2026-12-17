@@ -15,15 +15,19 @@ const owner = [authentication, authorization("admin"), branchScope];
 // cash drawer (made automatically) plus bank / JazzCash / Easypaisa / other
 // accounts the owner adds, at a branch or at Head office (branchId null).
 //
-// GET    /money-accounts?branchId=   sales.create (staff: own branch only)
+// GET    /money-accounts?branchId=&purpose=   sales.create (staff: own branch only)
 //   data [{ _id, name, moneyKind, branchId, isDrawer }]  active only, drawer first,
 //   then the branch's accounts, then Head office ones. No balances.
+//   purpose=counter leaves out "Cash with owner" (the Counter chips);
+//   purpose=handover gives the day close "Cash handed to" choices: Cash with
+//   owner first, the branch's own accounts, Head office accounts, no drawer.
+//   No purpose: every usable account, as before.
 // GET    /money-accounts/all          owner  every account (inactive too) with
 //   { _id, code, name, moneyKind, group, branchId, branchName, last4, isActive, isDrawer, isSystem, createdAt, updatedAt }
 // POST   /money-accounts              owner  { name, moneyKind, branchId?|null, last4? }
 // PUT    /money-accounts/:id          owner  { name?, last4?, isActive?, branchId?|null }
 // DELETE /money-accounts/:id          owner  turn off (soft)
-// A cash drawer can be renamed but never turned off or moved (409 BUSINESS_RULE).
+// A system account (a cash drawer, Cash with owner) can be renamed but never turned off or moved (409 BUSINESS_RULE).
 moneyAccountRouter.get(
     "/money-accounts",
     authentication,

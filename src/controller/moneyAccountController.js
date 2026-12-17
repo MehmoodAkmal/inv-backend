@@ -12,6 +12,8 @@ const name = () => joi.string().trim().min(2).max(80);
 
 const pickerQuerySchema = joi.object({
     branchId: objectId().optional(),
+    // counter: leaves out "Cash with owner"; handover: where closing cash can go. Absent: all.
+    purpose:  joi.string().valid("counter", "handover").optional(),
 });
 
 const createSchema = joi.object({
@@ -40,7 +42,9 @@ export const getPickerAccounts = async (req, res) => {
         const { error, value } = validateInput(pickerQuerySchema, req.query ?? {});
         if (error) return failValidation(res, error);
         const branchId = resolveBranch(req, value.branchId, "see the money accounts of");
-        const data = await moneyAccounts.listForBranch({ organizationId: req.user.organizationId, branchId });
+        const data = await moneyAccounts.listForBranch({
+            organizationId: req.user.organizationId, branchId, purpose: value.purpose ?? null,
+        });
         return res.status(200).json({ success: true, message: "Money accounts fetched", data });
     } catch (err) {
         return sendError(res, err, "getPickerAccounts");

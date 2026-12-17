@@ -21,6 +21,9 @@ const DRAWER_FIRST = (a, b) => Number(b.isDrawer) - Number(a.isDrawer)
     || (a.branchId ? 0 : 1) - (b.branchId ? 0 : 1)
     || String(a.name).localeCompare(String(b.name));
 
+/** systemKey of the "Cash with owner" money account (preset 1010, Head office). */
+export const CASH_WITH_OWNER_KEY = "cash_with_owner";
+
 const sameId = (a, b) => a != null && b != null && String(a) === String(b);
 
 /** Fields of a money account as the owner sees it (no balances in Phase 1). */
@@ -91,12 +94,19 @@ async function usableAccounts(organizationId, branchId, { includeInactive = fals
 }
 
 /**
- * GET /money-accounts?branchId= — the payment picker of one branch: the
- * branch's drawer first, then its own accounts, then Head office accounts.
- * Only active accounts. Makes the drawer if it is missing (branches created
- * before the backfill ran).
+ * GET /money-accounts?branchId=&purpose= — the payment picker of one branch:
+ * the branch's drawer first, then its own accounts, then Head office
+ * accounts. Only active accounts. Makes the drawer if it is missing
+ * (branches created before the backfill ran).
+ *
+ * purpose (General ledger 2c), absent = every usable account, as before:
+ *   counter   where a customer can pay at the counter: "Cash with owner" is
+ *             left out, so it never shows as a payment chip in a branch
+ *   handover  where the closing cash can be handed to: Head office accounts
+ *             (Cash with owner first) and this branch's non-drawer accounts;
+ *             no cash drawer
  */
-export async function listForBranch({ organizationId, branchId }) {
+export async function listForBranch({ organizationId, branchId, purpose = null }) {
     const branch = await Branch.findOne({ _id: branchId, organizationId }).select("organizationId name").lean();
     if (!branch) throw new AppError(400, "Branch not found in your organization", { code: "BUSINESS_RULE", field: "branchId" });
 
@@ -106,9 +116,19 @@ export async function listForBranch({ organizationId, branchId }) {
         await ensureDrawer(branch);
         rows = await usableAccounts(organizationId, branchId);
     }
+    if (purpose === "counter") rows = rows.filter((a) => a.systemKey !== CASH_WITH_OWNER_KEY);
+    else if (purpose === "handover") rows = rows.filter((a) => !isDrawerKey(a.systemKey));
     // Another branch's drawer can never be picked (branchId differs), so
     // isDrawer here is always this branch's drawer.
-    return rows.map(shapePickerAccount).sort(DRAWER_FIRST);
+    const out = rows.map(shapePickerAccount);
+    if (purpose === "handover") {
+        // Cash with owner (the default) first, then the branch's own, then Head office.
+        const rank = (a) => (a.systemKey === CASH_WITH_OWNER_KEY ? 0 : a.branchId ? 1 : 2);
+        const byId = new Map(rows.map((a) => [String(a._id), a]));
+        return out.sort((a, b) => rank(byId.get(String(a._id))) - rank(byId.get(String(b._id)))
+            || String(a.name).localeCompare(String(b.name)));
+    }
+    return out.sort(DRAWER_FIRST);
 }
 
 /**
@@ -167,6 +187,11 @@ async function findAccount(organizationId, id) {
 
 const DRAWER_STAYS_ACTIVE = "The cash drawer of a branch cannot be turned off.";
 const DRAWER_STAYS = "The cash drawer of a branch cannot be moved.";
+const SYSTEM_STAYS_ACTIVE = "This is a system account and cannot be turned off.";
+const SYSTEM_STAYS = "This is a system account and cannot be moved.";
+// A system account (a branch drawer, Cash with owner) can be renamed, never turned off or moved.
+const stayActiveMessage = (account) => (isDrawerKey(account.systemKey) ? DRAWER_STAYS_ACTIVE : SYSTEM_STAYS_ACTIVE);
+const stayPutMessage = (account) => (isDrawerKey(account.systemKey) ? DRAWER_STAYS : SYSTEM_STAYS);
 
 /**
  * PUT /money-accounts/:id (owner): name, last4, isActive, branchId.
@@ -175,14 +200,14 @@ const DRAWER_STAYS = "The cash drawer of a branch cannot be moved.";
  */
 export async function updateAccount({ organizationId, id, changes }) {
     const account = await findAccount(organizationId, id);
-    const drawer = isDrawerKey(account.systemKey);
+    const system = account.isSystem === true;
 
-    if (changes.isActive === false && drawer) {
-        throw new AppError(409, DRAWER_STAYS_ACTIVE, { code: "BUSINESS_RULE", field: "isActive" });
+    if (changes.isActive === false && system) {
+        throw new AppError(409, stayActiveMessage(account), { code: "BUSINESS_RULE", field: "isActive" });
     }
     if (changes.branchId !== undefined && !sameId(changes.branchId, account.branchId)
         && !(changes.branchId == null && account.branchId == null)) {
-        if (drawer) throw new AppError(409, DRAWER_STAYS, { code: "BUSINESS_RULE", field: "branchId" });
+        if (system) throw new AppError(409, stayPutMessage(account), { code: "BUSINESS_RULE", field: "branchId" });
         await requireOrgBranch(organizationId, changes.branchId);
         account.branchId = changes.branchId ?? null;
     }
@@ -200,11 +225,11 @@ export async function updateAccount({ organizationId, id, changes }) {
     return shapeAccount(account.toObject());
 }
 
-/** DELETE /money-accounts/:id (owner): turn off (soft). Drawers never. */
+/** DELETE /money-accounts/:id (owner): turn off (soft). System accounts never. */
 export async function deactivateAccount({ organizationId, id }) {
     const account = await findAccount(organizationId, id);
-    if (isDrawerKey(account.systemKey)) {
-        throw new AppError(409, DRAWER_STAYS_ACTIVE, { code: "BUSINESS_RULE", field: "isActive" });
+    if (account.isSystem === true) {
+        throw new AppError(409, stayActiveMessage(account), { code: "BUSINESS_RULE", field: "isActive" });
     }
     if (account.isActive === false) throw new AppError(400, "This money account is already turned off");
     account.isActive = false;
@@ -263,6 +288,27 @@ export async function resolveMoneyAccount({
         return { moneyAccountId: null, fallback: false, branchId: branchId ?? null };
     }
     return { moneyAccountId: account._id, fallback: false, branchId: account.branchId ?? null };
+}
+
+/**
+ * Check the account the closing cash is handed to (day close, General ledger 2c).
+ * Valid: an active money account of this organization at Head office
+ * (branchId null) or at THIS branch, and never a cash drawer. "Cash with
+ * owner" is the default, so it resolves to null (nothing is stored).
+ * Returns the account _id, or null for the default. 400 BUSINESS_RULE on
+ * errors.handedToAccountId otherwise. Pass `session` inside a transaction.
+ */
+export async function resolveHandoverAccount({ organizationId, branchId, accountId, session = null }) {
+    if (accountId === undefined || accountId === null || accountId === "") return null;
+    const bad = (message) => new AppError(400, message, { code: "BUSINESS_RULE", field: "handedToAccountId" });
+    if (!/^[a-f0-9]{24}$/i.test(String(accountId))) throw bad("Money account not found");
+    const account = await Account.findOne({ _id: accountId, organizationId, isMoney: true })
+        .select("branchId isActive systemKey").session(session).lean();
+    if (!account) throw bad("Money account not found");
+    if (account.isActive === false) throw bad("This money account is turned off");
+    if (isDrawerKey(account.systemKey)) throw bad("Cash cannot be handed over to a cash drawer");
+    if (account.branchId != null && !sameId(account.branchId, branchId)) throw bad("This money account belongs to another branch");
+    return account.systemKey === CASH_WITH_OWNER_KEY ? null : account._id;
 }
 
 /**

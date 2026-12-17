@@ -481,3 +481,91 @@ export function stockCountDraft({ count, adjustments, ledger, userId }) {
         ],
     };
 }
+
+// ── Day close and go-live (step 2c) ───────────────────────────────────────
+
+/**
+ * #16 Day close of one branch (plan section 8, worked example 6e).
+ *
+ *   trueUp = countedCash - ledgerDrawerBalance(B, as of closedAt)
+ *     (NOT the stored `difference`: it self-corrects when the owner typed a
+ *     different opening cash, and after late items)
+ *   trueUp > 0: Dr Drawer(B) / Cr Cash short/over (B)
+ *   trueUp < 0: Dr Cash short/over (B) / Cr Drawer(B)
+ *   handedOver > 0: Dr handed-to account / Cr Drawer(B)
+ *     handedTo = { moneyAccountId, branchId }; moneyAccountId null = "Cash
+ *     with owner" (Head office). Only when leftInDrawer was given.
+ * One entry, key dclose:<closeId>, dated closedAt (postingService clamps it
+ * to go-live). Returns null when there is nothing to post.
+ * `drawerBalance` is the ledger balance of the branch's drawer as of
+ * closedAt, BEFORE this entry.
+ */
+export function dayCloseDraft({ close, drawerBalance, handedTo = null }) {
+    const branchId = close.branchId;
+    const trueUp = round2(round2(close.countedCash) - round2(drawerBalance));
+    const handed = close.leftInDrawer == null ? 0 : round2(close.handedOver ?? 0);
+    const drawer = { drawerOf: branchId };
+    const lines = [];
+    if (trueUp > 0) lines.push(line(drawer, branchId, trueUp, 0), line("cash_short_over", branchId, 0, trueUp));
+    else if (trueUp < 0) lines.push(line("cash_short_over", branchId, -trueUp, 0), line(drawer, branchId, 0, -trueUp));
+    if (handed > 0) {
+        const to = handedTo?.moneyAccountId
+            ? { ref: { moneyAccountId: handedTo.moneyAccountId }, branch: handedTo.branchId ?? null }
+            : { ref: "cash_with_owner", branch: null };
+        lines.push(line(to.ref, to.branch, handed, 0), line(drawer, branchId, 0, handed));
+    }
+    if (lines.length === 0) return null;
+    return {
+        date: close.closedAt,
+        sourceType: "day_close",
+        sourceId: close._id,
+        postingKey: `dclose:${close._id}`,
+        memo: `Day close ${close.date}`,
+        createdBy: close.decidedBy ?? close.closedBy,
+        lines,
+    };
+}
+
+const paisaOf = (v) => Math.round(round2(v) * 100);
+
+/**
+ * Go-live opening entry (key "opening"). Pure.
+ *   debitBalances  [{ account, branchId, amount }] amounts are debit-positive
+ *                  (a negative amount is a credit): Inventory, Stock in
+ *                  transit, Customer dues (net per branch), and every money
+ *                  account (typed by the owner, always >= 0).
+ *   apBalance      Supplier dues, credit-positive (net; negative = advances).
+ * Opening balance equity (Head office) is the balancing figure: the owner's
+ * capital at start. Returns { draft, capital } (capital in rupees, > 0 is a
+ * credit; a business that owes more than it owns has a negative capital).
+ * An empty business has nothing to post: draft is null.
+ */
+export function openingDraft({ organizationId, startedAt, userId, debitBalances, apBalance = 0 }) {
+    const lines = [];
+    let net = 0; // debit - credit, in paisa, before the balancing line
+    for (const b of debitBalances) {
+        const p = paisaOf(b.amount);
+        if (p === 0) continue;
+        net += p;
+        lines.push(p > 0 ? line(b.account, b.branchId, p / 100, 0) : line(b.account, b.branchId, 0, -p / 100));
+    }
+    const ap = paisaOf(apBalance);
+    if (ap !== 0) {
+        net -= ap;
+        lines.push(ap > 0 ? line("ap", null, 0, ap / 100) : line("ap", null, -ap / 100, 0));
+    }
+    const capital = net / 100;
+    if (net !== 0) lines.push(net > 0 ? line("opening_balance_equity", null, 0, net / 100) : line("opening_balance_equity", null, -net / 100, 0));
+    return {
+        capital,
+        draft: lines.length === 0 ? null : {
+            date: startedAt,
+            sourceType: "opening",
+            sourceId: organizationId,
+            postingKey: "opening",
+            memo: "Opening balances",
+            createdBy: userId,
+            lines,
+        },
+    };
+}

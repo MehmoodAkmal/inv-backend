@@ -26,10 +26,19 @@ import { accountIdFor } from "./chart.js";
 export const ledgerEnabled = () => process.env.LEDGER_POSTING !== "off";
 const strict = () => process.env.LEDGER_STRICT === "1";
 
-/** The started ledger { startedAt, startDate } of an organization, or null. One read in `session`. */
+/**
+ * The started ledger { startedAt, startDate } of an organization, or null. One read in `session`.
+ * `openingPending: true` is added only between the two phases of Start (the
+ * ledger is on, the opening entry is not written yet); it is absent otherwise.
+ */
 export async function getLedger(session, organizationId) {
     const org = await Organization.findOne({ _id: organizationId }).select("ledger").session(session ?? null).lean();
-    return org?.ledger?.startedAt ? { startedAt: org.ledger.startedAt, startDate: org.ledger.startDate } : null;
+    if (!org?.ledger?.startedAt) return null;
+    return {
+        startedAt: org.ledger.startedAt,
+        startDate: org.ledger.startDate,
+        ...(org.ledger.openingPending ? { openingPending: true } : {}),
+    };
 }
 
 const toPaisaInt = (value) => {
@@ -95,7 +104,7 @@ async function resolveLines(session, organizationId, lines) {
  * max(draft.date, startedAt). Anything that goes wrong here is a logic
  * error. Returns the unsaved document.
  */
-async function buildEntry(session, organizationId, draft, ledger) {
+export async function buildEntry(session, organizationId, draft, ledger) {
     if (!draft.sourceType || !draft.sourceId || !draft.postingKey) throw new LedgerRuleError("draft is missing its source or key");
     const eventDate = new Date(draft.date);
     if (Number.isNaN(eventDate.getTime())) throw new LedgerRuleError("draft has no valid date");
