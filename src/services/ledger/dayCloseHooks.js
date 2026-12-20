@@ -26,14 +26,14 @@ const oid = (v) => new mongoose.Types.ObjectId(String(v));
  * dated in [from, asOf] (both inclusive). One aggregate served by the
  * { organizationId, "lines.accountId", date, _id } index.
  */
-export async function ledgerDrawerBalance(session, organizationId, branchId, { from, asOf }) {
+export async function ledgerDrawerBalance(session, organizationId, branchId, { from, asOf, maxTimeMS = null }) {
     const drawerId = await accountIdFor(session, organizationId, drawerSystemKey(branchId));
     const [row] = await JournalEntry.aggregate([
         { $match: { organizationId: oid(organizationId), "lines.accountId": drawerId, date: { $gte: from, $lte: asOf } } },
         { $unwind: "$lines" },
         { $match: { "lines.accountId": drawerId } },
         { $group: { _id: null, debit: { $sum: "$lines.debit" }, credit: { $sum: "$lines.credit" } } },
-    ]).session(session ?? null);
+    ]).option(maxTimeMS ? { maxTimeMS } : {}).session(session ?? null);
     return round2((row?.debit ?? 0) - (row?.credit ?? 0));
 }
 

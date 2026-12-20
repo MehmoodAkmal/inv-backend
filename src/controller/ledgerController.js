@@ -5,6 +5,7 @@ import { startLedgerSchema } from "../validation/ledger.js";
 import * as opening from "../services/ledger/openingService.js";
 import { balanceSheet } from "../services/ledger/balanceSheet.js";
 import { profitLoss } from "../services/ledger/profitLoss.js";
+import { runChecksSection } from "../services/ledger/checks.js";
 import * as reports from "../services/ledger/reports.js";
 
 // GET /ledger/status — owner: { started, startedAt, startDate, openingPending }
@@ -77,6 +78,11 @@ export const getBalanceSheet = report("Balance sheet", (req) => balanceSheet({
 // GET /ledger/profit-loss?period=&date=&startDate=&endDate=&branch=all|head|<branchId>&compare=previous|lastYear|none
 export const getProfitLoss = report("Profit and loss", (req) => profitLoss({
     organizationId: req.user.organizationId, query: req.query,
+}));
+
+// GET /ledger/checks?section=books|drawer|period|sources
+export const getChecks = report("Ledger checks", (req) => runChecksSection({
+    organizationId: req.user.organizationId, section: req.query.section,
 }));
 
 // GET /ledger/accounts

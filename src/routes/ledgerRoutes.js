@@ -1,5 +1,5 @@
 import express from "express";
-import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
+import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getChecks, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -34,6 +34,8 @@ ledgerRouter.get("/ledger/trial-balance", ...owner, getTrialBalance);
 ledgerRouter.get("/ledger/balance-sheet", ...owner, getBalanceSheet);
 // GET /ledger/profit-loss?period&date&startDate&endDate&branch&compare -> see services/ledger/profitLoss.js
 ledgerRouter.get("/ledger/profit-loss", ...owner, getProfitLoss);
+// GET /ledger/checks?section=books|drawer|period|sources -> see services/ledger/checks.js (never run on page load)
+ledgerRouter.get("/ledger/checks", ...owner, getChecks);
 ledgerRouter.get("/ledger/accounts", ...owner, getAccounts);
 ledgerRouter.get("/ledger/accounts/:id/lines", ...owner, getAccountLines);
 ledgerRouter.get("/ledger/entries/:id", ...owner, getEntry);

@@ -197,7 +197,7 @@ function buildView({ part, rows, accounts, branchNames }) {
     };
 }
 
-export async function balanceSheet({ organizationId, asOf, branch: branchParam }) {
+export async function balanceSheet({ organizationId, asOf, branch: branchParam, maxTimeMS = REPORT_MAX_TIME_MS }) {
     const day = asOf ? parseDay(asOf, "asOf") : todayLocal();
     const { branch, branchId } = await resolveBranchParam(organizationId, branchParam);
 
@@ -214,7 +214,7 @@ export async function balanceSheet({ organizationId, asOf, branch: branchParam }
 
     const [rows, branches] = await Promise.all([
         sumLines({
-            organizationId, scanFrom: ledger.startedAt, scanTo: end,
+            organizationId, scanFrom: ledger.startedAt, scanTo: end, maxTimeMS,
             buckets: [{ key: "all", from: null, to: null }, { key: "prior", from: null, to: priorTo }],
         }),
         Branch.find({ organizationId }).select("name isActive createdAt").maxTimeMS(REPORT_MAX_TIME_MS).lean(),

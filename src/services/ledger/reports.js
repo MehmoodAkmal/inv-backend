@@ -98,7 +98,7 @@ const SLOW_REPORT_MS = 5000;
  * buckets: [{ key, from, to }] (Dates, from inclusive, to exclusive; a null
  * side is open). Returns [{ accountId, branchId|null, <key>Dr, <key>Cr }].
  */
-export async function sumLines({ organizationId, scanFrom, scanTo, buckets, accountIds = null }) {
+export async function sumLines({ organizationId, scanFrom, scanTo, buckets, accountIds = null, maxTimeMS = REPORT_MAX_TIME_MS }) {
     const paisa = (field) => ({ $round: [{ $multiply: [field, 100] }, 0] });
     const inBucket = ({ from, to }) => {
         const parts = [];
@@ -120,7 +120,7 @@ export async function sumLines({ organizationId, scanFrom, scanTo, buckets, acco
         { $unwind: "$lines" },
         ...(accountIds ? [{ $match: { "lines.accountId": { $in: accountIds.map(oid) } } }] : []),
         { $group: group },
-    ]).option({ maxTimeMS: REPORT_MAX_TIME_MS }).allowDiskUse(true).exec());
+    ]).option({ maxTimeMS }).allowDiskUse(true).exec());
     const ms = Date.now() - started;
     if (ms > SLOW_REPORT_MS) console.warn("LEDGER_REPORT_SLOW", { ms, rows: grouped.length });
 
