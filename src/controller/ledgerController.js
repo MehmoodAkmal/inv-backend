@@ -4,6 +4,7 @@ import { validateInput } from "../utils/validation.js";
 import { startLedgerSchema } from "../validation/ledger.js";
 import * as opening from "../services/ledger/openingService.js";
 import { balanceSheet } from "../services/ledger/balanceSheet.js";
+import { profitLoss } from "../services/ledger/profitLoss.js";
 import * as reports from "../services/ledger/reports.js";
 
 // GET /ledger/status — owner: { started, startedAt, startDate, openingPending }
@@ -71,6 +72,11 @@ export const getTrialBalance = report("Trial balance", (req) => reports.trialBal
 // GET /ledger/balance-sheet?asOf=YYYY-MM-DD&branch=all|head|<branchId>
 export const getBalanceSheet = report("Balance sheet", (req) => balanceSheet({
     organizationId: req.user.organizationId, asOf: req.query.asOf, branch: req.query.branch,
+}));
+
+// GET /ledger/profit-loss?period=&date=&startDate=&endDate=&branch=all|head|<branchId>&compare=previous|lastYear|none
+export const getProfitLoss = report("Profit and loss", (req) => profitLoss({
+    organizationId: req.user.organizationId, query: req.query,
 }));
 
 // GET /ledger/accounts
