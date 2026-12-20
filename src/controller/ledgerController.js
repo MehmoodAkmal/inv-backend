@@ -3,6 +3,7 @@ import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { startLedgerSchema } from "../validation/ledger.js";
 import * as opening from "../services/ledger/openingService.js";
+import { balanceSheet } from "../services/ledger/balanceSheet.js";
 import * as reports from "../services/ledger/reports.js";
 
 // GET /ledger/status — owner: { started, startedAt, startDate, openingPending }
@@ -64,6 +65,11 @@ const report = (label, run) => async (req, res) => {
 
 // GET /ledger/trial-balance?asOf=YYYY-MM-DD&branch=all|head|<branchId>
 export const getTrialBalance = report("Trial balance", (req) => reports.trialBalance({
+    organizationId: req.user.organizationId, asOf: req.query.asOf, branch: req.query.branch,
+}));
+
+// GET /ledger/balance-sheet?asOf=YYYY-MM-DD&branch=all|head|<branchId>
+export const getBalanceSheet = report("Balance sheet", (req) => balanceSheet({
     organizationId: req.user.organizationId, asOf: req.query.asOf, branch: req.query.branch,
 }));
 

@@ -1,5 +1,5 @@
 import express from "express";
-import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
+import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -30,6 +30,8 @@ ledgerRouter.post("/ledger/start", ...owner, startLedger);
 // GET /ledger/accounts/:id/lines         -> opening, rows with runningBalance, closing, nextCursor
 // GET /ledger/entries/:id                -> one entry with its lines
 ledgerRouter.get("/ledger/trial-balance", ...owner, getTrialBalance);
+// GET /ledger/balance-sheet?asOf&branch  -> see services/ledger/balanceSheet.js (Assets, Liabilities, Equity, difference)
+ledgerRouter.get("/ledger/balance-sheet", ...owner, getBalanceSheet);
 ledgerRouter.get("/ledger/accounts", ...owner, getAccounts);
 ledgerRouter.get("/ledger/accounts/:id/lines", ...owner, getAccountLines);
 ledgerRouter.get("/ledger/entries/:id", ...owner, getEntry);

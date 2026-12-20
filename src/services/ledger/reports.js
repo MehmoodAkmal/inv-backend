@@ -29,14 +29,14 @@ export const REPORT_MAX_TIME_MS = 15000;
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 100;
 
-const oid = (v) => new mongoose.Types.ObjectId(String(v));
-const rs = (paisa) => (paisa === 0 ? 0 : paisa / 100);
-const headKey = (b) => (b ? String(b) : null);
+export const oid = (v) => new mongoose.Types.ObjectId(String(v));
+export const rs = (paisa) => (paisa === 0 ? 0 : paisa / 100);
+export const headKey = (b) => (b ? String(b) : null);
 
-const badRequest = (message, field) => new AppError(400, message, { code: "VALIDATION_ERROR", field });
+export const badRequest = (message, field) => new AppError(400, message, { code: "VALIDATION_ERROR", field });
 
 /** Turns Mongo's "operation exceeded time limit" into a clear 503. */
-async function guarded(promise) {
+export async function guarded(promise) {
     try {
         return await promise;
     } catch (err) {
@@ -47,7 +47,7 @@ async function guarded(promise) {
     }
 }
 
-function parseDay(value, label) {
+export function parseDay(value, label) {
     try {
         parseDateString(value, label);
     } catch (err) {
@@ -58,7 +58,7 @@ function parseDay(value, label) {
 }
 
 /** "all" | "head" | an active-or-not branch of this organization. */
-async function resolveBranchParam(organizationId, raw) {
+export async function resolveBranchParam(organizationId, raw) {
     const branch = raw == null || raw === "" ? "all" : String(raw);
     if (branch === "all" || branch === "head") return { branch, branchId: null };
     if (!mongoose.isValidObjectId(branch)) throw badRequest("branch must be all, head or a branch id", "branch");
@@ -67,14 +67,71 @@ async function resolveBranchParam(organizationId, raw) {
     return { branch, branchId: oid(branch) };
 }
 
-/** `{ started:false }` or the ledger's { startedAt, startDate }. */
-async function ledgerOf(organizationId) {
-    const org = await Organization.findOne({ _id: organizationId }).select("ledger").lean();
+/**
+ * null when the ledger has not started, `{ openingPending: true }` between the
+ * two phases of Start (the opening entry is not written yet, so a report would
+ * be wrong), else the ledger's { startedAt, startDate }.
+ */
+export async function ledgerOf(organizationId) {
+    const org = await Organization.findOne({ _id: organizationId }).select("ledger").maxTimeMS(REPORT_MAX_TIME_MS).lean();
     if (!org?.ledger?.startedAt) return null;
+    if (org.ledger.openingPending === true) return { openingPending: true };
     return { startedAt: org.ledger.startedAt, startDate: org.ledger.startDate };
 }
 
-const accountOut = (a) => ({
+/** The body of a report when the ledger is not ready (not started, or Start unfinished); else null. */
+export const notReady = (ledger) => {
+    if (!ledger) return { started: false };
+    if (ledger.openingPending) return { started: false, openingPending: true };
+    return null;
+};
+
+const SLOW_REPORT_MS = 5000;
+
+/**
+ * THE shared journal sum (the Phase 4 seam: only its insides change when
+ * snapshots arrive). ONE aggregate over entries with scanFrom <= date < scanTo,
+ * grouped by { account, branch partition }, with one Dr and one Cr sum per
+ * bucket, in integer paisa. At most about 100 rows come back (accounts x
+ * branches), whatever the size of the journal.
+ *
+ * buckets: [{ key, from, to }] (Dates, from inclusive, to exclusive; a null
+ * side is open). Returns [{ accountId, branchId|null, <key>Dr, <key>Cr }].
+ */
+export async function sumLines({ organizationId, scanFrom, scanTo, buckets, accountIds = null }) {
+    const paisa = (field) => ({ $round: [{ $multiply: [field, 100] }, 0] });
+    const inBucket = ({ from, to }) => {
+        const parts = [];
+        if (from) parts.push({ $gte: ["$date", from] });
+        if (to) parts.push({ $lt: ["$date", to] });
+        return parts.length ? { $and: parts } : true;
+    };
+    const group = { _id: { a: "$lines.accountId", b: "$lines.branchId" } };
+    for (const b of buckets) {
+        group[`${b.key}Dr`] = { $sum: { $cond: [inBucket(b), paisa("$lines.debit"), 0] } };
+        group[`${b.key}Cr`] = { $sum: { $cond: [inBucket(b), paisa("$lines.credit"), 0] } };
+    }
+    const date = {};
+    if (scanFrom) date.$gte = scanFrom;
+    if (scanTo) date.$lt = scanTo;
+    const started = Date.now();
+    const grouped = await guarded(JournalEntry.aggregate([
+        { $match: { organizationId: oid(organizationId), ...(scanFrom || scanTo ? { date } : {}) } },
+        { $unwind: "$lines" },
+        ...(accountIds ? [{ $match: { "lines.accountId": { $in: accountIds.map(oid) } } }] : []),
+        { $group: group },
+    ]).option({ maxTimeMS: REPORT_MAX_TIME_MS }).allowDiskUse(true).exec());
+    const ms = Date.now() - started;
+    if (ms > SLOW_REPORT_MS) console.warn("LEDGER_REPORT_SLOW", { ms, rows: grouped.length });
+
+    return grouped.map((g) => {
+        const out = { accountId: String(g._id.a), branchId: headKey(g._id.b) };
+        for (const b of buckets) { out[`${b.key}Dr`] = g[`${b.key}Dr`]; out[`${b.key}Cr`] = g[`${b.key}Cr`]; }
+        return out;
+    });
+}
+
+export const accountOut = (a) => ({
     id: String(a._id),
     code: a.code,
     systemKey: a.systemKey ?? null,
@@ -87,7 +144,7 @@ const accountOut = (a) => ({
 
 // The Urdu names of the preset chart live in chart.js; Account docs store English only.
 const URDU = new Map(PRESET_CHART.map((p) => [p.systemKey, p.nameUr]));
-const withUrdu = (a) => ({ ...a, nameUr: a.systemKey ? URDU.get(a.systemKey) ?? null : null });
+export const withUrdu = (a) => ({ ...a, nameUr: a.systemKey ? URDU.get(a.systemKey) ?? null : null });
 
 // ── Trial balance ──────────────────────────────────────────────────────────
 
@@ -96,41 +153,37 @@ export async function trialBalance({ organizationId, asOf, branch: branchParam }
     const { branch, branchId } = await resolveBranchParam(organizationId, branchParam);
 
     const ledger = await ledgerOf(organizationId);
-    if (!ledger) return { started: false };
+    const waiting = notReady(ledger);
+    if (waiting) return waiting;
     if (day < ledger.startDate) return { started: true, beforeStart: true, startDate: ledger.startDate, asOf: day };
 
     const end = localMidnight(addDays(day, 1));
-    const branchMatch = branch === "all" ? null : { "lines.branchId": branch === "head" ? null : branchId };
-
-    const pipeline = [
-        { $match: { organizationId: oid(organizationId), date: { $gte: ledger.startedAt, $lt: end } } },
-        { $unwind: "$lines" },
-        ...(branchMatch ? [{ $match: branchMatch }] : []),
-        { $group: {
-            _id: "$lines.accountId",
-            dr: { $sum: { $round: [{ $multiply: ["$lines.debit", 100] }, 0] } },
-            cr: { $sum: { $round: [{ $multiply: ["$lines.credit", 100] }, 0] } },
-        } },
-        { $lookup: { from: Account.collection.name, localField: "_id", foreignField: "_id", as: "account" } },
-        { $unwind: "$account" },
-    ];
-    const grouped = await guarded(
-        JournalEntry.aggregate(pipeline).option({ maxTimeMS: REPORT_MAX_TIME_MS }).allowDiskUse(true).exec(),
-    );
+    const summed = await sumLines({
+        organizationId, scanFrom: ledger.startedAt, scanTo: end, buckets: [{ key: "all", from: null, to: null }],
+    });
+    const partition = branch === "all" ? null : (branch === "head" ? "head" : String(branchId));
+    const perAccount = new Map();
+    for (const r of summed) {
+        if (partition === "head" ? r.branchId !== null : (partition !== null && r.branchId !== partition)) continue;
+        perAccount.set(r.accountId, (perAccount.get(r.accountId) ?? 0) + r.allDr - r.allCr);
+    }
+    const accounts = perAccount.size
+        ? await Account.find({ _id: { $in: [...perAccount.keys()] }, organizationId }).maxTimeMS(REPORT_MAX_TIME_MS).lean()
+        : [];
 
     let hoNet = 0;
     const rows = [];
-    for (const g of grouped) {
-        const net = g.dr - g.cr;
-        if (g.account.systemKey === "ho_account") {
+    for (const account of accounts) {
+        const net = perAccount.get(String(account._id));
+        if (account.systemKey === "ho_account") {
             hoNet += net;
             if (branch === "all") continue; // hidden in the All view; its net must be 0
         }
         if (net === 0) continue;
-        const a = withUrdu(g.account);
+        const a = withUrdu(account);
         const side = normalSide(a);
         rows.push({
-            account: accountOut({ ...a, branchId: g.account.branchId ?? null }),
+            account: accountOut({ ...a, branchId: account.branchId ?? null }),
             debit: rs(Math.max(net, 0)),
             credit: rs(Math.max(-net, 0)),
             normalSide: side,
@@ -226,7 +279,8 @@ export async function accountLines({ organizationId, accountId, from, to, branch
     const account = await Account.findOne({ _id: accountId, organizationId }).maxTimeMS(REPORT_MAX_TIME_MS).lean();
     if (!account) throw new AppError(404, "Account not found");
     const ledger = await ledgerOf(organizationId);
-    if (!ledger) return { started: false };
+    const waiting = notReady(ledger);
+    if (waiting) return waiting;
 
     const fromStart = localMidnight(fromDay);
     const toEnd = localMidnight(addDays(toDay, 1));
