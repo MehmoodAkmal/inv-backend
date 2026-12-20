@@ -114,14 +114,16 @@ const isZeroTotals = (t) => [...MONEY_FIELDS, ...COUNT_FIELDS].every((f) => !t[f
  * range: { start, end (exclusive), startDate, endExclusiveDate } (see period.js)
  * Returns Map<branchId string, totals>.
  */
-export async function liveTotalsByBranch(orgId, branchId, range) {
+export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = null) {
+    // Optional time limit for every query (the Checks page); absent = as before.
+    const limit = (q) => (maxTimeMS ? q.option({ maxTimeMS }) : q);
     const base = scope(orgId, branchId);
     const createdAt = { $gte: range.start, $lt: range.end };
     const months = monthFractions(range.startDate, range.endExclusiveDate);
     const fraction = new Map(months.map((m) => [m.key, m.fraction]));
 
     const [sales, returns, expenses, salaries, payments] = await Promise.all([
-        Sale.aggregate([
+        limit(Sale.aggregate([
             { $match: { ...base, createdAt } },
             { $group: {
                 _id: "$branchId",
@@ -136,8 +138,8 @@ export async function liveTotalsByBranch(orgId, branchId, range) {
                 } } } },
                 unitsSold: { $sum: { $sum: "$items.quantity" } },
             }},
-        ]),
-        SaleReturn.aggregate([
+        ])),
+        limit(SaleReturn.aggregate([
             { $match: { ...base, createdAt } },
             { $group: {
                 _id: "$branchId",
@@ -149,21 +151,21 @@ export async function liveTotalsByBranch(orgId, branchId, range) {
                 returnsUnits:  { $sum: { $sum: "$items.quantity" } },
                 cashRefunds:   { $sum: { $ifNull: ["$cashRefund", 0] } },
             }},
-        ]),
-        Expense.aggregate([
+        ])),
+        limit(Expense.aggregate([
             { $match: { ...base, date: { $gte: range.start, $lt: range.end } } },
             { $group: { _id: { b: "$branchId", c: "$category" }, amount: { $sum: "$amount" } } },
-        ]),
+        ])),
         months.length
-            ? SalaryPayment.aggregate([
+            ? limit(SalaryPayment.aggregate([
                 { $match: { ...base, month: { $in: months.map((m) => m.key) } } },
                 { $group: { _id: { b: "$branchId", m: "$month" }, amount: { $sum: "$amount" } } },
-            ])
+            ]))
             : [],
-        LedgerEntry.aggregate([
+        limit(LedgerEntry.aggregate([
             { $match: { ...base, type: "payment", createdAt } },
             { $group: { _id: "$branchId", amount: { $sum: "$amount" } } },
-        ]),
+        ])),
     ]);
 
     const map = new Map();
@@ -360,16 +362,17 @@ export async function moneyOwedByBranch(orgId, branchId) {
  * Returns { source, closedMonths, total, byBranch: Map, series: Map<key, point>, buckets }.
  * byBranch is filled for every branch with figures (only `branchId` when given).
  */
-export async function loadPeriodTotals({ orgId, branchId = null, period, useClosed = true, withSeries = true }) {
+export async function loadPeriodTotals({ orgId, branchId = null, period, useClosed = true, withSeries = true, maxTimeMS = null }) {
     const buckets = seriesBuckets(period);
     const months = useClosed ? wholeMonthsIn(period) : [];
 
     let snapshots = [];
     if (months.length) {
-        snapshots = await MonthClose.find({
+        const q = MonthClose.find({
             organizationId: orgId,
             monthKey: { $in: months.map((m) => m.key) },
-        }).lean();
+        });
+        snapshots = await (maxTimeMS ? q.maxTimeMS(maxTimeMS) : q).lean();
     }
     const totalDocs = new Map(snapshots.filter((s) => !s.branchId).map((s) => [s.monthKey, s]));
     const closed = months.filter((m) => totalDocs.has(m.key));
@@ -394,7 +397,7 @@ export async function loadPeriodTotals({ orgId, branchId = null, period, useClos
     for (const [s, e] of openRanges) {
         const range = rangeOf(s, e, period.timeZone);
         const [live, liveSeries] = await Promise.all([
-            liveTotalsByBranch(orgId, branchId, range),
+            liveTotalsByBranch(orgId, branchId, range, maxTimeMS),
             withSeries ? liveSeriesByBranch(orgId, branchId, range, buckets.format, period.timeZone) : new Map(),
         ]);
         for (const [k, t] of live) {

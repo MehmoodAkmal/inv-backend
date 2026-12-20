@@ -88,24 +88,57 @@ export async function insertEntries(docs, size = 200) {
     return inserted;
 }
 
+/** A find/aggregate time limit: a number, a (name) => number function (the Checks deadline), or null (no limit, the script). */
+const limitOf = async (maxTimeMS, name) => (typeof maxTimeMS === "function" ? maxTimeMS(name) : (maxTimeMS ?? null));
+const withLimit = (q, ms) => (ms ? q.maxTimeMS(ms) : q);
+
 /**
- * Options: organizationId; from "YYYY-MM-DD" (Karachi, default = go-live);
- * dryRun; batchSize (200). Returns the report described in the header.
+ * Everything the repost does BEFORE it builds entries: reads the source
+ * documents created in [since, until) and turns each into a draft with the
+ * same rules.js the live hooks use. Reads only.
+ *
+ *   organizationId, ledger { startedAt, startDate }
+ *   since     lower bound (Date)
+ *   until     optional upper bound (Date, exclusive); the script has none
+ *   salesBy   "id"        sales found by _id >= the ObjectId of `since` (the
+ *                         script: a sale is new by when its RECORD was made,
+ *                         so an offline sale made before go-live and synced
+ *                         after it is included, as the live hook does)
+ *             "createdAt" sales found by Sale.createdAt in the window (the
+ *                         Checks page, which always has a window)
+ *   maxTimeMS a number, a (queryName) => number (the Checks deadline), or null
+ *   branchIds (Checks) the organization's branch ids: sales, returns, payments and
+ *             expenses all carry a branchId, and naming the branches lets
+ *             Mongo use the { organizationId, branchId, createdAt|date } indexes
+ *             instead of reading every document of the organization
+ *   expensesBy "createdAt" (the script) or "date" (Checks: the day the expense
+ *             is for, as the entry is dated; an expense made before go-live
+ *             never had an entry and stays out)
+ *
+ * Returns { jobs: [{ type, draft }], ruleErrors: [{ type, sourceId, message }], scanned }.
+ * Day closes are not here: they go through the postApprovedCloses sweep.
  */
-export async function repostMissing({ organizationId, from = null, dryRun = false, batchSize = 200 } = {}) {
-    const org = await Organization.findOne({ _id: organizationId }).select("ledger").lean();
-    if (!org?.ledger?.startedAt) throw new Error("The ledger of this organization has not started");
-    if (org.ledger.openingPending) throw new Error("Start is not finished for this organization (openingPending). Finish Start first");
-    const ledger = { startedAt: org.ledger.startedAt, startDate: org.ledger.startDate };
-    const fromDate = from ? localMidnight(from) : null;
-    const since = fromDate && fromDate > ledger.startedAt ? fromDate : ledger.startedAt;
+export async function collectDrafts({
+    organizationId, ledger, since, until = null, salesBy = "id", maxTimeMS = null, branchIds = null, expensesBy = "createdAt",
+} = {}) {
     const O = oid(organizationId);
     const scope = { organizationId: O };
+    const find = async (name, query) => withLimit(query, await limitOf(maxTimeMS, name));
+    /** { $gte: since, $lt: until? } for one date field. */
+    const range = (extra = {}) => ({ $gte: since, ...(until ? { $lt: until } : {}), ...extra });
 
     // ── What exists, and the lookups the rules need ───────────────────────
-    const accounts = await Account.find({ organizationId: O }).select("branchId").lean();
+    const accounts = await find("accounts", Account.find({ organizationId: O }).select("branchId").lean());
     const accountBranch = new Map(accounts.map((a) => [String(a._id), a.branchId ?? null]));
-    const customerBranch = new Map((await Customer.find(scope).select("branchId").lean()).map((c) => [String(c._id), c.branchId]));
+    // Customers are looked up by id, in batches, once the documents that name them are loaded.
+    const customerBranch = new Map();
+    const loadCustomers = async (ids) => {
+        const need = [...new Set(ids.filter(Boolean).map(String))].filter((c) => !customerBranch.has(c));
+        for (let i = 0; i < need.length; i += 1000) {
+            const rows = await find("customers", Customer.find({ ...scope, _id: { $in: need.slice(i, i + 1000) } }).select("branchId").lean());
+            for (const c of rows) customerBranch.set(String(c._id), c.branchId);
+        }
+    };
     // Where the money line sits: the account's branch, or the record's own branch for the drawer.
     const moneyOf = (recordBranchId, accountId) => ({
         moneyAccountId: accountId ?? null,
@@ -113,18 +146,8 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
     });
     const customerOf = (customerId) => (customerId && customerBranch.has(String(customerId)) ? { _id: customerId, branchId: customerBranch.get(String(customerId)) } : null);
 
-    const existing = await JournalEntry.find({ organizationId: O, date: { $gte: ledger.startedAt } })
-        .select("postingKey sourceId lines").lean();
-    const linesByKey = new Map(existing.map((e) => [e.postingKey, e.lines]));
-    const netBySource = new Map(); // only judged for expenses: edits make several entries per source
-    for (const e of existing) {
-        const k = String(e.sourceId);
-        if (!netBySource.has(k)) netBySource.set(k, []);
-        netBySource.get(k).push(...e.lines);
-    }
-
     // ── The drafts, per kind ───────────────────────────────────────────────
-    const jobs = []; // { type, draft, anyEntry: boolean }  anyEntry: judge "missing" by the source, not the key (expenses)
+    const jobs = []; // { type, draft }
     const ruleErrors = [];
     const scanned = {};
     const wrap = (type, sourceId, fn) => {
@@ -137,11 +160,30 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
         }
     };
     const count = (type, n) => { scanned[type] = (scanned[type] ?? 0) + n; };
-    const createdSince = { createdAt: { $gte: since } };
+    const createdSince = { createdAt: range() };
+    const inBranches = branchIds ? { branchId: { $in: branchIds } } : {};
 
     // Sales (recognised by the time the record was created, see the header).
-    const sales = await Sale.find({ ...scope, _id: { $gte: objectIdFrom(since) } }).lean();
+    const saleFilter = salesBy === "createdAt"
+        ? { ...scope, ...inBranches, ...createdSince }
+        : { ...scope, _id: { $gte: objectIdFrom(since), ...(until ? { $lt: objectIdFrom(until) } : {}) } };
+    const sales = await find("sales", Sale.find(saleFilter).lean());
     count("sale", sales.length);
+
+    // Returns.
+    const returns = await find("returns", SaleReturn.find({ ...scope, ...inBranches, ...createdSince }).lean());
+    count("return", returns.length);
+    const needSale = returns.filter((r) => !r.customerId && r.creditApplied > 0).map((r) => r.saleId);
+    const saleCustomer = new Map((needSale.length
+        ? await find("returnSales", Sale.find({ organizationId: O, _id: { $in: needSale } }).select("customerId").lean())
+        : []).map((s) => [String(s._id), s.customerId]));
+
+    // Customer payments (the up-front payment of a credit sale is inside the sale entry).
+    const payments = await find("payments", LedgerEntry.find({ ...scope, ...inBranches, ...createdSince, type: "payment", atSale: { $ne: true } }).lean());
+    count("customer_payment", payments.length);
+
+    await loadCustomers([...sales.map((s) => s.customerId), ...returns.map((r) => r.customerId ?? saleCustomer.get(String(r.saleId))), ...payments.map((e) => e.customerId)]);
+
     for (const s of sales) {
         // The saved balanceDue shrinks when a later return reduces it: the live hook saw the original.
         const original = { ...s, balanceDue: round2(s.totalAmount - s.amountPaid) };
@@ -149,21 +191,11 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
             sale: original, customer: customerOf(s.customerId), ledger, money: moneyOf(s.branchId, s.moneyAccountId),
         }));
     }
-
-    // Returns.
-    const returns = await SaleReturn.find({ ...scope, ...createdSince }).lean();
-    count("return", returns.length);
-    const needSale = returns.filter((r) => !r.customerId && r.creditApplied > 0).map((r) => r.saleId);
-    const saleCustomer = new Map((needSale.length ? await Sale.find({ _id: { $in: needSale } }).select("customerId").lean() : []).map((s) => [String(s._id), s.customerId]));
     for (const r of returns) {
         wrap("return", r._id, () => rules.returnDraft({
             saleReturn: r, customer: customerOf(r.customerId ?? saleCustomer.get(String(r.saleId))), money: moneyOf(r.branchId, r.refundAccountId),
         }));
     }
-
-    // Customer payments (the up-front payment of a credit sale is inside the sale entry).
-    const payments = await LedgerEntry.find({ ...scope, ...createdSince, type: "payment", atSale: { $ne: true } }).lean();
-    count("customer_payment", payments.length);
     for (const e of payments) {
         wrap("customer_payment", e._id, () => rules.customerPaymentDraft({
             entry: e, customer: customerOf(e.customerId), money: moneyOf(e.branchId, e.moneyAccountId),
@@ -171,20 +203,23 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
     }
 
     // Supplier payments (the part paid at stock in has refType StockBatch and is inside the stock-in entry).
-    const supplierPays = await SupplierLedger.find({ ...scope, ...createdSince, type: "payment", refType: { $ne: "StockBatch" } }).lean();
+    const supplierPays = await find("supplierPayments", SupplierLedger.find({ ...scope, ...createdSince, type: "payment", refType: { $ne: "StockBatch" } }).lean());
     count("supplier_payment", supplierPays.length);
     for (const e of supplierPays) {
         wrap("supplier_payment", e._id, () => rules.supplierPaymentDraft({ entry: e, money: moneyOf(e.branchId, e.moneyAccountId) }));
     }
 
     // Stock in (a "purchase" movement points at its batch).
-    const purchases = await StockMovement.find({ ...scope, ...createdSince, type: "purchase" }).select("batchId refId").lean();
+    const purchases = await find("purchases", StockMovement.find({ ...scope, ...createdSince, type: "purchase" }).select("batchId refId").lean());
     const batchIds = [...new Set(purchases.map((m) => String(m.batchId ?? m.refId)))];
-    const batches = batchIds.length ? await StockBatch.find({ ...scope, _id: { $in: batchIds } }).lean() : [];
+    const batches = [];
+    const paidRows = [];
+    for (let i = 0; i < batchIds.length; i += 1000) {
+        const chunk = batchIds.slice(i, i + 1000);
+        batches.push(...await find("batches", StockBatch.find({ ...scope, _id: { $in: chunk } }).lean()));
+        paidRows.push(...await find("batchPayments", SupplierLedger.find({ ...scope, type: "payment", refType: "StockBatch", refId: { $in: chunk } }).select("refId amount").lean()));
+    }
     count("stock_in", batches.length);
-    const paidRows = batchIds.length
-        ? await SupplierLedger.find({ ...scope, type: "payment", refType: "StockBatch", refId: { $in: batchIds } }).select("refId amount").lean()
-        : [];
     const paidOf = new Map(paidRows.map((p) => [String(p.refId), round2(p.amount)]));
     for (const b of batches) {
         const value = round2(b.initialQuantity * b.costPrice);
@@ -196,50 +231,81 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
     }
 
     // Opening balances of customers and suppliers created after go-live.
-    const newCustomers = await Customer.find({ ...scope, ...createdSince, openingBalance: { $gt: 0 } }).lean();
+    const newCustomers = await find("newCustomers", Customer.find({ ...scope, ...createdSince, openingBalance: { $gt: 0 } }).lean());
     count("customer_opening", newCustomers.length);
     for (const c of newCustomers) wrap("customer_opening", c._id, () => rules.customerOpeningDraft({ customer: c }));
-    const newSuppliers = await Supplier.find({ ...scope, ...createdSince, openingBalance: { $gt: 0 } }).lean();
+    const newSuppliers = await find("newSuppliers", Supplier.find({ ...scope, ...createdSince, openingBalance: { $gt: 0 } }).lean());
     count("supplier_opening", newSuppliers.length);
     for (const s of newSuppliers) wrap("supplier_opening", s._id, () => rules.supplierOpeningDraft({ supplier: s }));
 
     // Adjustments (a count's corrections are ONE entry per count, below).
-    const adjustments = await StockAdjustment.find({ ...scope, status: "applied", stockCountId: null, appliedAt: { $gte: since } }).lean();
+    const adjustments = await find("adjustments", StockAdjustment.find({ ...scope, status: "applied", stockCountId: null, appliedAt: range() }).lean());
     count("adjustment", adjustments.length);
     for (const a of adjustments) wrap("adjustment", a._id, () => rules.adjustmentDraft({ adj: a, ledger, userId: a.approvedBy ?? a.createdBy }));
-    const counts = await StockCount.find({ ...scope, status: "approved", approvedAt: { $gte: since } }).lean();
+    const counts = await find("counts", StockCount.find({ ...scope, status: "approved", approvedAt: range() }).lean());
     count("stock_count", counts.length);
     for (const c of counts) {
-        const applied = await StockAdjustment.find({ ...scope, stockCountId: c._id, status: "applied" }).lean();
+        const applied = await find("countAdjustments", StockAdjustment.find({ ...scope, stockCountId: c._id, status: "applied" }).lean());
         wrap("stock_count", c._id, () => rules.stockCountDraft({ count: c, adjustments: applied, ledger, userId: c.approvedBy }));
     }
 
     // Transfers: send, receive, cancel are separate events.
-    const sent = await StockTransfer.find({ ...scope, sentAt: { $gte: since } }).lean();
+    const sent = await find("transfersSent", StockTransfer.find({ ...scope, sentAt: range() }).lean());
     count("transfer_send", sent.length);
     for (const t of sent) wrap("transfer_send", t._id, () => rules.transferSendDraft({ transfer: t, ledger }));
-    const received = await StockTransfer.find({ ...scope, status: "received", receivedAt: { $gte: since } }).lean();
+    const received = await find("transfersReceived", StockTransfer.find({ ...scope, status: "received", receivedAt: range() }).lean());
     count("transfer_receive", received.length);
     for (const t of received) wrap("transfer_receive", t._id, () => rules.transferReceiveDraft({ transfer: t }));
-    const cancelled = await StockTransfer.find({ ...scope, status: "cancelled", cancelledAt: { $gte: since } }).lean();
+    const cancelled = await find("transfersCancelled", StockTransfer.find({ ...scope, status: "cancelled", cancelledAt: range() }).lean());
     count("transfer_cancel", cancelled.length);
     for (const t of cancelled) wrap("transfer_cancel", t._id, () => rules.transferCancelDraft({ transfer: t }));
 
     // Expenses: judged by the SOURCE (an edited one has a different key than version 1).
-    const expenses = await Expense.find({ ...scope, ...createdSince }).lean();
+    const expenseFilter = expensesBy === "date"
+        ? { ...scope, ...inBranches, date: range(), createdAt: { $gte: ledger.startedAt } }
+        : { ...scope, ...createdSince };
+    const expenses = await find("expenses", Expense.find(expenseFilter).lean());
     count("expense", expenses.length);
     for (const x of expenses) wrap("expense", x._id, () => rules.expenseDraft({ expense: x, money: moneyOf(x.branchId, x.moneyAccountId), version: 1 }));
 
     // Salary payouts: each payments[] entry, keyed by its index.
-    const salaryDocs = await SalaryPayment.find({ ...scope, "payments.paidAt": { $gte: since } }).lean();
+    const salaryDocs = await find("salary", SalaryPayment.find({ ...scope, "payments.paidAt": range() }).lean());
     for (const doc of salaryDocs) {
         (doc.payments ?? []).forEach((p, index) => {
-            if (p.legacy || !(new Date(p.paidAt) >= since)) return;
+            const paidAt = new Date(p.paidAt);
+            if (p.legacy || !(paidAt >= since) || (until && !(paidAt < until))) return;
             count("salary", 1);
             const branchId = p.branchId ?? doc.branchId;
             wrap("salary", doc._id, () => rules.salaryDraft({ doc, index, money: moneyOf(branchId, p.moneyAccountId) }));
         });
     }
+    return { jobs, ruleErrors, scanned };
+}
+
+/**
+ * Options: organizationId; from "YYYY-MM-DD" (Karachi, default = go-live);
+ * dryRun; batchSize (200). Returns the report described in the header.
+ */
+export async function repostMissing({ organizationId, from = null, dryRun = false, batchSize = 200 } = {}) {
+    const org = await Organization.findOne({ _id: organizationId }).select("ledger").lean();
+    if (!org?.ledger?.startedAt) throw new Error("The ledger of this organization has not started");
+    if (org.ledger.openingPending) throw new Error("Start is not finished for this organization (openingPending). Finish Start first");
+    const ledger = { startedAt: org.ledger.startedAt, startDate: org.ledger.startDate };
+    const fromDate = from ? localMidnight(from) : null;
+    const since = fromDate && fromDate > ledger.startedAt ? fromDate : ledger.startedAt;
+    const O = oid(organizationId);
+
+    const existing = await JournalEntry.find({ organizationId: O, date: { $gte: ledger.startedAt } })
+        .select("postingKey sourceId lines").lean();
+    const linesByKey = new Map(existing.map((e) => [e.postingKey, e.lines]));
+    const netBySource = new Map(); // only judged for expenses: edits make several entries per source
+    for (const e of existing) {
+        const k = String(e.sourceId);
+        if (!netBySource.has(k)) netBySource.set(k, []);
+        netBySource.get(k).push(...e.lines);
+    }
+
+    const { jobs, ruleErrors, scanned } = await collectDrafts({ organizationId, ledger, since, salesBy: "id" });
 
     // ── Build, then sort into missing / present / drift ────────────────────
     const missing = [];

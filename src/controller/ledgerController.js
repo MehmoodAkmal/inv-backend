@@ -80,9 +80,9 @@ export const getProfitLoss = report("Profit and loss", (req) => profitLoss({
     organizationId: req.user.organizationId, query: req.query,
 }));
 
-// GET /ledger/checks?section=books|drawer|period|sources
+// GET /ledger/checks?section=books|drawer|period|sources[&period=&date=&startDate=&endDate=]
 export const getChecks = report("Ledger checks", (req) => runChecksSection({
-    organizationId: req.user.organizationId, section: req.query.section,
+    organizationId: req.user.organizationId, section: req.query.section, query: req.query,
 }));
 
 // GET /ledger/accounts

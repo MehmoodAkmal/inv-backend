@@ -39,7 +39,7 @@ const str = (value, field) => {
 };
 
 /** PeriodError -> 400 VALIDATION_ERROR with the offending query field. */
-function resolve(query) {
+export function resolveQueryPeriod(query) {
     try {
         return resolvePeriod({
             period: str(query.period, "period"),
@@ -62,7 +62,7 @@ function resolve(query) {
 const pct = (part, whole) => (whole ? Math.round((part / whole) * 10000) / 100 : 0);
 
 /** Raw figures (integer paisa) of one bucket and one view. */
-function rawFigures({ rows, key, part, accounts }) {
+export function rawFigures({ rows, key, part, accounts }) {
     const inView = (r) => part === "all" || (part === "head" ? r.branchId === null : r.branchId === part);
     const net = new Map(); // accountId -> debit - credit
     for (const r of rows) {
@@ -90,7 +90,7 @@ function rawFigures({ rows, key, part, accounts }) {
     return f;
 }
 
-const sumMap = (m) => [...m.values()].reduce((s, v) => s + v, 0);
+export const sumMap = (m) => [...m.values()].reduce((s, v) => s + v, 0);
 
 /** Turns raw paisa figures into the response shape; `other` is the raw figures of the sibling bucket (so both list the same accounts). */
 function figuresOut(raw, other, accounts) {
@@ -129,7 +129,7 @@ function figuresOut(raw, other, accounts) {
 }
 
 export async function profitLoss({ organizationId, query = {} }) {
-    const period = resolve(query);
+    const period = resolveQueryPeriod(query);
     const compareRaw = str(query.compare, "compare") ?? "previous";
     if (!COMPARE_VALUES.includes(compareRaw)) throw badRequest(`compare must be one of: ${COMPARE_VALUES.join(", ")}`, "compare");
     const { branch, branchId } = await resolveBranchParam(organizationId, query.branch);

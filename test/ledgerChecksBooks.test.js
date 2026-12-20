@@ -105,14 +105,14 @@ describe("books section on a clean business", () => {
         assert.equal((await section(ctx, "books")).status, "ok");
     });
 
-    test("period and sources are skipped: not_available_yet", async () => {
-        const { ctx } = await busyBusiness({ withClose: false });
+    test("period and sources are real sections now (step 3d, see ledgerChecksPeriod and ledgerChecksSources)", async () => {
+        const { ctx } = await busyBusiness({ withClose: false }); // went live 3 hours ago
         for (const name of ["period", "sources"]) {
             const out = await section(ctx, name);
             assert.equal(out.section, name);
-            assert.equal(out.status, "skipped");
-            assert.equal(out.reason, "not_available_yet");
-            assert.deepEqual(out.checks, []);
+            assert.notEqual(out.reason, "not_available_yet");
+            assert.ok(out.checks.length >= 3);
+            assert.ok(out.window && out.window.from);
         }
     });
 });
