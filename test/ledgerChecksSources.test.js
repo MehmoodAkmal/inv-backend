@@ -16,6 +16,7 @@ import Account from "../src/Schemas/account.js";
 import Expense from "../src/Schemas/expense.js";
 import JournalEntry from "../src/Schemas/journalEntry.js";
 import LedgerEntry from "../src/Schemas/ledgerEntry.js";
+import MoneyMovement from "../src/Schemas/moneyMovement.js";
 import Organization from "../src/Schemas/organization.js";
 import Sale from "../src/Schemas/sale.js";
 import SaleReturn from "../src/Schemas/saleReturn.js";
@@ -199,7 +200,7 @@ describe("sources section catches a deliberately broken ledger", () => {
         assert.equal(B1.name, "Main Branch");
     });
 
-    test("an adjustment and a stock count are looked up in their own collections; money_move is skipped", async () => {
+    test("an adjustment, a stock count and a money move are looked up in their own collections", async () => {
         const { ctx, B1 } = await live();
         const o = ctx.org._id;
         const cash = await acct(o, `drawer:${id(B1)}`);
@@ -211,8 +212,15 @@ describe("sources section catches a deliberately broken ledger", () => {
         await rawEntry(o, `count:${c}`, c, "adjustment", lines);
         await rawEntry(o, `mm:${mm}`, mm, "money_move", lines);
         const out = byKey(await get(ctx)).orphanEntries;
-        assert.deepEqual(out.items.map((i) => i.postingKey).sort(), [`adj:${a}`, `count:${c}`].sort());
-        assert.equal(out.orphans, 2, "money_move waits for Phase 5");
+        assert.deepEqual(out.items.map((i) => i.postingKey).sort(), [`adj:${a}`, `count:${c}`, `mm:${mm}`].sort());
+        assert.equal(out.orphans, 3, "a money_move entry without its MoneyMovement document is an orphan");
+        // With its document it is settled.
+        await MoneyMovement.collection.insertOne({
+            _id: mm, organizationId: o, kind: "capital", amount: 1, day: localDateString(new Date()), date: new Date(),
+            toAccountId: cash._id, toBranchId: B1._id, idempotencyKey: "k", fingerprint: "f", status: "active", createdBy: ctx.admin._id, createdAt: new Date(),
+        });
+        const after = byKey(await get(ctx)).orphanEntries;
+        assert.deepEqual(after.items.map((i) => i.postingKey).sort(), [`adj:${a}`, `count:${c}`].sort());
     });
 
     test("more than 50 orphans: the total is exact, the list holds the first 50", async () => {

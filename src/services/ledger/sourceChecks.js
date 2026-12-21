@@ -5,6 +5,7 @@ import DayClose from "../../Schemas/dayClose.js";
 import Expense from "../../Schemas/expense.js";
 import JournalEntry from "../../Schemas/journalEntry.js";
 import LedgerEntry from "../../Schemas/ledgerEntry.js";
+import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
 import SaleReturn from "../../Schemas/saleReturn.js";
@@ -186,7 +187,8 @@ function modelOf(entry) {
         case "salary": return SalaryPayment;
         case "day_close": return DayClose;
         case "opening": return Organization;
-        default: return null; // money_move: Phase 5
+        case "money_move": return MoneyMovement;
+        default: return null;
     }
 }
 

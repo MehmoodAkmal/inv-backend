@@ -2,6 +2,8 @@ import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js"
 import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { startLedgerSchema } from "../validation/ledger.js";
+import { createMoveSchema, listMovesSchema, reverseMoveSchema } from "../validation/moneyMove.js";
+import * as moves from "../services/ledger/moneyMoveService.js";
 import * as opening from "../services/ledger/openingService.js";
 import { balanceSheet } from "../services/ledger/balanceSheet.js";
 import { profitLoss } from "../services/ledger/profitLoss.js";
@@ -98,3 +100,64 @@ export const getAccountLines = report("Account ledger", (req) => reports.account
 export const getEntry = report("Journal entry", (req) => reports.entryDetail({
     organizationId: req.user.organizationId, entryId: req.params.id,
 }));
+
+// ── Owner money moves (Phase 5a) ───────────────────────────────────────────
+
+// POST /ledger/moves { kind, day, amount, fromAccountId?, toAccountId?, note? } + Idempotency-Key (required) — owner
+export const createMove = async (req, res) => {
+    try {
+        const { error, value } = validateInput(createMoveSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const idempotencyKey = getIdempotencyKey(req);
+        if (!idempotencyKey) {
+            throw new AppError(400, "An Idempotency-Key header is required to record a money move",
+                { code: "VALIDATION_ERROR", field: "idempotencyKey" });
+        }
+        const { move, replayed } = await moves.createMove({
+            organizationId: req.user.organizationId, userId: req.user.id, input: value, idempotencyKey,
+        });
+        return res.status(replayed ? 200 : 201).json({
+            success: true,
+            message: replayed ? "This money move was already recorded" : "Money move recorded",
+            data: { ...move, replayed },
+        });
+    } catch (err) {
+        return sendError(res, err, "createMove");
+    }
+};
+
+// POST /ledger/moves/:id/reverse { reason } — owner
+export const reverseMove = async (req, res) => {
+    try {
+        const { error, value } = validateInput(reverseMoveSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const data = await moves.reverseMove({
+            organizationId: req.user.organizationId, userId: req.user.id, id: req.params.id, reason: value.reason,
+        });
+        return res.status(200).json({ success: true, message: "Money move reversed", data });
+    } catch (err) {
+        return sendError(res, err, "reverseMove");
+    }
+};
+
+// GET /ledger/moves?from&to&kind&accountId&status&page&limit — owner
+export const listMoves = async (req, res) => {
+    try {
+        const { error, value } = validateInput(listMovesSchema, req.query ?? {});
+        if (error) return failValidation(res, error);
+        const data = await moves.listMoves({ organizationId: req.user.organizationId, ...value });
+        return res.status(200).json({ success: true, message: "Money moves fetched", data });
+    } catch (err) {
+        return sendError(res, err, "listMoves");
+    }
+};
+
+// GET /ledger/moves/:id — owner
+export const getMove = async (req, res) => {
+    try {
+        const data = await moves.getMove({ organizationId: req.user.organizationId, id: req.params.id });
+        return res.status(200).json({ success: true, message: "Money move fetched", data });
+    } catch (err) {
+        return sendError(res, err, "getMove");
+    }
+};

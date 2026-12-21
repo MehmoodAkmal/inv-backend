@@ -1,5 +1,5 @@
 import express from "express";
-import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getChecks, getAccounts, getAccountLines, getEntry } from "../controller/ledgerController.js";
+import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getChecks, getAccounts, getAccountLines, getEntry, createMove, reverseMove, listMoves, getMove } from "../controller/ledgerController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -39,5 +39,22 @@ ledgerRouter.get("/ledger/checks", ...owner, getChecks);
 ledgerRouter.get("/ledger/accounts", ...owner, getAccounts);
 ledgerRouter.get("/ledger/accounts/:id/lines", ...owner, getAccountLines);
 ledgerRouter.get("/ledger/entries/:id", ...owner, getEntry);
+
+// Owner money moves (Phase 5a): capital introduced, drawings, transfers between money accounts. Owner only.
+// Amounts are RUPEES (whole paisa). `day` is the Karachi day YYYY-MM-DD. Date problems are keyed `day` in errors.
+// POST /ledger/moves  { kind: capital|drawings|transfer, day, amount, fromAccountId?, toAccountId?, note? }  + Idempotency-Key (required)
+//   capital: toAccountId only; drawings: fromAccountId only; transfer: both, different. Unknown keys are rejected.
+//   201 data = move + replayed:false; 200 on a replay of the same key and body (replayed:true).
+//   move = { _id, kind, day, date, amount, from, to, note, status, createdBy{id,name}, createdAt, reversedAt, reversedBy, reversalReason, entryId, reversalEntryId }
+//   from/to = { accountId, name, moneyKind, isDrawer, branchId, branchName } | null
+//   400 VALIDATION_ERROR (errors{field}), 400 BUSINESS_RULE (errors.fromAccountId|toAccountId),
+//   409 LEDGER_NOT_STARTED | LEDGER_OPENING_PENDING | LEDGER_PAUSED | DAY_CLOSED (canOverride false) | IDEMPOTENCY_KEY_REUSED, 500 LEDGER_MOVE_FAILED
+// POST /ledger/moves/:id/reverse  { reason }   200 data = the move (status reversed). 404, 409 MOVE_REVERSED | DAY_CLOSED | ledger gates | LEDGER_ENTRY_MISSING
+// GET  /ledger/moves?from&to&kind&accountId&status&page&limit   data { items, page, limit, total, pages } (newest day first, limit max 100)
+// GET  /ledger/moves/:id   data = the move (404 when not found)
+ledgerRouter.post("/ledger/moves", ...owner, createMove);
+ledgerRouter.get("/ledger/moves", ...owner, listMoves);
+ledgerRouter.post("/ledger/moves/:id/reverse", ...owner, reverseMove);
+ledgerRouter.get("/ledger/moves/:id", ...owner, getMove);
 
 export default ledgerRouter;

@@ -59,6 +59,14 @@
  *       JournalEntry { organizationId, reversalOf } unique,
  *                    partial { reversalOf: { $exists: true } }
  *     (Organization.ledger is a new optional field and needs no index.)
+ *   - Money movements (General ledger Phase 5a, Dec 2026): new MoneyMovement
+ *     collection, MoneyMovement is new to this list. Four new indexes,
+ *     nothing dropped:
+ *       MoneyMovement { organizationId, idempotencyKey } unique
+ *       MoneyMovement { organizationId, day: -1, _id: -1 }
+ *       MoneyMovement { organizationId, fromBranchId, day }
+ *       MoneyMovement { organizationId, toBranchId, day }
+ *     No backfill. Run --dry-run first; it should list only these.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

@@ -529,6 +529,57 @@ export function dayCloseDraft({ close, drawerBalance, handedTo = null }) {
 const paisaOf = (v) => Math.round(round2(v) * 100);
 
 /**
+ * Phase 5: owner money moves (MoneyMovement). Money lines always name the
+ * stored account ({ moneyAccountId }, drawers too) in the account's own
+ * branch partition; Owner capital and Drawings are Head office. The
+ * ho_account lines are added by postingService, as for every other draft.
+ *   capital   Dr money(to)           / Cr owner_capital
+ *   drawings  Dr drawings            / Cr money(from)
+ *   transfer  Dr money(to)           / Cr money(from)
+ */
+const MOVE_LABEL = { capital: "Capital introduced", drawings: "Owner drawings", transfer: "Money transfer" };
+
+export function moneyMoveDraft({ move, userId }) {
+    const amount = round2(move.amount);
+    if (!(amount > 0)) throw new LedgerRuleError("a money move needs an amount above zero");
+    const kind = move.kind;
+    let lines;
+    if (kind === "capital") {
+        need(move.toAccountId, "to account");
+        lines = [
+            line({ moneyAccountId: move.toAccountId }, move.toBranchId, amount, 0),
+            line("owner_capital", null, 0, amount),
+        ];
+    } else if (kind === "drawings") {
+        need(move.fromAccountId, "from account");
+        lines = [
+            line("drawings", null, amount, 0),
+            line({ moneyAccountId: move.fromAccountId }, move.fromBranchId, 0, amount),
+        ];
+    } else if (kind === "transfer") {
+        need(move.fromAccountId, "from account");
+        need(move.toAccountId, "to account");
+        if (String(move.fromAccountId) === String(move.toAccountId)) throw new LedgerRuleError("a transfer needs two different accounts");
+        lines = [
+            line({ moneyAccountId: move.toAccountId }, move.toBranchId, amount, 0),
+            line({ moneyAccountId: move.fromAccountId }, move.fromBranchId, 0, amount),
+        ];
+    } else {
+        throw new LedgerRuleError(`unknown money move kind ${kind}`);
+    }
+    const note = move.note ? `: ${move.note}` : "";
+    return {
+        date: move.date,
+        sourceType: "money_move",
+        sourceId: move._id,
+        postingKey: `move:${move._id}`,
+        memo: `${MOVE_LABEL[kind]}${note}`,
+        createdBy: userId ?? move.createdBy,
+        lines,
+    };
+}
+
+/**
  * Go-live opening entry (key "opening"). Pure.
  *   debitBalances  [{ account, branchId, amount }] amounts are debit-positive
  *                  (a negative amount is a credit): Inventory, Stock in

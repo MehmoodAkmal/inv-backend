@@ -4,6 +4,7 @@ import Customer from "../../Schemas/customer.js";
 import Expense from "../../Schemas/expense.js";
 import JournalEntry from "../../Schemas/journalEntry.js";
 import LedgerEntry from "../../Schemas/ledgerEntry.js";
+import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
 import SaleReturn from "../../Schemas/saleReturn.js";
@@ -16,7 +17,7 @@ import StockTransfer from "../../Schemas/stockTransfer.js";
 import Supplier from "../../Schemas/supplier.js";
 import SupplierLedger from "../../Schemas/supplierLedger.js";
 import DayClose from "../../Schemas/dayClose.js";
-import { localMidnight } from "../../utils/period.js";
+import { localDateString, localMidnight } from "../../utils/period.js";
 import { round2 } from "../../utils/transaction.js";
 import { postApprovedCloses } from "./dayCloseHooks.js";
 import { LedgerRuleError } from "./errors.js";
@@ -279,6 +280,14 @@ export async function collectDrafts({
             wrap("salary", doc._id, () => rules.salaryDraft({ doc, index, money: moneyOf(branchId, p.moneyAccountId) }));
         });
     }
+    // Owner money moves (capital, drawings, transfers), by the Karachi day they are for.
+    // Reversed moves are included: the original entry keeps its key, so nothing is missing or drifted.
+    const moves = await find("moneyMoves", MoneyMovement.find({
+        ...scope, day: { $gte: localDateString(since), ...(until ? { $lt: localDateString(until) } : {}) },
+    }).lean());
+    count("money_move", moves.length);
+    for (const m of moves) wrap("money_move", m._id, () => rules.moneyMoveDraft({ move: m }));
+
     return { jobs, ruleErrors, scanned };
 }
 

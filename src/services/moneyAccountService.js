@@ -291,6 +291,23 @@ export async function resolveMoneyAccount({
 }
 
 /**
+ * An account an owner money move (capital, drawings, transfer) may use:
+ * an active money account of this organization, at ANY branch or Head
+ * office, drawers included. Returns { accountId, branchId (null = Head
+ * office), isDrawer, name }. 400 BUSINESS_RULE on errors[field] otherwise.
+ * Pass `session` inside a transaction.
+ */
+export async function resolveMoveAccount({ organizationId, accountId, field, session = null }) {
+    const bad = (message) => new AppError(400, message, { code: "BUSINESS_RULE", field });
+    if (!/^[a-f0-9]{24}$/i.test(String(accountId ?? ""))) throw bad("Money account not found");
+    const account = await Account.findOne({ _id: accountId, organizationId, isMoney: true })
+        .select("branchId isActive systemKey name").session(session).lean();
+    if (!account) throw bad("Money account not found");
+    if (account.isActive === false) throw bad("This money account is turned off");
+    return { accountId: account._id, branchId: account.branchId ?? null, isDrawer: isDrawerKey(account.systemKey), name: account.name };
+}
+
+/**
  * Check the account the closing cash is handed to (day close, General ledger 2c).
  * Valid: an active money account of this organization at Head office
  * (branchId null) or at THIS branch, and never a cash drawer. "Cash with
