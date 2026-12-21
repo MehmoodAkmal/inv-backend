@@ -19,10 +19,12 @@ const ledgerEntrySchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["sale", "payment", "return"],
+        enum: ["sale", "payment", "return", "writeoff", "writeoff_reversal"],
         // "sale"    — customer received goods on credit; their balance increases
         // "payment" — customer paid some or all of what they owe; balance decreases
         // "return"  — customer returned goods from a credit sale; balance decreases
+        // "writeoff" — owner gave up the debt (CustomerWriteOff); balance decreases, no cash
+        // "writeoff_reversal" — that write-off was reversed; balance increases
     },
     amount: {
         type: Number,
@@ -62,6 +64,12 @@ const ledgerEntrySchema = new mongoose.Schema({
         ref: "SaleReturn",
         default: null,
         // Set when type is "return".
+    },
+    referenceWriteOffId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "CustomerWriteOff",
+        default: undefined,
+        // Set when type is "writeoff" or "writeoff_reversal".
     },
     clientRequestId: {
         type: String,

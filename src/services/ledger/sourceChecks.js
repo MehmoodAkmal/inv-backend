@@ -6,6 +6,7 @@ import Expense from "../../Schemas/expense.js";
 import JournalEntry from "../../Schemas/journalEntry.js";
 import LedgerEntry from "../../Schemas/ledgerEntry.js";
 import ManualJournal from "../../Schemas/manualJournal.js";
+import CustomerWriteOff from "../../Schemas/customerWriteOff.js";
 import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
@@ -190,6 +191,7 @@ function modelOf(entry) {
         case "day_close": return DayClose;
         case "opening": return Organization;
         case "money_move": return MoneyMovement;
+        case "customer_writeoff": return CustomerWriteOff;
         case "manual_journal": return ManualJournal;
         default: return null;
     }

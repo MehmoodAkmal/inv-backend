@@ -55,6 +55,7 @@ export function controlledMessage(account) {
     if (key === "ho_account") return `${name} is filled in by the books automatically so every branch balances. Do not enter it by hand.`;
     if (key === "stock_differences") return `${name} is set by Stock corrections and Stock counts, not by hand.`;
     if (key === "cash_short_over") return `${name} is set by Day close, not by hand.`;
+    if (key === "bad_debts") return `${name} is set by Write off on the Customers page, not by hand.`;
     if (key.startsWith("expense:")) return `${name} is an expense account. Record the expense on the Expenses page (or Salary).`;
     if (["sales", "discounts_given", "sales_returns", "cogs"].includes(key)) return `${name} is changed by sales and returns, not by hand. Use the Counter or the Sales page.`;
     return `${name} is changed by sales, stock, customer, supplier or day-close records, not by hand. Use the matching screen.`;

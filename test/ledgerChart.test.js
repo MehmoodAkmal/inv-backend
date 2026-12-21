@@ -28,7 +28,8 @@ describe("PRESET_CHART", () => {
         for (const row of PRESET_CHART) {
             assert.ok(row.name && row.nameUr, row.systemKey);
         }
-        assert.equal(PRESET_CHART.length, 29);
+        assert.equal(PRESET_CHART.length, 30);
+        assert.ok(PRESET_CHART.some((r) => r.systemKey === "bad_debts" && r.code === "6400" && r.type === "expense" && r.group === "expense"));
         for (const key of ["fixed_assets", "accrued_expenses", "loans_payable", "other_income", "bank_charges", "depreciation", "adjustments_expense"]) {
             assert.ok(PRESET_CHART.some((r) => r.systemKey === key), key);
         }

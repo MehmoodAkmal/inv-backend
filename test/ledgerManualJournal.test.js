@@ -798,7 +798,7 @@ describe("reports and Checks with manual entries", () => {
         assert.equal(tb.totals?.debit ?? tb.debit, tb.totals?.credit ?? tb.credit);
     });
 
-    test("the bridge has seven parts, manualJournal = manual income minus manual expense, and it sums exactly", async () => {
+    test("the bridge has eight parts, manualJournal = manual income minus manual expense, and it sums exactly", async () => {
         const biz = await live();
         await manualMix(biz);
         const out = await checks(biz.ctx, "period");
@@ -806,13 +806,13 @@ describe("reports and Checks with manual entries", () => {
         assert.equal(k.plRecon.status, "ok", k.plRecon.problems.join("; "));
         assert.equal(k.salesDocs.status, "ok");
         const plOld = k.plOld;
-        assert.deepEqual(plOld.bridge.map((b) => b.code), ["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "unexplained"]);
+        assert.deepEqual(plOld.bridge.map((b) => b.code), ["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "badDebts", "unexplained"]);
         const part = (code) => plOld.bridge.find((b) => b.code === code).amount;
         // Income 80.50; expenses 150.25 + 40 + 7.75 = 198.
         assert.equal(part("manualJournal"), 80.5 - 198);
         assert.equal(part("unexplained"), 0);
         assert.equal(plOld.status, "ok");
-        assert.equal(plOld.bridge.reduce((s, b) => s + paisa(b.amount), 0), paisa(plOld.books) - paisa(plOld.documents), "the seven parts add up exactly");
+        assert.equal(plOld.bridge.reduce((s, b) => s + paisa(b.amount), 0), paisa(plOld.books) - paisa(plOld.documents), "the eight parts add up exactly");
         // plRecon has no component of the manual accounts.
         assert.ok(!k.plRecon.rows.some((r) => MANUAL_PL_KEYS.includes(r.branchName)));
     });

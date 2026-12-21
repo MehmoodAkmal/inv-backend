@@ -8,6 +8,7 @@ import ManualJournal from "../../Schemas/manualJournal.js";
 import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
+import CustomerWriteOff from "../../Schemas/customerWriteOff.js";
 import SaleReturn from "../../Schemas/saleReturn.js";
 import SalaryPayment from "../../Schemas/salaryPayment.js";
 import StockAdjustment from "../../Schemas/stockAdjustment.js";
@@ -288,6 +289,10 @@ export async function collectDrafts({
     }).lean());
     count("money_move", moves.length);
     for (const m of moves) wrap("money_move", m._id, () => rules.moneyMoveDraft({ move: m }));
+    // Customer write-offs (bad debt): reversed ones included, the original keeps its key. Branch is a snapshot, so no customer load.
+    const writeOffs = await find("writeOffs", CustomerWriteOff.find({ ...scope, ...createdSince }).lean());
+    count("customer_writeoff", writeOffs.length);
+    for (const w of writeOffs) wrap("customer_writeoff", w._id, () => rules.customerWriteOffDraft({ writeOff: w }));
     // Owner manual journals, the same way (reversed ones included: the original keeps its key).
     const journals = await find("manualJournals", ManualJournal.find({
         ...scope, day: { $gte: localDateString(since), ...(until ? { $lt: localDateString(until) } : {}) },

@@ -54,6 +54,8 @@ export const PRESET_CHART = Object.freeze([
     base("6100", "expense:salary", "Salaries", "تنخواہیں", "expense", "expense"),
     base("6250", "depreciation", "Depreciation", "فرسودگی", "expense", "expense"),
     base("6300", "bank_charges", "Bank charges", "بینک چارجز", "expense", "expense"),
+    // Set by the customer write-off (plans/customer-write-off.md); not an expense category, not manual.
+    base("6400", "bad_debts", "Bad debts", "ڈوبا ہوا ادھار (بیڈ ڈیبٹ)", "expense", "expense"),
     base("6390", "adjustments_expense", "Other adjustments", "دیگر ایڈجسٹمنٹ", "expense", "expense"),
     ...Object.entries(EXPENSE_ROWS).map(([category, [code, name, nameUr]]) => (
         base(code, expenseAccountKey(category), name, nameUr, "expense", "expense")
@@ -187,4 +189,31 @@ export async function ensureManualAccounts(organizationId, session = null) {
     // Only committed ids are cached: with a session the caller's transaction may still roll back.
     if (created && !session) chartCache.clear();
     return out;
+}
+
+/**
+ * One preset account (for example "bad_debts") created when missing, for
+ * organizations whose chart predates it. NOT in a session: call it before the
+ * transaction, so the posting transaction never has to upsert. Race-safe: the
+ * upsert is $setOnInsert only; the loser of a race on the unique
+ * { organizationId, systemKey } index (E11000) reads the winner's row.
+ * Returns the account _id.
+ */
+export async function ensureAccount(organizationId, systemKey) {
+    const known = await systemAccounts(organizationId);
+    if (known.has(systemKey)) return known.get(systemKey);
+    const fresh = (await loadKeys(organizationId)).get(systemKey);
+    if (fresh) return fresh;
+    const row = PRESET_BY_KEY.get(systemKey);
+    if (!row) throw new LedgerRuleError(`unknown ledger account "${systemKey}"`);
+    let doc;
+    try {
+        doc = await upsertPreset(organizationId, row, null);
+    } catch (err) {
+        if (err?.code !== 11000) throw err;
+        doc = await Account.findOne({ organizationId, systemKey }).select("_id").lean();
+        if (!doc) throw err;
+    }
+    chartCache.clear();
+    return doc._id;
 }

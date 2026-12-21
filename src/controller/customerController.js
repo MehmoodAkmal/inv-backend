@@ -103,7 +103,8 @@ export const getCustomers = async (req, res) => {
         // Attach last transaction date for each customer on current page
         const customerIds = customers.map((c) => c._id);
         const latestEntries = await LedgerEntry.aggregate([
-            { $match: { customerId: { $in: customerIds } } },
+            // A write-off (or its reversal) is not customer activity.
+            { $match: { customerId: { $in: customerIds }, type: { $nin: ["writeoff", "writeoff_reversal"] } } },
             { $sort: { createdAt: -1 } },
             { $group: { _id: "$customerId", lastDate: { $first: "$createdAt" } } },
         ]);

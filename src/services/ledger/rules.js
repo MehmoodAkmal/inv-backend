@@ -580,6 +580,31 @@ export function moneyMoveDraft({ move, userId }) {
 }
 
 /**
+ * Customer write-off (bad debt; plans/customer-write-off.md section 2.2). Pure.
+ * Dr Bad debts / Cr Customer dues, BOTH on the branch snapshot stored on the
+ * write-off (the customer's home branch then), so one partition and no Head
+ * office lines. Uses the snapshot, never the live customer, so repost is exact.
+ */
+export function customerWriteOffDraft({ writeOff, userId }) {
+    const amount = round2(writeOff.amount);
+    if (!(amount > 0)) throw new LedgerRuleError("a write-off needs an amount above zero");
+    const branchId = need(writeOff.branchId, "branch");
+    return {
+        date: writeOff.createdAt,
+        sourceType: "customer_writeoff",
+        sourceId: writeOff._id,
+        postingKey: `wo:${writeOff._id}`,
+        memo: `Bad debt: ${writeOff.customerName ?? "customer"}`.slice(0, 200),
+        sourceCreatedAt: writeOff.createdAt,
+        createdBy: userId ?? writeOff.createdBy,
+        lines: [
+            line("bad_debts", branchId, amount, 0),
+            line("ar", branchId, 0, amount),
+        ],
+    };
+}
+
+/**
  * Owner manual journal (plans/general-ledger-phase6.md section 1.4). Pure.
  * `journal` is the saved ManualJournal; its lines are what the owner typed,
  * with the branch already decided by the service (a money account's own

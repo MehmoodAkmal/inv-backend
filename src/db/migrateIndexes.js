@@ -75,6 +75,15 @@
  *     (the new manual_journal sourceType and the fixed_assets / accruals
  *      account groups are enum-only and need no index or backfill.)
  *     No backfill. Run --dry-run first; it should list only these.
+ *   - Customer write-off (Dec 2026): new CustomerWriteOff collection,
+ *     CustomerWriteOff is new to this list. Three new indexes, nothing dropped:
+ *       CustomerWriteOff { organizationId, idempotencyKey } unique
+ *       CustomerWriteOff { organizationId, customerId, _id: -1 }
+ *       CustomerWriteOff { organizationId, createdAt: -1, _id: -1 }
+ *     (the new LedgerEntry types writeoff / writeoff_reversal, the
+ *      referenceWriteOffId field and the customer_writeoff sourceType are
+ *      enum/field-only and need no index or backfill.)
+ *     No backfill. Run --dry-run first; it should list only these.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

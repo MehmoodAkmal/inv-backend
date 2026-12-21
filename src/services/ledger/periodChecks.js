@@ -5,6 +5,7 @@ import Sale from "../../Schemas/sale.js";
 import SaleReturn from "../../Schemas/saleReturn.js";
 import SalaryPayment from "../../Schemas/salaryPayment.js";
 import Expense from "../../Schemas/expense.js";
+import CustomerWriteOff from "../../Schemas/customerWriteOff.js";
 import { addDays, localMidnight, rangeOf, resolvePeriod, todayLocal } from "../../utils/period.js";
 import { liveTotalsByBranch, loadPeriodTotals, sumTotals } from "../reportCore.js";
 import { buildCheck } from "./consistency.js";
@@ -257,6 +258,13 @@ async function plRecon(ctx) {
         { $group: { _id: { $ifNull: ["$payments.branchId", "$branchId"] }, amount: { $sum: "$payments.amount" } } },
     ]).option({ maxTimeMS: await ctx.query("plRecon.salary") });
     for (const s of salary) add("expense:salary", bkey(s._id), p100(s.amount));
+    // Bad debts: ACTIVE write-offs of the window made after go-live. A reversed one nets 0 in the books
+    // (its reversal has the original date), so it stays out of the documents too.
+    const writeOffs = await CustomerWriteOff.aggregate([
+        { $match: { organizationId: O, status: "active", createdAt: { $gte: new Date(Math.max(w.from.getTime(), ctx.ledger.startedAt.getTime())), $lt: w.to } } },
+        { $group: { _id: "$branchId", amount: { $sum: "$amount" } } },
+    ]).option({ maxTimeMS: await ctx.query("plRecon.writeOffs") });
+    for (const x of writeOffs) add("bad_debts", bkey(x._id), p100(x.amount));
 
     const problems = [];
     const byComp = new Map(); // component -> { books, documents }
@@ -286,8 +294,9 @@ async function plRecon(ctx) {
 
 // ── plOld (the bridge) ────────────────────────────────────────────────────
 
-// Seven parts; manualJournal (Phase 6b) sits before unexplained, which stays last.
-export const BRIDGE_CODES = Object.freeze(["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "unexplained"]);
+// Eight parts; manualJournal (Phase 6b) and badDebts (customer write-off) sit before unexplained, which stays last.
+// Additive shape: the first six codes keep their order; badDebts is the new 7th row of the list.
+export const BRIDGE_CODES = Object.freeze(["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "badDebts", "unexplained"]);
 
 /** The ledger's figures of one view (paisa). */
 function ledgerFigures(rows, accounts, part) {
@@ -303,9 +312,11 @@ function ledgerFigures(rows, accounts, part) {
     const isManual = (a) => MANUAL_PL_KEYS.includes(a?.systemKey);
     const manualExp = sumBy(f.expenses, isManual);
     const manualInc = sumBy(f.otherIncome, isManual);
+    // Bad debts (write-offs) are not in the Reports page: their own bridge part, so `unexplained` stays 0.
+    const badDebts = sumBy(f.expenses, (a) => a?.systemKey === "bad_debts");
     const netSales = f.sales - f.discounts - f.salesReturns;
     return {
-        netSales, cogs: f.cogs, expenses: rawExpenses - manualExp, salaries, stockDiff, cashShort, other: rawOther - manualInc,
+        netSales, cogs: f.cogs, expenses: rawExpenses - manualExp - badDebts, badDebts, salaries, stockDiff, cashShort, other: rawOther - manualInc,
         manualExp, manualInc,
         net: netSales + rawOther - f.cogs - rawExpenses - salaries - stockDiff - cashShort,
     };
@@ -347,6 +358,7 @@ async function plOld(ctx) {
         { code: "cogsRounding", amount: -(L.cogs - V.cogs) },
         { code: "frozenMonths", amount: V.net - R.net },
         { code: "manualJournal", amount: L.manualInc - L.manualExp },
+        { code: "badDebts", amount: -L.badDebts },
         { code: "unexplained", amount: (L.netSales - V.netSales) - (L.expenses - V.expenses) + L.other },
     ];
     const unexplained = bridge.find((b) => b.code === "unexplained").amount;
