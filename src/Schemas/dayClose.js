@@ -6,6 +6,7 @@ import mongoose from "mongoose";
  *
  * expectedCash = breakdown.cashSales − breakdown.cashRefunds + breakdown.customerPaymentsCash
  *              − breakdown.expensesPaid − breakdown.supplierPayments − breakdown.salaryPayments
+ *              + breakdown.movesIn − breakdown.movesOut (Phase 5b; absent on older closes)
  *   (closes saved before money out was counted have no expensesPaid /
  *   supplierPayments / salaryPayments, expensesIncluded false and
  *   expensesPaidCash null; newer closes have expensesIncluded true and
@@ -85,6 +86,9 @@ const dayCloseSchema = new mongoose.Schema({
         expensesPaid:         { type: Number },
         supplierPayments:     { type: Number },
         salaryPayments:       { type: Number },
+        // Owner money moves into / out of the drawer (Phase 5b). No default: older closes stay without.
+        movesIn:              { type: Number },
+        movesOut:             { type: Number },
         // Money accounts (General ledger Phase 1): amounts that went to a
         // non-drawer account (bank, JazzCash, ...). Shown only, never part
         // of expectedCash. No defaults: older closes stay without it.

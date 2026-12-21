@@ -27,15 +27,17 @@ const staff = (module, action) => [
 //   expensesPaid         expenses of the branch dated that day (all assumed paid from the drawer)
 //   supplierPayments     supplier payments recorded at the branch that day (incl. the part paid at stock in)
 //   salaryPayments       salary payouts from the branch that day (payments[].paidAt; legacy entries skipped)
+//   movesIn / movesOut   owner money moves (POST /ledger/moves, not reversed) of that day into / out of the branch drawer
+//   expectedCash += movesIn - movesOut
 //   expensesIncluded: true. expectedCash can be negative.
 //
 // GET /day-close/expected?branchId&date   permission dayClose.view; date default today, never in the future
 //   data { branchId, date, timeZone, from, to, expectedCash, breakdown { cashSales, cashRefunds,
-//          customerPaymentsCash, expensesPaid, supplierPayments, salaryPayments, expensesPaidCash (= expensesPaid),
+//          customerPaymentsCash, expensesPaid, supplierPayments, salaryPayments, movesIn, movesOut, expensesPaidCash (= expensesPaid),
 //          notInDrawer { sales, customerPayments, refunds, expenses, supplierPayments, salary } },
 //          expensesIncluded: true, detail { cashSaleCount, creditSaleCount, cashSalesFull, creditSalesUpfront,
 //          refundCount, customerPaymentCount, expenseCount, supplierPaymentCount, salaryPaymentCount,
-//          notInDrawerCount } }
+//          moveCount, notInDrawerCount } }
 //   Money accounts: every figure and every detail count is DRAWER money only (no money account,
 //   or the branch drawer's id); money in other accounts (JazzCash, bank, ...) is in
 //   breakdown.notInDrawer and counted in detail.notInDrawerCount.

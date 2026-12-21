@@ -7,6 +7,7 @@ import Branch from "../Schemas/branch.js";
 import Expense from "../Schemas/expense.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
+import MoneyMovement from "../Schemas/moneyMovement.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
 import { AppError, round2, runInTransaction } from "../utils/transaction.js";
 import { drawerIdsOf, inDrawer, drawerAccountIds, resolveHandoverAccount } from "./moneyAccountService.js";
@@ -41,6 +42,9 @@ import {
  *   − salaryPayments     Σ SalaryPayment.payments[].amount paid from B on D,
  *                        skipping `legacy` entries (back-filled from records made
  *                        before payments[] existed; their real payout time is unknown)
+ * Owner money moves (Phase 5b): active MoneyMovement documents of day D whose
+ * from/to account is this branch's drawer: + movesIn (capital, transfer in),
+ * − movesOut (drawings, transfer out, bank deposit). Reversed moves ignored.
  * expensesIncluded: true. expectedCash may be negative (more paid out than came in).
  * expensesPaidCash (old field) mirrors expensesPaid for old clients.
  *
@@ -129,7 +133,7 @@ export async function expectedCash({ organizationId, branchId, date }) {
     const { start, end } = dayRange(date);
     const base = { organizationId, branchId, createdAt: { $gte: start, $lt: end } };
 
-    const [sales, returns, payments, expenses, supplierPaid, salary, prev, drawerIds] = await Promise.all([
+    const [sales, returns, payments, expenses, supplierPaid, salary, prev, drawerIds, moves] = await Promise.all([
         Sale.find(base).select("paymentType amountPaid moneyAccountId").lean(),
         SaleReturn.find(base).select("cashRefund refundAccountId").lean(),
         LedgerEntry.find({ ...base, type: "payment", ...NOT_AT_SALE }).select("amount moneyAccountId").lean(),
@@ -144,6 +148,15 @@ export async function expectedCash({ organizationId, branchId, date }) {
         // The branch's drawer account(s): a record that stores the drawer's
         // own id still counts as drawer money. One indexed read.
         drawerIdsOf(organizationId, branchId),
+        // General ledger Phase 5b: owner money moves touching this branch on
+        // this Karachi day (one find, served by the fromBranchId / toBranchId
+        // + day indexes). Reversed moves never count. The branch snapshot also
+        // matches bank/wallet accounts of the branch, so the sides are
+        // filtered to the drawer account below.
+        MoneyMovement.find({
+            organizationId, status: "active", day: date,
+            $or: [{ fromBranchId: branchId }, { toBranchId: branchId }],
+        }).select("amount fromAccountId toAccountId").lean(),
     ]);
 
     // Split each list into drawer money and money in other accounts.
@@ -181,6 +194,20 @@ export async function expectedCash({ organizationId, branchId, date }) {
     const supplierOut = sumBy(supplierPaid, (p) => p.amount, (p) => p.moneyAccountId);
     const salaryOut = sumBy(salary.byAccount, (r) => r.total, (r) => r.moneyAccountId, (r) => r.count);
 
+    // Moves: money into the drawer adds, money out of it subtracts.
+    let movesIn = 0;
+    let movesOut = 0;
+    let moveCount = 0;
+    for (const m of moves) {
+        const into = m.toAccountId != null && drawerIds.has(String(m.toAccountId));
+        const out = m.fromAccountId != null && drawerIds.has(String(m.fromAccountId));
+        if (into) movesIn += m.amount;
+        if (out) movesOut += m.amount;
+        if (into || out) moveCount += 1;
+    }
+    movesIn = round2(movesIn);
+    movesOut = round2(movesOut);
+
     const cashRefunds = refundsOut.drawer;
     const customerPaymentsCash = paymentsOut.drawer;
     const cashSales = round2(cashSalesFull + creditUpfront);
@@ -196,6 +223,7 @@ export async function expectedCash({ organizationId, branchId, date }) {
         to: end,
         expectedCash: round2(
             cashSales - cashRefunds + customerPaymentsCash - expensesPaid - supplierPayments - salaryPayments
+            + movesIn - movesOut
         ),
         breakdown: {
             cashSales,
@@ -205,6 +233,9 @@ export async function expectedCash({ organizationId, branchId, date }) {
             supplierPayments,
             salaryPayments,
             expensesPaidCash: expensesPaid, // old field, kept for old clients
+            // Owner money moves into / out of this drawer (Phase 5b).
+            movesIn,
+            movesOut,
             // Money that went to other accounts (bank, JazzCash, ...): shown,
             // never part of expectedCash.
             notInDrawer: {
@@ -230,6 +261,7 @@ export async function expectedCash({ organizationId, branchId, date }) {
             expenseCount: expensesOut.drawerCount,
             supplierPaymentCount: supplierOut.drawerCount,
             salaryPaymentCount: salaryOut.drawerCount,
+            moveCount,
             // Records (any kind above) whose money went to another account.
             notInDrawerCount: salesOut.otherCount + paymentsOut.otherCount + refundsOut.otherCount
                 + expensesOut.otherCount + supplierOut.otherCount + salaryOut.otherCount,
