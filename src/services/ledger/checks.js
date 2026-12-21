@@ -6,6 +6,7 @@ import {
 import {
     PERIOD_DEFS, PERIOD_KEYS, PERIOD_RUNNERS, SALES_LIMIT, nominalWindow, scopeOf, windowOut,
 } from "./periodChecks.js";
+import JournalEntry from "../../Schemas/journalEntry.js";
 import { badRequest, ledgerOf, notReady } from "./reports.js";
 import { SOURCE_DEFS, SOURCE_KEYS, SOURCE_RUNNERS } from "./sourceChecks.js";
 
@@ -47,6 +48,29 @@ const SHEET_DEFS = {
     branchSum: { key: "branchSum", label: "The branches add up to the whole (net assets, equity, profit)", severity: "error", hint: "support" },
 };
 const DEFS = { ...CHECK_DEFS, ...SHEET_DEFS, ...PERIOD_DEFS, ...SOURCE_DEFS };
+
+/** Phase 4 trigger: above this many journal entries the snapshot work (4a) starts. */
+export const JOURNAL_SLOW_ENTRIES = 80000;
+/** "watch" from 80% of the trigger, so the owner sees it coming. */
+export const JOURNAL_WATCH_ENTRIES = 64000;
+
+/**
+ * Journal size for the Checks footer: { entries, slowThreshold, level }.
+ * countDocuments({organizationId}) is answered from the {organizationId, ...}
+ * index (a COUNT_SCAN of index keys, no document fetch) and counts only this
+ * organization; estimatedDocumentCount() is collection metadata of ALL
+ * organizations and cannot take a filter. maxTimeMS keeps it cheap on Atlas
+ * M0; if it fails the size is unknown (entries: null, level: "unknown") and
+ * the Checks section still answers.
+ */
+export async function journalSize(organizationId, maxTimeMS = QUERY_MAX_TIME_MS) {
+    try {
+        const entries = await JournalEntry.countDocuments({ organizationId }).maxTimeMS(maxTimeMS);
+        return { entries, slowThreshold: JOURNAL_SLOW_ENTRIES, level: entries >= JOURNAL_WATCH_ENTRIES ? "watch" : "ok" };
+    } catch {
+        return { entries: null, slowThreshold: JOURNAL_SLOW_ENTRIES, level: "unknown" };
+    }
+}
 
 const paisa = (v) => Math.round((Number(v) || 0) * 100);
 
@@ -171,7 +195,8 @@ export async function runChecksSection({
     }
 
     const checks = await runChecks(ctx, SECTION_CHECKS[name], RUNNERS, DEFS);
-    return { ...envelope, durationMs: now() - started, ...summary(checks), checks };
+    const journal = name === "books" ? { journal: await journalSize(organizationId, queryMs) } : {};
+    return { ...envelope, durationMs: now() - started, ...summary(checks), ...journal, checks };
 }
 
 /** The section's `status` and `ok` from its checks. */

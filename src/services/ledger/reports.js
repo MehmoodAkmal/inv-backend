@@ -86,7 +86,8 @@ export const notReady = (ledger) => {
     return null;
 };
 
-const SLOW_REPORT_MS = 5000;
+// Early warning (phase 4 step 4.0): logs LEDGER_REPORT_SLOW above 2.5 s, before the 3 s trigger of plans/general-ledger-phase4.md.
+export const SLOW_REPORT_MS = 2500;
 
 /**
  * THE shared journal sum (the Phase 4 seam: only its insides change when

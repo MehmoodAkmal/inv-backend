@@ -35,6 +35,7 @@ ledgerRouter.get("/ledger/balance-sheet", ...owner, getBalanceSheet);
 // GET /ledger/profit-loss?period&date&startDate&endDate&branch&compare -> see services/ledger/profitLoss.js
 ledgerRouter.get("/ledger/profit-loss", ...owner, getProfitLoss);
 // GET /ledger/checks?section=books|drawer|period|sources -> see services/ledger/checks.js (never run on page load)
+//   section=books also answers journal: { entries, slowThreshold: 80000, level: 'ok'|'watch'|'unknown' } (entries null when the count timed out)
 ledgerRouter.get("/ledger/checks", ...owner, getChecks);
 ledgerRouter.get("/ledger/accounts", ...owner, getAccounts);
 ledgerRouter.get("/ledger/accounts/:id/lines", ...owner, getAccountLines);
