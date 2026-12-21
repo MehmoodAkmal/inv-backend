@@ -88,8 +88,8 @@ describe("period section on a clean business", () => {
         assert.deepEqual(k.plRecon.rows.map((r) => r.branchName), ["cogs", "expense:rent", "expense:salary"]);
         assert.ok(k.plRecon.rows.every((r) => r.branchId === null && r.difference === 0));
         assert.deepEqual(k.plRecon.tolerance, { amount: 1, unit: "rupees" });
-        // plOld: six bridge parts, in a fixed order, summing exactly to books - Reports.
-        assert.deepEqual(k.plOld.bridge.map((b) => b.code), ["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "unexplained"]);
+        // plOld: seven bridge parts, in a fixed order, summing exactly to books - Reports.
+        assert.deepEqual(k.plOld.bridge.map((b) => b.code), ["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "unexplained"]);
         assert.equal(sumBridge(k.plOld), paisa(k.plOld.books) - paisa(k.plOld.documents), "the parts add up exactly");
         assert.equal(paisa(k.plOld.difference), paisa(k.plOld.books) - paisa(k.plOld.documents));
         const part = (code) => k.plOld.bridge.find((b) => b.code === code).amount;

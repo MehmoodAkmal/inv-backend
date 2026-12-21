@@ -39,7 +39,7 @@ describe("Account schema: money accounts", () => {
     test("enums are the ones in the plan", () => {
         assert.deepEqual([...ACCOUNT_TYPES], ["asset", "liability", "equity", "income", "expense"]);
         assert.deepEqual([...MONEY_KINDS], ["cash", "bank", "jazzcash", "easypaisa", "other"]);
-        assert.equal(ACCOUNT_GROUPS.length, 16);
+        assert.equal(ACCOUNT_GROUPS.length, 18);
         for (const g of ["cash", "bank", "wallet", "receivable", "payable", "ho_current", "contra_sales", "cogs"]) {
             assert.ok(ACCOUNT_GROUPS.includes(g), g);
         }

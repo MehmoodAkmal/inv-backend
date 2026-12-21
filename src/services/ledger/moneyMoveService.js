@@ -41,7 +41,7 @@ const fingerprintOf = ({ kind, day, amount, fromAccountId, toAccountId, note }) 
     .digest("hex");
 
 /** now when the day is today, else 12:00 Karachi of that day (away from the midnight edge). */
-const dateOf = (day, now = new Date()) => (day === todayLocal(now) ? now : new Date(localMidnight(day).getTime() + NOON_MS));
+export const dateOf = (day, now = new Date()) => (day === todayLocal(now) ? now : new Date(localMidnight(day).getTime() + NOON_MS));
 
 /** A drawer move cannot touch a closed day of that drawer's branch, and there is no override. */
 async function assertDrawersOpen({ organizationId, day, sides, session, field }) {

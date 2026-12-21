@@ -10,6 +10,7 @@ import { liveTotalsByBranch, loadPeriodTotals, sumTotals } from "../reportCore.j
 import { buildCheck } from "./consistency.js";
 import { rawFigures, resolveQueryPeriod, sumMap } from "./profitLoss.js";
 import { sumLines } from "./reports.js";
+import { MANUAL_PL_KEYS } from "./manualPolicy.js";
 import { expenseAccountKey } from "./rules.js";
 
 /**
@@ -218,10 +219,12 @@ async function plRecon(ctx) {
     const createdAt = { $gte: w.from, $lt: w.to };
     const branchId = { $in: await branchIdsOf(ctx) };
 
-    // Books: cost of goods and every expense account except 5200 / 5300 (stock differences, cash short/over have no document).
+    // Books: cost of goods and every expense account except 5200 / 5300 (stock differences, cash short/over have no document)
+    // and the manual-journal profit accounts (bank charges, depreciation, other adjustments: no document either).
+    const noDocument = new Set(["stock_differences", "cash_short_over", ...MANUAL_PL_KEYS]);
     const books = netByComponent(lines, accounts, (a) => {
         if (a.systemKey === "cogs") return "cogs";
-        if (a.type === "expense" && !["stock_differences", "cash_short_over"].includes(a.systemKey)) return a.systemKey ?? `account:${a._id}`;
+        if (a.type === "expense" && !noDocument.has(a.systemKey)) return a.systemKey ?? `account:${a._id}`;
         return null;
     });
 
@@ -283,21 +286,28 @@ async function plRecon(ctx) {
 
 // ── plOld (the bridge) ────────────────────────────────────────────────────
 
-export const BRIDGE_CODES = Object.freeze(["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "unexplained"]);
+// Seven parts; manualJournal (Phase 6b) sits before unexplained, which stays last.
+export const BRIDGE_CODES = Object.freeze(["salaryBasis", "stockDifferences", "cashShortOver", "cogsRounding", "frozenMonths", "manualJournal", "unexplained"]);
 
 /** The ledger's figures of one view (paisa). */
 function ledgerFigures(rows, accounts, part) {
     const f = rawFigures({ rows, key: "w", part, accounts });
     const sumBy = (map, test) => [...map].filter(([id]) => test(accounts.get(id))).reduce((s, [, v]) => s + v, 0);
     const salaries = sumBy(f.expenses, (a) => a?.systemKey === "expense:salary");
-    const expenses = sumMap(f.expenses) - salaries;
+    const rawExpenses = sumMap(f.expenses) - salaries;
     const stockDiff = sumBy(f.adjustments, (a) => a?.systemKey === "stock_differences");
     const cashShort = sumMap(f.adjustments) - stockDiff;
-    const other = sumMap(f.otherIncome);
+    const rawOther = sumMap(f.otherIncome);
+    // Manual journal profit lines have no document: they are taken out of expenses / other income
+    // and shown as their own bridge part, so `unexplained` stays 0. `net` still uses the raw totals.
+    const isManual = (a) => MANUAL_PL_KEYS.includes(a?.systemKey);
+    const manualExp = sumBy(f.expenses, isManual);
+    const manualInc = sumBy(f.otherIncome, isManual);
     const netSales = f.sales - f.discounts - f.salesReturns;
     return {
-        netSales, cogs: f.cogs, expenses, salaries, stockDiff, cashShort, other,
-        net: netSales + other - f.cogs - expenses - salaries - stockDiff - cashShort,
+        netSales, cogs: f.cogs, expenses: rawExpenses - manualExp, salaries, stockDiff, cashShort, other: rawOther - manualInc,
+        manualExp, manualInc,
+        net: netSales + rawOther - f.cogs - rawExpenses - salaries - stockDiff - cashShort,
     };
 }
 
@@ -336,9 +346,10 @@ async function plOld(ctx) {
         { code: "cashShortOver", amount: -L.cashShort },
         { code: "cogsRounding", amount: -(L.cogs - V.cogs) },
         { code: "frozenMonths", amount: V.net - R.net },
+        { code: "manualJournal", amount: L.manualInc - L.manualExp },
         { code: "unexplained", amount: (L.netSales - V.netSales) - (L.expenses - V.expenses) + L.other },
     ];
-    const unexplained = bridge[5].amount;
+    const unexplained = bridge.find((b) => b.code === "unexplained").amount;
     const total = L.net - R.net;
     // The parts add up by construction; a slip here is a bug, never data.
     if (bridge.reduce((s, b) => s + b.amount, 0) !== total) throw new Error("plOld bridge does not add up");

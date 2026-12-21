@@ -3,6 +3,8 @@ import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { startLedgerSchema } from "../validation/ledger.js";
 import { createMoveSchema, listMovesSchema, reverseMoveSchema } from "../validation/moneyMove.js";
+import { createJournalSchema, listJournalsSchema, reverseJournalSchema } from "../validation/manualJournal.js";
+import * as journals from "../services/ledger/manualJournalService.js";
 import * as moves from "../services/ledger/moneyMoveService.js";
 import * as opening from "../services/ledger/openingService.js";
 import { balanceSheet } from "../services/ledger/balanceSheet.js";
@@ -159,5 +161,69 @@ export const getMove = async (req, res) => {
         return res.status(200).json({ success: true, message: "Money move fetched", data });
     } catch (err) {
         return sendError(res, err, "getMove");
+    }
+};
+
+// ── Owner manual journal (Phase 6b) ────────────────────────────────────────
+
+// GET /ledger/journal/accounts — owner: the accounts a line may use (creates the 7 manual-journal accounts on first use)
+export const getJournalAccounts = report("Journal accounts", (req) => journals.listPostableAccounts({ organizationId: req.user.organizationId }));
+
+// POST /ledger/journal { day, reason, reference?, lines: [{ accountId, branchId?, debit?, credit? }] } + Idempotency-Key (required) — owner
+export const createJournal = async (req, res) => {
+    try {
+        const { error, value } = validateInput(createJournalSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const idempotencyKey = getIdempotencyKey(req);
+        if (!idempotencyKey) {
+            throw new AppError(400, "An Idempotency-Key header is required to record a manual entry",
+                { code: "VALIDATION_ERROR", field: "idempotencyKey" });
+        }
+        const { journal, replayed } = await journals.createJournal({
+            organizationId: req.user.organizationId, userId: req.user.id, input: value, idempotencyKey,
+        });
+        return res.status(replayed ? 200 : 201).json({
+            success: true,
+            message: replayed ? "This manual entry was already recorded" : "Manual entry recorded",
+            data: { ...journal, replayed },
+        });
+    } catch (err) {
+        return sendError(res, err, "createJournal");
+    }
+};
+
+// POST /ledger/journal/:id/reverse { reason } — owner
+export const reverseJournal = async (req, res) => {
+    try {
+        const { error, value } = validateInput(reverseJournalSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const data = await journals.reverseJournal({
+            organizationId: req.user.organizationId, userId: req.user.id, id: req.params.id, reason: value.reason,
+        });
+        return res.status(200).json({ success: true, message: "Manual entry reversed", data });
+    } catch (err) {
+        return sendError(res, err, "reverseJournal");
+    }
+};
+
+// GET /ledger/journal?from&to&status&accountId&page&limit — owner
+export const listJournals = async (req, res) => {
+    try {
+        const { error, value } = validateInput(listJournalsSchema, req.query ?? {});
+        if (error) return failValidation(res, error);
+        const data = await journals.listJournals({ organizationId: req.user.organizationId, ...value });
+        return res.status(200).json({ success: true, message: "Manual entries fetched", data });
+    } catch (err) {
+        return sendError(res, err, "listJournals");
+    }
+};
+
+// GET /ledger/journal/:id — owner
+export const getJournal = async (req, res) => {
+    try {
+        const data = await journals.getJournal({ organizationId: req.user.organizationId, id: req.params.id });
+        return res.status(200).json({ success: true, message: "Manual entry fetched", data });
+    } catch (err) {
+        return sendError(res, err, "getJournal");
     }
 };

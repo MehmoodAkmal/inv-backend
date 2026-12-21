@@ -4,6 +4,7 @@ import { EXPENSE_CATEGORIES } from "../../Schemas/expense.js";
 import { createTtlCache } from "../../utils/ttlCache.js";
 import { ensureDrawer } from "../moneyAccountService.js";
 import { LedgerRuleError } from "./errors.js";
+import { MANUAL_NEW_KEYS } from "./manualPolicy.js";
 import { expenseAccountKey } from "./rules.js";
 
 /**
@@ -34,17 +35,26 @@ export const PRESET_CHART = Object.freeze([
     base("1200", "inventory", "Stock (Inventory)", "مال / اسٹاک", "asset", "inventory"),
     base("1210", "stock_in_transit", "Stock in transit", "راستے میں مال", "asset", "transit"),
     base("1300", "ho_account", "Head office account", "ہیڈ آفس کھاتہ", "asset", "ho_current"),
+    // Manual journal accounts (Phase 6b). Existing organizations get them on first
+    // use of the journal (ensureManualAccounts); new ones through ensureChart.
+    base("1400", "fixed_assets", "Fixed assets", "مستقل اثاثے", "asset", "fixed_assets"),
     base("2100", "ap", "Supplier dues", "سپلائرز کو دینا", "liability", "payable"),
+    base("2200", "accrued_expenses", "Accrued expenses", "واجب الادا اخراجات", "liability", "accruals"),
+    base("2300", "loans_payable", "Loans and other payables", "قرضے اور دیگر واجبات", "liability", "accruals"),
     base("3100", "owner_capital", "Owner capital", "مالک کا سرمایہ", "equity", "capital"),
     base("3200", "drawings", "Owner drawings", "مالک کی نکلوائی", "equity", "drawings"),
     base("3900", "opening_balance_equity", "Opening balance equity", "ابتدائی توازن (سرمایہ)", "equity", "opening"),
     base("4100", "sales", "Sales", "فروخت", "income", "sales"),
     base("4200", "discounts_given", "Discounts given", "دی گئی رعایت", "income", "contra_sales"),
     base("4300", "sales_returns", "Sales returns", "فروخت کی واپسی", "income", "contra_sales"),
+    base("4400", "other_income", "Other income", "دیگر آمدنی", "income", "other"),
     base("5100", "cogs", "Cost of goods sold", "فروخت شدہ مال کی لاگت", "expense", "cogs"),
     base("5200", "stock_differences", "Stock differences", "مال میں کمی بیشی", "expense", "other"),
     base("5300", "cash_short_over", "Cash short/over", "نقد کمی بیشی", "expense", "other"),
     base("6100", "expense:salary", "Salaries", "تنخواہیں", "expense", "expense"),
+    base("6250", "depreciation", "Depreciation", "فرسودگی", "expense", "expense"),
+    base("6300", "bank_charges", "Bank charges", "بینک چارجز", "expense", "expense"),
+    base("6390", "adjustments_expense", "Other adjustments", "دیگر ایڈجسٹمنٹ", "expense", "expense"),
     ...Object.entries(EXPENSE_ROWS).map(([category, [code, name, nameUr]]) => (
         base(code, expenseAccountKey(category), name, nameUr, "expense", "expense")
     )),
@@ -144,4 +154,37 @@ export async function accountIdFor(session, organizationId, systemKey) {
     const row = PRESET_BY_KEY.get(systemKey);
     if (!row) throw new LedgerRuleError(`unknown ledger account "${systemKey}"`);
     return (await upsertPreset(organizationId, row, session))._id;
+}
+
+/**
+ * The 7 manual-journal accounts (Fixed assets, Accrued expenses, Loans and
+ * other payables, Other income, Bank charges, Depreciation, Other
+ * adjustments), created when missing. Idempotent and race-safe: the upsert is
+ * $setOnInsert only, and two requests that race on the same missing account
+ * collide on the unique { organizationId, systemKey } index; the loser
+ * (E11000) simply reads the winner's row. One cached read when all exist.
+ * Returns a Map systemKey -> _id for those 7 keys.
+ */
+export async function ensureManualAccounts(organizationId, session = null) {
+    const wanted = MANUAL_NEW_KEYS;
+    let known = session ? await loadKeys(organizationId) : await systemAccounts(organizationId);
+    if (!wanted.every((k) => known.has(k))) known = await loadKeys(organizationId);
+    const out = new Map();
+    let created = false;
+    for (const key of wanted) {
+        if (known.has(key)) { out.set(key, known.get(key)); continue; }
+        let row;
+        try {
+            row = await upsertPreset(organizationId, PRESET_BY_KEY.get(key), session);
+        } catch (err) {
+            if (err?.code !== 11000 || session) throw err;
+            row = await Account.findOne({ organizationId, systemKey: key }).select("_id").lean();
+            if (!row) throw err;
+        }
+        out.set(key, row._id);
+        created = true;
+    }
+    // Only committed ids are cached: with a session the caller's transaction may still roll back.
+    if (created && !session) chartCache.clear();
+    return out;
 }

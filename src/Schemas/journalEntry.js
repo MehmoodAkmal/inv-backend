@@ -20,7 +20,7 @@ export const JOURNAL_SOURCE_TYPES = Object.freeze([
     "sale", "return", "customer_payment", "stock_in", "supplier_payment",
     "supplier_opening", "customer_opening", "adjustment", "transfer_send",
     "transfer_receive", "transfer_cancel", "expense", "salary", "day_close",
-    "money_move", "opening",
+    "money_move", "opening", "manual_journal",
 ]);
 
 const MONTH_KEY = /^\d{4}-(0[1-9]|1[0-2])$/;

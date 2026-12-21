@@ -5,6 +5,7 @@ import DayClose from "../../Schemas/dayClose.js";
 import Expense from "../../Schemas/expense.js";
 import JournalEntry from "../../Schemas/journalEntry.js";
 import LedgerEntry from "../../Schemas/ledgerEntry.js";
+import ManualJournal from "../../Schemas/manualJournal.js";
 import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
@@ -74,6 +75,7 @@ function resolve(draft, ids) {
     const idOf = (ref) => {
         if (typeof ref === "string") return ids.get(ref) ?? `?${ref}`;
         if (ref?.moneyAccountId) return String(ref.moneyAccountId);
+        if (ref?.accountId) return String(ref.accountId);
         if (ref?.drawerOf) return ids.get(`drawer:${String(ref.drawerOf)}`) ?? `?drawer:${String(ref.drawerOf)}`;
         throw new LedgerRuleError("a line has no usable account");
     };
@@ -188,6 +190,7 @@ function modelOf(entry) {
         case "day_close": return DayClose;
         case "opening": return Organization;
         case "money_move": return MoneyMovement;
+        case "manual_journal": return ManualJournal;
         default: return null;
     }
 }

@@ -4,6 +4,7 @@ import Customer from "../../Schemas/customer.js";
 import Expense from "../../Schemas/expense.js";
 import JournalEntry from "../../Schemas/journalEntry.js";
 import LedgerEntry from "../../Schemas/ledgerEntry.js";
+import ManualJournal from "../../Schemas/manualJournal.js";
 import MoneyMovement from "../../Schemas/moneyMovement.js";
 import Organization from "../../Schemas/organization.js";
 import Sale from "../../Schemas/sale.js";
@@ -287,6 +288,12 @@ export async function collectDrafts({
     }).lean());
     count("money_move", moves.length);
     for (const m of moves) wrap("money_move", m._id, () => rules.moneyMoveDraft({ move: m }));
+    // Owner manual journals, the same way (reversed ones included: the original keeps its key).
+    const journals = await find("manualJournals", ManualJournal.find({
+        ...scope, day: { $gte: localDateString(since), ...(until ? { $lt: localDateString(until) } : {}) },
+    }).lean());
+    count("manual_journal", journals.length);
+    for (const j of journals) wrap("manual_journal", j._id, () => rules.manualJournalDraft({ journal: j }));
 
     return { jobs, ruleErrors, scanned };
 }

@@ -1,5 +1,5 @@
 import express from "express";
-import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getChecks, getAccounts, getAccountLines, getEntry, createMove, reverseMove, listMoves, getMove } from "../controller/ledgerController.js";
+import { getStatus, getOpeningProposal, startLedger, getTrialBalance, getBalanceSheet, getProfitLoss, getChecks, getAccounts, getAccountLines, getEntry, createMove, reverseMove, listMoves, getMove, getJournalAccounts, createJournal, reverseJournal, listJournals, getJournal } from "../controller/ledgerController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -57,5 +57,29 @@ ledgerRouter.post("/ledger/moves", ...owner, createMove);
 ledgerRouter.get("/ledger/moves", ...owner, listMoves);
 ledgerRouter.post("/ledger/moves/:id/reverse", ...owner, reverseMove);
 ledgerRouter.get("/ledger/moves/:id", ...owner, getMove);
+
+// Owner manual journal (Phase 6b): a balanced, multi-line entry with no source document. Owner only. Amounts are RUPEES.
+// Allow-list (services/ledger/manualPolicy.js): non-drawer money accounts, owner capital / drawings / opening balance equity
+// (Head office only), and 7 accounts created on first use (Fixed assets, Accrued expenses, Loans and other payables,
+// Other income, Bank charges, Depreciation, Other adjustments). Everything else is a 400 BUSINESS_RULE on lines.<i>.accountId.
+// GET  /ledger/journal/accounts   data [{ accountId, code, name, nameUr, systemKey|null, type, group, isMoney, moneyKind, branchId|null,
+//                                         branchName|null, branchFixed, headOnly }]  (sorted by type, then code; [] when not started)
+// POST /ledger/journal  { day, reason(3..200), reference?(<=60), lines:[{ accountId, branchId|null, debit?, credit? }] (2..20) } + Idempotency-Key (required)
+//   201 new / 200 replay (replayed:true). data = { _id, day, date, reason, reference, totalAmount, status, lines:[{ accountId, code, name, nameUr,
+//     systemKey, branchId, branchName, debit, credit }], createdBy{id,name}, createdAt, reversedAt, reversedBy, reversalReason, entryId,
+//     reversalEntryId, warnings:[{ code: "PRIOR_FY" | "MONTH_CLOSED" }], replayed }
+//   400 VALIDATION_ERROR (errors: day, reason, reference, lines, lines.<i>.accountId|debit|credit|branchId),
+//   400 JOURNAL_UNBALANCED (errors.lines, details { debit, credit, difference }),
+//   400 BUSINESS_RULE (errors["lines.<i>.accountId"|"lines.<i>.branchId"], details { reason: CONTROLLED|INACTIVE|NOT_FOUND|HEAD_ONLY, index }),
+//   409 LEDGER_NOT_STARTED | LEDGER_OPENING_PENDING | LEDGER_PAUSED | IDEMPOTENCY_KEY_REUSED, 500 LEDGER_JOURNAL_FAILED. No DAY_CLOSED.
+// POST /ledger/journal/:id/reverse  { reason(3..300) }  200 data = the journal (status reversed). 404, 409 JOURNAL_REVERSED | ledger gates | LEDGER_ENTRY_MISSING
+// GET  /ledger/journal?from&to&status&accountId&page&limit   data { items, page, limit, total, pages } (newest day first, limit max 100)
+// GET  /ledger/journal/:id   data = the journal (404 for unknown, malformed or another organization)
+// /ledger/journal/accounts is registered BEFORE /ledger/journal/:id.
+ledgerRouter.get("/ledger/journal/accounts", ...owner, getJournalAccounts);
+ledgerRouter.post("/ledger/journal", ...owner, createJournal);
+ledgerRouter.get("/ledger/journal", ...owner, listJournals);
+ledgerRouter.post("/ledger/journal/:id/reverse", ...owner, reverseJournal);
+ledgerRouter.get("/ledger/journal/:id", ...owner, getJournal);
 
 export default ledgerRouter;

@@ -28,7 +28,10 @@ describe("PRESET_CHART", () => {
         for (const row of PRESET_CHART) {
             assert.ok(row.name && row.nameUr, row.systemKey);
         }
-        assert.equal(PRESET_CHART.length, 22);
+        assert.equal(PRESET_CHART.length, 29);
+        for (const key of ["fixed_assets", "accrued_expenses", "loans_payable", "other_income", "bank_charges", "depreciation", "adjustments_expense"]) {
+            assert.ok(PRESET_CHART.some((r) => r.systemKey === key), key);
+        }
     });
 
     test("every expense category has a preset account", () => {

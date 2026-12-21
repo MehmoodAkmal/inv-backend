@@ -580,6 +580,28 @@ export function moneyMoveDraft({ move, userId }) {
 }
 
 /**
+ * Owner manual journal (plans/general-ledger-phase6.md section 1.4). Pure.
+ * `journal` is the saved ManualJournal; its lines are what the owner typed,
+ * with the branch already decided by the service (a money account's own
+ * branch). Lines name their account by id ({ accountId }). The Head office
+ * account lines of each branch partition are added by postingService.
+ */
+export function manualJournalDraft({ journal, userId }) {
+    const typed = journal.lines ?? [];
+    if (typed.length < 2) throw new LedgerRuleError("a manual journal needs at least 2 lines");
+    const lines = typed.map((l) => line({ accountId: need(l.accountId, "account") }, l.branchId, l.debit, l.credit));
+    return {
+        date: journal.date,
+        sourceType: "manual_journal",
+        sourceId: journal._id,
+        postingKey: `manual:${journal._id}`,
+        memo: `Manual: ${journal.reason}`,
+        createdBy: userId ?? journal.createdBy,
+        lines,
+    };
+}
+
+/**
  * Go-live opening entry (key "opening"). Pure.
  *   debitBalances  [{ account, branchId, amount }] amounts are debit-positive
  *                  (a negative amount is a credit): Inventory, Stock in

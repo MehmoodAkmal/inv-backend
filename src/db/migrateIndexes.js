@@ -67,6 +67,14 @@
  *       MoneyMovement { organizationId, fromBranchId, day }
  *       MoneyMovement { organizationId, toBranchId, day }
  *     No backfill. Run --dry-run first; it should list only these.
+ *   - Manual journals (General ledger Phase 6a, Dec 2026): new ManualJournal
+ *     collection, ManualJournal is new to this list. Two new indexes,
+ *     nothing dropped:
+ *       ManualJournal { organizationId, idempotencyKey } unique
+ *       ManualJournal { organizationId, day: -1, _id: -1 }
+ *     (the new manual_journal sourceType and the fixed_assets / accruals
+ *      account groups are enum-only and need no index or backfill.)
+ *     No backfill. Run --dry-run first; it should list only these.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

@@ -21,8 +21,9 @@ import {
  * - Read only. No cache (a stale balance is worse than a slow one).
  */
 
-const ASSET_ORDER = ["cash", "bank", "wallet", "otherMoney", "receivable", "inventory", "transit", "ho", "advances"];
-const LIABILITY_ORDER = ["payable", "ho", "advances"];
+const ASSET_ORDER = ["cash", "bank", "wallet", "otherMoney", "receivable", "inventory", "transit", "fixed", "ho", "advances"];
+// "other" = the owner's manual-journal liabilities (accrued expenses, loans and other payables).
+const LIABILITY_ORDER = ["payable", "other", "ho", "advances"];
 
 const rank = (order, group) => order.indexOf(group);
 const sortLines = (lines, order) => lines.sort((a, b) => (
@@ -110,7 +111,8 @@ function buildView({ part, rows, accounts, branchNames }) {
                 continue;
             }
             const group = a.isMoney ? (MONEY_GROUP[a.group] ?? "otherMoney")
-                : a.group === "inventory" ? "inventory" : a.group === "transit" ? "transit" : "otherMoney";
+                : a.group === "inventory" ? "inventory" : a.group === "transit" ? "transit"
+                : a.group === "fixed_assets" ? "fixed" : "otherMoney";
             const line = accountLine(a, net, group);
             if (net < 0) flagNegative(line, branchOfView);
             assets.push(line);
@@ -123,7 +125,7 @@ function buildView({ part, rows, accounts, branchNames }) {
                 }
                 continue;
             }
-            const line = accountLine(a, -net, "payable");
+            const line = accountLine(a, -net, a.group === "accruals" ? "other" : "payable");
             if (net > 0) flagNegative(line, branchOfView);
             liabilities.push(line);
         } else if (a.type === "equity") {

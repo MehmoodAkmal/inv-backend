@@ -31,7 +31,7 @@ export const ACCOUNT_TYPES = Object.freeze(["asset", "liability", "equity", "inc
 export const ACCOUNT_GROUPS = Object.freeze([
     "cash", "bank", "wallet", "receivable", "inventory", "transit", "ho_current",
     "payable", "capital", "drawings", "opening", "sales", "contra_sales", "cogs",
-    "expense", "other",
+    "expense", "other", "fixed_assets", "accruals",
 ]);
 
 export const MONEY_KINDS = Object.freeze(["cash", "bank", "jazzcash", "easypaisa", "other"]);

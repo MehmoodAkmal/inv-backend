@@ -92,6 +92,7 @@ async function resolveLines(session, organizationId, lines) {
         const ref = l.account;
         if (typeof ref === "string") accountId = await accountIdFor(session, organizationId, ref);
         else if (ref?.moneyAccountId) accountId = ref.moneyAccountId;
+        else if (ref?.accountId) accountId = ref.accountId;
         else if (ref?.drawerOf) accountId = await accountIdFor(session, organizationId, `drawer:${String(ref.drawerOf)}`);
         else throw new LedgerRuleError("a line has no usable account");
         out.push({ accountId, branchId: l.branchId, debit: l.debit, credit: l.credit });
