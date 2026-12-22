@@ -1,5 +1,5 @@
 import express from "express";
-import { createBranch, getBranches, getBranchDirectory, getBranchById, updateBranch, deactivateBranch } from "../controller/branchController.js";
+import { createBranch, getBranches, getBranchDirectory, getBranchById, updateBranch, deactivateBranch, reopenBranch, getCloseCheck } from "../controller/branchController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { checkPermission } from "../middleware/checkPermission.js";
@@ -14,5 +14,8 @@ branchRouter.get("/branches/directory", authentication, authorization("admin", "
 branchRouter.get("/branches/:id", authentication, branchScope, getBranchById);
 branchRouter.put("/branches/:id", authentication, authorization("admin", "manager", "cashier"), checkPermission("branches", "edit"), updateBranch);
 branchRouter.delete("/branches/:id", authentication, authorization("admin", "manager", "cashier"), checkPermission("branches", "deactivate"), deactivateBranch);
+
+branchRouter.get("/branches/:id/close-check", authentication, authorization("admin", "manager", "cashier"), checkPermission("branches", "deactivate"), getCloseCheck);
+branchRouter.post("/branches/:id/reopen", authentication, authorization("admin", "manager", "cashier"), checkPermission("branches", "deactivate"), reopenBranch);
 
 export default branchRouter;

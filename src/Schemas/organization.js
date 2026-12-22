@@ -83,6 +83,12 @@ const organizationSchema = new mongoose.Schema({
         // Stock adjustments by non-owners whose value (|qty| × cost) is above
         // this amount wait for the owner's approval before stock changes.
     },
+    // Highest discount (percent of the sale subtotal) a manager / cashier may
+    // give. Optional with NO default on purpose: when absent the code uses 10
+    // and 5 (services/discountRules.js), so old shops need no backfill. The
+    // owner has no limit.
+    discountLimitManager: { type: Number, min: 0, max: 100 },
+    discountLimitCashier: { type: Number, min: 0, max: 100 },
     setupSkippedSteps: {
         type: [{ type: String, enum: ["team", "firstSale"] }],
         default: [],

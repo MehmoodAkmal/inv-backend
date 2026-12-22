@@ -5,8 +5,9 @@ import StockAdjustment from "../Schemas/stockAdjustment.js";
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
 import Stock from "../Schemas/stock.js";
-import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { AppError, runInTransaction } from "../utils/transaction.js";
 import { requireActiveBranch, currentQuantity } from "./inventoryCore.js";
+import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { applyAdjustmentStock } from "./adjustmentService.js";
 
 /**
@@ -62,10 +63,18 @@ export async function saveLines({ organizationId, countId, lines, allowedBranchI
         if (count.status !== "draft") throw new AppError(409, `Stock count is already ${count.status}`);
 
         const byItem = new Map(count.lines.map((l) => [l.itemId.toString(), l]));
-        for (const l of lines) {
+        const units = await Item.find({ _id: { $in: lines.map((l) => l.itemId) }, organizationId })
+            .select("unit name").session(session).lean();
+        const unitById = new Map(units.map((i) => [i._id.toString(), i]));
+        for (const [i, l] of lines.entries()) {
             const line = byItem.get(l.itemId.toString());
             if (!line) throw new AppError(400, `Item ${l.itemId} is not part of this stock count`);
-            line.countedQuantity = l.countedQuantity;
+            const it = unitById.get(l.itemId.toString());
+            if (it && l.countedQuantity !== null && l.countedQuantity !== undefined) {
+                assertQtyForUnit(it.unit, l.countedQuantity, { field: `lines.${i}.countedQuantity`, itemName: it.name });
+            }
+            line.countedQuantity = l.countedQuantity === null || l.countedQuantity === undefined
+                ? l.countedQuantity : roundQty(l.countedQuantity);
         }
         await count.save({ session });
         return count;
@@ -87,10 +96,10 @@ export async function submitCount({ organizationId, userId, countId, allowedBran
         const qtyByItem = new Map(stocks.map((s) => [s.itemId.toString(), s.quantity]));
 
         for (const line of count.lines) {
-            line.expectedQuantity = qtyByItem.get(line.itemId.toString()) ?? 0;
+            line.expectedQuantity = roundQty(qtyByItem.get(line.itemId.toString()) ?? 0);
             line.difference = line.countedQuantity === null || line.countedQuantity === undefined
                 ? null
-                : line.countedQuantity - line.expectedQuantity;
+                : roundQty(line.countedQuantity - line.expectedQuantity);
         }
         count.status = "submitted";
         count.submittedBy = userId;
@@ -151,8 +160,8 @@ export async function approveCount({ organizationId, userId, countId }) {
             let clampNote = null;
             if (change < 0) {
                 const available = await currentQuantity(organizationId, count.branchId, item._id, session);
-                if (-change > available) {
-                    clampNote = `Removal of ${-change} clamped to ${available} (only ${available} in stock at approval)`;
+                if (roundQty(-change) > available) {
+                    clampNote = `Removal of ${roundQty(-change)} clamped to ${available} (only ${available} in stock at approval)`;
                     change = -available;
                 }
             }
@@ -174,7 +183,7 @@ export async function approveCount({ organizationId, userId, countId }) {
                     + (clampNote ? `. ${clampNote}` : ""),
                 status: "applied",
                 unitCost,
-                value: round2(Math.abs(change) * unitCost),
+                value: lineAmount(Math.abs(change), unitCost),
                 stockCountId: count._id,
                 createdBy: userId,
                 approvedBy: userId,

@@ -9,6 +9,9 @@ import MonthClose from "../Schemas/monthClose.js";
 import DayClose from "../Schemas/dayClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
+import { assertQtyForUnit, roundQty, lineAmount, QTY_MIN } from "../utils/quantity.js";
+import Organization from "../Schemas/organization.js";
+import { assertDiscountRules, assertNotBelowCost } from "./discountRules.js";
 import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
@@ -97,6 +100,7 @@ async function createSaleInSession(input, session) {
         organizationId, userId, branchId, paymentType, customerId,
         items, amountPaid, discount = 0, note, idempotencyKey,
         offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
+        role = "cashier",
     } = input;
     // Offline: the effective time of every record (null = now, set by Mongoose).
     const at = timing?.createdAt ? { createdAt: timing.createdAt } : {};
@@ -130,6 +134,16 @@ async function createSaleInSession(input, session) {
     const missing = requestedIds.find((id) => !itemMap.has(id));
     if (missing) throw new AppError(400, `Item not found or inactive: ${missing}`);
 
+    // Quantities: a whole-unit item (piece, bag, box) takes whole numbers.
+    // An offline sale already happened at the counter, so it is never refused
+    // for this; its quantity is just rounded to 3 decimals (never to zero).
+    const lineQty = items.map((l, i) => {
+        if (offline) return Math.max(QTY_MIN, roundQty(l.quantity));
+        const item = itemMap.get(l.itemId.toString());
+        assertQtyForUnit(item.unit, l.quantity, { field: `items.${i}.quantity`, itemName: item.name });
+        return roundQty(l.quantity);
+    });
+
     // ── Customer ───────────────────────────────────────────────────────────
     let customer = null;
     if (customerId) {
@@ -141,13 +155,25 @@ async function createSaleInSession(input, session) {
     }
 
     // ── Totals (checked before any write) ─────────────────────────────────
-    const subtotal = round2(items.reduce((s, l) => s + round2(l.quantity * l.sellingPrice), 0));
+    const subtotal = round2(items.reduce((s, l, i) => s + lineAmount(lineQty[i], l.sellingPrice), 0));
     const totalAmount = round2(subtotal - discount);
     const paid = round2(amountPaid);
 
     if (totalAmount < 0) {
         throw new AppError(400, "Discount cannot be more than the subtotal", { code: "BUSINESS_RULE", field: "discount" });
     }
+    // Discount limits (owner: none, but nobody sells free or over 100%).
+    // Online a broken rule refuses the sale; offline it only adds review
+    // reasons, because the sale already happened at the counter.
+    const isOwner = role === "admin";
+    const discountOrg = !isOwner && discount > 0
+        ? await Organization.findById(organizationId)
+            .select("discountLimitManager discountLimitCashier").session(session).lean()
+        : null;
+    const discountReasons = assertDiscountRules({
+        role, org: discountOrg, subtotal, discount, totalAmount, offline,
+    });
+
     if (paymentType === "cash" && paid !== totalAmount) {
         throw new AppError(400, `Cash sales require full payment. Expected ${totalAmount}, received ${amountPaid}`,
             { code: "BUSINESS_RULE", field: "amountPaid" });
@@ -173,10 +199,11 @@ async function createSaleInSession(input, session) {
 
     let anyShort = false;
     let anyPriceChanged = false;
+    let totalCost = 0;
 
-    for (const line of items) {
+    for (const [lineIndex, line] of items.entries()) {
         const item = itemMap.get(line.itemId.toString());
-        const qty = line.quantity;
+        const qty = lineQty[lineIndex];
 
         // Price rights: online, a different price is refused; offline the
         // counter may have charged an older cached price, so the sale is kept
@@ -199,7 +226,8 @@ async function createSaleInSession(input, session) {
             : { ...(await removeStockFIFO({ organizationId, branchId, item, qty, userId, session })), taken: qty, short: 0 };
         const shortQty = taken.short;
         if (shortQty > 0) anyShort = true;
-        const lineCost = taken.totalCost + shortQty * item.costPrice;
+        const lineCost = taken.totalCost + round2(shortQty * item.costPrice);
+        totalCost += lineCost;
 
         saleItems.push({
             itemId: item._id,
@@ -207,7 +235,7 @@ async function createSaleInSession(input, session) {
             quantity: qty,
             sellingPrice: line.sellingPrice,
             costPriceAtSale: round2(lineCost / qty),
-            lineTotal: round2(qty * line.sellingPrice),
+            lineTotal: lineAmount(qty, line.sellingPrice),
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
             ...(priceChanged ? { listPrice: round2(item.sellingPrice) } : {}),
@@ -228,6 +256,17 @@ async function createSaleInSession(input, session) {
             });
         }
     }
+
+    // Below cost (FIFO cost of what was taken): refused online for non-owners
+    // (the transaction rolls the stock back), flagged offline.
+    const belowCost = assertNotBelowCost({ role, totalAmount, totalCost, offline });
+    const reviewReasons = [
+        ...(anyShort ? ["short_stock"] : []),
+        ...(anyPriceChanged ? ["price_changed"] : []),
+        ...(afterDayClose ? ["day_closed"] : []),
+        ...discountReasons,
+        ...(belowCost ? ["below_cost"] : []),
+    ];
 
     const balanceDue = round2(totalAmount - paid);
 
@@ -252,14 +291,10 @@ async function createSaleInSession(input, session) {
             soldAtOriginal: timing?.soldAtOriginal ?? null,
             offlineNote: timing?.offlineNote ?? null,
         } : {}),
-        ...(anyShort || anyPriceChanged || afterDayClose ? {
+        ...(reviewReasons.length ? {
             needsReview: true,
             reviewStatus: "pending",
-            reviewReasons: [
-                ...(anyShort ? ["short_stock"] : []),
-                ...(anyPriceChanged ? ["price_changed"] : []),
-                ...(afterDayClose ? ["day_closed"] : []),
-            ],
+            reviewReasons,
         } : {}),
         ...(afterDayClose ? { afterDayClose: true } : {}),
         ...at,

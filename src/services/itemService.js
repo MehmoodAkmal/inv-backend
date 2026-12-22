@@ -4,6 +4,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, runInTransaction } from "../utils/transaction.js";
 import { requireActiveBranch } from "./inventoryCore.js";
 import { addStockInSession } from "./stockService.js";
+import { assertQtyForUnit } from "../utils/quantity.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -194,8 +195,9 @@ async function createInSession(input, session) {
     }
 
     // Check every branch first, so the message names the problem clearly.
-    for (const row of openingStock) {
+    for (const [i, row] of openingStock.entries()) {
         await requireActiveBranch(organizationId, row.branchId, session, "Branch for opening stock");
+        assertQtyForUnit(value.unit || "piece", row.quantity, { field: `openingStock.${i}.quantity`, itemName: value.name });
     }
 
     const [item] = await Item.create([{
@@ -213,6 +215,7 @@ async function createInSession(input, session) {
             itemId: item._id,
             branchId: row.branchId,
             quantity: row.quantity,
+            opening: true,
         }, session);
         results.push({ branchId: row.branchId, quantity: row.quantity });
     }

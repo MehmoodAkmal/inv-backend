@@ -3,6 +3,8 @@ import Branch from "../Schemas/branch.js";
 import { createEmployeeSchema, updateEmployeeSchema } from "../validation/employee.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { resolvePhoneUpdate } from "../utils/phone.js";
+import { AppError, sendError } from "../utils/transaction.js";
 
 
 // POST /employees — admin only
@@ -78,10 +80,18 @@ export const updateEmployee = async (req, res) => {
         const employee = await Employee.findOne({ _id: id, organizationId });
         if (!employee) return fail(res, 404, "Employee not found");
 
+        // The phone is checked only when it changed (an old bad number never blocks other edits).
+        const set = { ...value };
+        const phone = resolvePhoneUpdate(employee.phone, set.phone);
+        if (phone === undefined) delete set.phone; else set.phone = phone;
+        if (!Object.keys(set).length) {
+            return res.status(200).json({ success: true, message: "Employee updated successfully", data: employee });
+        }
+
         const updated = await Employee.findByIdAndUpdate(
             id,
-            { $set: value },
-            { new: true, runValidators: true }
+            { $set: set },
+            { returnDocument: "after", runValidators: true }
         );
 
         return res.status(200).json({
@@ -90,6 +100,7 @@ export const updateEmployee = async (req, res) => {
             data:    updated,
         });
     } catch (err) {
+        if (err instanceof AppError) return sendError(res, err, "updateEmployee");
         console.error("updateEmployee error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }

@@ -452,7 +452,7 @@ export const updateOrganizationPlan = async (req, res) => {
         const org = await Organization.findByIdAndUpdate(
             id,
             { $set: update },
-            { new: true, runValidators: true, projection: { renewals: 0 } }
+            { returnDocument: "after", runValidators: true, projection: { renewals: 0 } }
         ).lean();
         if (!org) return fail(res, 404, "Organization not found");
 
@@ -529,7 +529,7 @@ export const renewOrganization = async (req, res) => {
                 $set:  { paidUntil: to, subscriptionType: "paid" },
                 $push: { renewals: { $each: [renewal], $slice: -24 } },
             },
-            { new: true, runValidators: true, projection: { renewals: 0 } }
+            { returnDocument: "after", runValidators: true, projection: { renewals: 0 } }
         ).lean();
         if (!org) throw stale();
 

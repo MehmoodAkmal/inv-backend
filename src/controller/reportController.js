@@ -9,7 +9,9 @@ import Branch from "../Schemas/branch.js";
 import Item from "../Schemas/item.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
-import { emptyReturns, returnsBy, returnTotals } from "../services/reportCore.js";
+import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../services/reportCore.js";
+import { todayTill } from "../services/dayCloseService.js";
+import { canSeeCost } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -93,6 +95,18 @@ async function netSalePnL(saleMatch, returnMatch) {
     };
 }
 
+/**
+ * Stock lost / found in an inclusive [start, end] range (the old reports use
+ * UTC day edges): one shared rule from reportCore. Returns
+ * { total: {stockLost, stockFound}, byBranch: Map }.
+ */
+async function legacyStockLoss(orgId, branchId, start, end) {
+    const byBranch = await stockLossByBranch(orgId, branchId, { start, end: new Date(end.getTime() + 1) });
+    const total = { stockLost: 0, stockFound: 0 };
+    for (const v of byBranch.values()) { total.stockLost += v.stockLost; total.stockFound += v.stockFound; }
+    return { total: { stockLost: r2(total.stockLost), stockFound: r2(total.stockFound) }, byBranch };
+}
+
 // ── Expense aggregation helper ─────────────────────────────────────────────
 async function totalExpensesAgg(matchStage) {
     const result = await Expense.aggregate([
@@ -158,15 +172,17 @@ export const getProfitLoss = async (req, res) => {
             : { organizationId: orgId };
 
         // Run all aggregations in parallel
-        const [pnl, totalExpenses, totalSalaries, totalOutstandingCredit] = await Promise.all([
+        const [pnl, totalExpenses, totalSalaries, totalOutstandingCredit, stockLoss] = await Promise.all([
             netSalePnL(saleMatcher, returnMatcher),
             totalExpensesAgg(expenseMatcher),
             totalSalariesAgg(salaryMatcher),
             outstandingCredit(creditFilter),
+            legacyStockLoss(orgId, branchId, start, end),
         ]);
+        const { stockLost, stockFound } = stockLoss.total;
 
         const grossProfit = r2(pnl.totalRevenue - pnl.totalCOGS);
-        const netProfit   = r2(grossProfit - totalExpenses - totalSalaries);
+        const netProfit   = r2(grossProfit - totalExpenses - totalSalaries - stockLost + stockFound);
 
         return res.status(200).json({
             success: true,
@@ -186,6 +202,9 @@ export const getProfitLoss = async (req, res) => {
                 // Operating costs
                 totalExpenses,
                 totalSalaries,
+                // Stock lost (adjustments out, transfer shortage, written-off returns) and found
+                stockLost,
+                stockFound,
                 // Net
                 netProfit,
                 // Returns in the period (already subtracted above)
@@ -257,6 +276,9 @@ export const getBranchComparison = async (req, res) => {
             { $group: { _id: "$branchId", totalSalaries: { $sum: "$amount" } } },
         ]);
 
+        // ── Stock lost / found per branch ─────────────────────────────────
+        const stockLossMap = (await legacyStockLoss(orgId, null, start, end)).byBranch;
+
         // ── All branches for this org ─────────────────────────────────────
         const branches = await Branch.find({ organizationId: orgId }).lean();
 
@@ -278,7 +300,8 @@ export const getBranchComparison = async (req, res) => {
             const grossProfit   = r2(totalRevenue - totalCOGS);
             const totalExpenses = r2(e.totalExpenses ?? 0);
             const totalSalaries = r2(sal.totalSalaries ?? 0);
-            const netProfit     = r2(grossProfit - totalExpenses - totalSalaries);
+            const loss          = stockLossMap.get(key) ?? { stockLost: 0, stockFound: 0 };
+            const netProfit     = r2(grossProfit - totalExpenses - totalSalaries - loss.stockLost + loss.stockFound);
 
             return {
                 branchId:         branch._id,
@@ -291,6 +314,8 @@ export const getBranchComparison = async (req, res) => {
                 grossProfit,
                 totalExpenses,
                 totalSalaries,
+                stockLost:        loss.stockLost,
+                stockFound:       loss.stockFound,
                 netProfit,
                 totalReturns:     ret.amount,
                 returns:          ret,
@@ -524,8 +549,18 @@ export const getDashboardSummary = async (req, res) => {
         });
 
         const today     = todaySalesAgg[0]  ?? {};
+        // A6: the till uses the same maths as Close the day (expectedCash).
+        const till = await todayTill({ organizationId, branchIds: branchId ? [String(branchId)] : null });
         const yesterdayData = yesterdaySalesAgg[0] ?? {};
         const month     = monthSalesAgg[0]  ?? {};
+        // Item 8: the cost of returned goods is purchase cost; without cost rights
+        // (a cashier) the returns blocks keep count, amounts and units only.
+        const seeCost = await canSeeCost(req);
+        const dashReturns = (r) => {
+            if (seeCost) return r;
+            const { cost, writtenOffCost, ...rest } = r; // eslint-disable-line no-unused-vars
+            return rest;
+        };
 
         return res.status(200).json({
             success: true,
@@ -538,19 +573,27 @@ export const getDashboardSummary = async (req, res) => {
                     totalAmount:      r2((today.totalAmount  ?? 0) - todayReturns.amount),
                     cashSales:        r2((today.cashAmount   ?? 0) - todayReturns.cashAmount),
                     creditSales:      r2((today.creditAmount ?? 0) - todayReturns.creditAmount),
-                    returns:          todayReturns,
+                    returns:          dashReturns(todayReturns),
+                    till: {
+                        salesToday:           r2((today.totalAmount ?? 0) - todayReturns.amount),
+                        cashInDrawerNow:      till.cashInDrawerNow,
+                        otherAccounts:        till.otherAccounts,
+                        owedFromToday:        till.owedFromToday,
+                        cashSalesInDrawer:    till.cashSalesInDrawer,
+                        customerPaymentsCash: till.customerPaymentsCash,
+                    },
                 },
                 yesterday: {
                     saleCount:        yesterdayData.count        ?? 0,
                     totalAmount:      r2((yesterdayData.totalAmount  ?? 0) - yesterdayReturns.amount),
                     cashSales:        r2((yesterdayData.cashAmount   ?? 0) - yesterdayReturns.cashAmount),
                     creditSales:      r2((yesterdayData.creditAmount ?? 0) - yesterdayReturns.creditAmount),
-                    returns:          yesterdayReturns,
+                    returns:          dashReturns(yesterdayReturns),
                 },
                 thisMonth: {
                     saleCount:   month.count       ?? 0,
                     totalAmount: r2((month.totalAmount ?? 0) - monthReturns.amount),
-                    returns:     monthReturns,
+                    returns:     dashReturns(monthReturns),
                 },
                 trend7Days:            trend,
                 lowStockItemCount:      lowStockCount[0]?.total  ?? 0,
@@ -693,6 +736,7 @@ export const getComprehensiveReport = async (req, res) => {
             returnsByCategoryAgg,
             returnsTimeline,
             returnsByBranch,
+            stockLoss,
         ] = await Promise.all([
             // Sales Summary, COGS & Top 5 items
             Sale.aggregate([
@@ -918,7 +962,11 @@ export const getComprehensiveReport = async (req, res) => {
             !targetBranchId
                 ? returnsBy({ organizationId: orgId, createdAt: { $gte: start, $lte: end } }, "$branchId")
                 : Promise.resolve(new Map()),
+
+            // Stock lost / found (one shared rule, see reportCore.stockLossByBranch)
+            legacyStockLoss(orgId, targetBranchId, start, end),
         ]);
+        const { stockLost, stockFound } = stockLoss.total;
 
         // 4. Synthesize financial metrics
         const saleSummary = salesAgg[0]?.summary[0] ?? {};
@@ -967,7 +1015,7 @@ export const getComprehensiveReport = async (req, res) => {
         const totalSalaries      = r2(salariesAgg[0]?.total ?? 0);
         const totalOperatingCost = r2(totalExpenses + totalSalaries);
 
-        const netProfit          = r2(grossProfit - totalOperatingCost);
+        const netProfit          = r2(grossProfit - totalOperatingCost - stockLost + stockFound);
         const netMarginPct       = totalRevenue > 0 ? r2((netProfit / totalRevenue) * 100) : 0;
 
         // Inventory snapshot
@@ -1051,7 +1099,8 @@ export const getComprehensiveReport = async (req, res) => {
                 const bGross = r2(bRev - bCogs);
                 const bExp  = r2(bExpMap[bId] ?? 0);
                 const bSal  = r2(bSalMap[bId] ?? 0);
-                const bNet  = r2(bGross - bExp - bSal);
+                const bLoss = stockLoss.byBranch.get(bId) ?? { stockLost: 0, stockFound: 0 };
+                const bNet  = r2(bGross - bExp - bSal - bLoss.stockLost + bLoss.stockFound);
                 return {
                     branchId:        bId,
                     name:            branch.name,
@@ -1061,6 +1110,8 @@ export const getComprehensiveReport = async (req, res) => {
                     grossProfit:     bGross,
                     expenses:        bExp,
                     salaries:        bSal,
+                    stockLost:       bLoss.stockLost,
+                    stockFound:      bLoss.stockFound,
                     netProfit:       bNet,
                     saleCount:       s.saleCount ?? 0,
                     returns:         bRet.amount,
@@ -1090,6 +1141,8 @@ export const getComprehensiveReport = async (req, res) => {
                     totalExpenses,
                     totalSalaries,
                     totalOperatingCost,
+                    stockLost,
+                    stockFound,
                     netProfit,
                     netMarginPct,
                     totalReturns:       periodReturns.amount,

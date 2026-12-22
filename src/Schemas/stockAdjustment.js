@@ -59,6 +59,8 @@ const stockAdjustmentSchema = new mongoose.Schema({
 
 stockAdjustmentSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
 stockAdjustmentSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
+// Legacy P&L stock lost / found: applied adjustments of a branch by appliedAt.
+stockAdjustmentSchema.index({ organizationId: 1, branchId: 1, status: 1, appliedAt: 1 });
 
 const StockAdjustment = mongoose.model("StockAdjustment", stockAdjustmentSchema);
 export default StockAdjustment;

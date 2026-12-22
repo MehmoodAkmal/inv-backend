@@ -23,6 +23,12 @@ after(async () => { await stopApp(); });
 let n = 0;
 const key = () => ({ "Idempotency-Key": `start-${Date.now()}-${++n}` });
 const must = (res, status = 201) => { assert.equal(res.status, status, res.body?.message); return res.body.data; };
+/** A typed 0 for every account the proposal left blank (what the owner does when there is none). */
+const zeroAmounts = async (ctx, extra = []) => {
+    const { typedAccounts } = await buildProposal(ctx.org._id);
+    const given = new Set(extra.map((e) => e.accountId));
+    return [...extra, ...typedAccounts.filter((a) => a.required && !given.has(a.accountId)).map((a) => ({ accountId: a.accountId, amount: 0 }))];
+};
 const typedOf = (proposal, name) => proposal.typedAccounts.find((a) => a.name === name);
 
 /** The worked example of plan section 7 (all figures in rupees), built through the API. */
@@ -64,7 +70,7 @@ describe("opening proposal and Start: the worked example", () => {
 
         // The typed fields: both drawers, HBL, JazzCash, Cash with owner. Drawers have no close yet.
         assert.equal(p.typedAccounts.length, 5);
-        assert.ok(p.typedAccounts.every((a) => a.amount === 0 && a.prefilled === false));
+        assert.ok(p.typedAccounts.every((a) => a.amount === null && a.prefilled === false && a.required === true), "a blank is null, never 0");
         const drawer1 = p.typedAccounts.find((a) => a.isDrawer && a.branchId === id(B1));
         const drawer2 = p.typedAccounts.find((a) => a.isDrawer && a.branchId === id(B2));
         const cwo = p.typedAccounts.find((a) => a.isCashWithOwner);
@@ -150,7 +156,7 @@ describe("opening proposal and Start: the worked example", () => {
         assert.equal(un.rows, 2);
 
         // Start gives the unbatched stock opening lots (fillBatchGaps) and the figures do not move.
-        const amounts = [];
+        const amounts = await zeroAmounts(ctx);
         const res = must(await ctx.api.post("/ledger/start", { confirm: true, amounts, proposalHash: p.proposalHash }, key()), 201);
         assert.equal(res.openingLots.created, 2);
         assert.ok(await StockBatch.exists({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: L._id, batchNumber: /^GOLIVE-/ }));
@@ -172,7 +178,7 @@ describe("Start: guards", () => {
         assert.equal(p.preflight.blocks[0].code, "LEDGER_PENDING_CLOSES");
         assert.equal(p.preflight.blocks[0].count, 1);
 
-        const res = await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p.proposalHash }, key());
+        const res = await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash }, key());
         assert.equal(res.status, 409);
         assert.equal(res.body.code, "LEDGER_PENDING_CLOSES");
         assert.equal((await Organization.findById(ctx.org._id).lean()).ledger, undefined, "nothing was written");
@@ -180,14 +186,14 @@ describe("Start: guards", () => {
         must(await ctx.api.post(`/day-close/${close.id}/approve`, {}), 200);
         const p2 = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         assert.equal(p2.preflight.canStart, true);
-        must(await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p2.proposalHash }, key()), 201);
+        must(await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p2.proposalHash }, key()), 201);
     });
 
     test("a second Start is 409 LEDGER_STARTED; the same Idempotency-Key replays the first result with 200", async () => {
         const { ctx, hbl } = await workedExample();
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         const k = key();
-        const body = { confirm: true, amounts: [{ accountId: id(hbl), amount: 1000 }], proposalHash: p.proposalHash };
+        const body = { confirm: true, amounts: await zeroAmounts(ctx, [{ accountId: id(hbl), amount: 1000 }]), proposalHash: p.proposalHash };
         const first = must(await ctx.api.post("/ledger/start", body, k), 201);
 
         const replay = await ctx.api.post("/ledger/start", body, k);
@@ -210,7 +216,7 @@ describe("Start: guards", () => {
     test("two Starts at once: exactly one wins", async () => {
         const { ctx } = await workedExample();
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
-        const body = { confirm: true, amounts: [], proposalHash: p.proposalHash };
+        const body = { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash };
         const results = await Promise.all([1, 2, 3].map(() => ctx.api.post("/ledger/start", body, key())));
         assert.deepEqual(results.map((r) => r.status).sort(), [201, 409, 409]);
         assert.equal(await JournalEntry.countDocuments({ organizationId: ctx.org._id, postingKey: "opening" }), 1);
@@ -221,7 +227,7 @@ describe("Start: guards", () => {
         const { ctx, B1, item } = await workedExample();
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         await stockIn(ctx, item._id, 1, 100, B1._id); // the figures move
-        const res = await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p.proposalHash }, key());
+        const res = await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash }, key());
         assert.equal(res.status, 409);
         assert.equal(res.body.code, "PROPOSAL_CHANGED");
         assert.notEqual(res.body.proposal.proposalHash, p.proposalHash);
@@ -230,7 +236,7 @@ describe("Start: guards", () => {
         assert.equal(org.ledger, undefined);
         assert.equal(await JournalEntry.countDocuments({ organizationId: ctx.org._id }), 0);
         // With the fresh hash it goes through.
-        must(await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: res.body.proposal.proposalHash }, key()), 201);
+        must(await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: res.body.proposal.proposalHash }, key()), 201);
     });
 
     test("fillBatchGaps runs during Start (legacy stock gets a GOLIVE- lot at the item's cost, before FIFO's oldest lot)", async () => {
@@ -241,7 +247,7 @@ describe("Start: guards", () => {
         await Stock.collection.updateOne({ organizationId: ctx.org._id, branchId: ctx.branch._id, itemId: new mongoose.Types.ObjectId(L._id) }, { $set: { quantity: 10 } }); // 6 units with no lot
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         assert.equal(p.lines.find((l) => l.account === "inventory").amount, 4 * 55 + 6 * 40);
-        const res = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p.proposalHash }, key()), 201);
+        const res = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash }, key()), 201);
         assert.equal(res.openingLots.created, 1);
         assert.equal(res.openingLots.value, 240);
         const gap = await StockBatch.findOne({ organizationId: ctx.org._id, itemId: L._id, batchNumber: /^GOLIVE-/ }).lean();
@@ -279,7 +285,7 @@ describe("Start: guards", () => {
         }
         res = await post([], { confirm: false });
         assert.equal(res.status, 400);
-        res = await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p.proposalHash });
+        res = await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash });
         assert.equal(res.status, 400, "the Idempotency-Key is required");
         assert.equal((await Organization.findById(ctx.org._id).lean()).ledger, undefined);
     });
@@ -301,7 +307,7 @@ describe("Start: guards", () => {
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         assert.equal(p.lines.length, 0);
         assert.equal(p.ownerCapital.amount, 0);
-        const res = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: p.proposalHash }, key()), 201);
+        const res = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash }, key()), 201);
         assert.equal(res.openingEntryId, null);
         assert.equal(res.capital, 0);
         assert.equal(await JournalEntry.countDocuments({ organizationId: ctx.org._id }), 0);
@@ -325,7 +331,9 @@ describe("opening drawer prefill", () => {
         assert.equal(d1.amount, 500);
         assert.equal(d1.prefilled, true);
         assert.match(d1.source, /2026-12-12/);
-        assert.equal(d2.amount, 0);
+        assert.equal(d2.amount, null);
+        assert.equal(d2.required, true);
+        assert.equal(d1.required, false);
         assert.equal(d2.prefilled, false);
         assert.match(d2.source, /did not record/);
         assert.equal(p.ownerCapital.amount, 500, "the prefilled cash is in the capital");
@@ -340,7 +348,7 @@ describe("the go-live race: no event is lost between the snapshot and the start"
         const customer = must(await ctx.api.post("/customers", { branchId: id(B1), name: "Late", openingBalance: 0 }));
         const proposalHash = await hashOf(ctx);
         await startForOwner({
-            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: [], proposalHash, idempotencyKey: "race-1", drain: 0,
+            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: await zeroAmounts(ctx), proposalHash, idempotencyKey: "race-1", drain: 0,
             beforeOpening: async () => {
                 // The ledger is on (phase 1 committed): these post themselves.
                 must(await ctx.api.post("/sales", { branchId: id(B1), paymentType: "cash", amountPaid: 300, items: [{ itemId: item._id, quantity: 2, sellingPrice: 150 }] }));
@@ -366,7 +374,7 @@ describe("the go-live race: no event is lost between the snapshot and the start"
 
         let committedDuringDrain = false;
         await startForOwner({
-            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: [], proposalHash, idempotencyKey: "race-2", drain: 0,
+            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: await zeroAmounts(ctx), proposalHash, idempotencyKey: "race-2", drain: 0,
             beforeOpening: async () => {
                 await session.commitTransaction(); // lands in the drain window, before the opening snapshot
                 await session.endSession();
@@ -388,7 +396,7 @@ describe("the go-live race: no event is lost between the snapshot and the start"
         let closeId;
         await startForOwner({
             organizationId: ctx.org._id, userId: ctx.admin._id,
-            amounts: [], proposalHash, idempotencyKey: "race-3", drain: 0,
+            amounts: await zeroAmounts(ctx), proposalHash, idempotencyKey: "race-3", drain: 0,
             beforeOpening: async () => {
                 closeId = must(await ctx.api.post("/day-close", { branchId: id(B1), countedCash: 100, leftInDrawer: 40, openingCash: 100 })).id;
                 assert.equal(await JournalEntry.countDocuments({ organizationId: ctx.org._id, sourceType: "day_close" }), 0, "waiting for the opening");
@@ -406,7 +414,7 @@ describe("Start survives a crash between the phases", () => {
         const { ctx, B1, item } = await workedExample();
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         await assert.rejects(startForOwner({
-            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: [], proposalHash: p.proposalHash, idempotencyKey: "crash-1", drain: 0,
+            organizationId: ctx.org._id, userId: ctx.admin._id, amounts: await zeroAmounts(ctx), proposalHash: p.proposalHash, idempotencyKey: "crash-1", drain: 0,
             beforeOpening: async () => { throw new Error("the function was killed"); },
         }), /killed/);
 
@@ -422,12 +430,103 @@ describe("Start survives a crash between the phases", () => {
         // The proposal can still be read, and Start (any key) resumes.
         const again = must(await ctx.api.get("/ledger/opening-proposal"), 200);
         assert.equal(again.openingPending, true);
-        const done = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: again.proposalHash }, key()), 201);
+        const done = must(await ctx.api.post("/ledger/start", { confirm: true, amounts: await zeroAmounts(ctx), proposalHash: again.proposalHash }, key()), 201);
         assert.equal(done.resumed, true);
         assert.equal(must(await ctx.api.get("/ledger/status"), 200).openingPending, false);
         const checked = await checkLedger({ organizationId: ctx.org._id });
         assert.equal(checked.ok, true, JSON.stringify(checked.checks.filter((c) => !c.ok)));
         // A second finish is refused.
         assert.equal((await ctx.api.post("/ledger/start", { confirm: true, amounts: [], proposalHash: again.proposalHash }, key())).status, 409);
+    });
+});
+
+describe("Start: a blank amount is never silently 0 (item 9)", () => {
+    const post = (ctx, amounts, hash, k = key()) => ctx.api.post("/ledger/start", { confirm: true, amounts, proposalHash: hash }, k);
+    const notStarted = async (ctx) => assert.equal((await Organization.findById(ctx.org._id).lean()).ledger, undefined, "nothing was written");
+
+    test("the proposal lists every account with its branch and a null amount, and the hash ignores amounts", async () => {
+        const { ctx, B2 } = await workedExample();
+        const p1 = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        assert.equal(p1.typedAccounts.length, 5);
+        for (const a of p1.typedAccounts) {
+            assert.ok(a.name);
+            assert.strictEqual(a.amount, null);
+            assert.equal(a.required, true);
+        }
+        assert.equal(p1.typedAccounts.find((a) => a.name === "JazzCash").branchName, "Gulshan");
+        assert.equal(p1.typedAccounts.find((a) => a.isCashWithOwner).branchName, null);
+        assert.equal(p1.typedAccounts.find((a) => a.isDrawer && a.branchId === id(B2)).branchName, "Gulshan");
+        const p2 = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        assert.equal(p1.proposalHash, p2.proposalHash, "unchanged and stable");
+        assert.equal(p1.ownerCapital.amount, 1870000, "null counts as 0 in the capital figure");
+    });
+
+    test("null, blank, text and a missing amount are refused with a clear message on the row", async () => {
+        const { ctx, hbl } = await workedExample();
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        for (const bad of [null, "", "  ", "abc", undefined]) {
+            const res = await post(ctx, [{ accountId: id(hbl), amount: bad }], p.proposalHash);
+            assert.equal(res.status, 400, `amount ${JSON.stringify(bad)}`);
+            assert.equal(res.body.code, "VALIDATION_ERROR");
+            assert.match(res.body.errors["amounts.0.amount"], /Type an amount/);
+        }
+        await notStarted(ctx);
+    });
+
+    test("an account left out of the amounts is refused (400 BUSINESS_RULE) and names what is missing", async () => {
+        const { ctx, hbl, jazz } = await workedExample();
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        let res = await post(ctx, [], p.proposalHash);
+        assert.equal(res.status, 400);
+        assert.equal(res.body.code, "BUSINESS_RULE");
+        assert.ok(res.body.errors.amounts);
+        assert.equal(res.body.missing.length, 5);
+
+        const some = await zeroAmounts(ctx, [{ accountId: id(hbl), amount: 5 }]);
+        const without = some.filter((a) => a.accountId !== id(jazz));
+        res = await post(ctx, without, p.proposalHash);
+        assert.equal(res.status, 400);
+        assert.deepEqual(res.body.missing.map((m) => m.name), ["JazzCash"]);
+        assert.equal(res.body.missing[0].branchName, "Gulshan");
+        assert.match(res.body.message, /JazzCash \(Gulshan\)/);
+        await notStarted(ctx);
+    });
+
+    test("an explicit 0 is accepted and every typed amount lands in the books", async () => {
+        const { ctx, hbl, jazz } = await workedExample();
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        const amounts = await zeroAmounts(ctx, [{ accountId: id(hbl), amount: 2500 }]);
+        assert.equal(amounts.find((a) => a.accountId === id(jazz)).amount, 0);
+        const data = must(await post(ctx, amounts, p.proposalHash), 201);
+        assert.equal(data.capital, 1870000 + 2500);
+    });
+
+    test("a drawer prefilled from a day close is not required; the other accounts still are", async () => {
+        const ctx = await seedOrg();
+        must(await ctx.api.post("/day-close", { branchId: id(ctx.branch), date: "2026-12-12", countedCash: 800, leftInDrawer: 500, openingCash: 800 }));
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        const drawer = p.typedAccounts.find((a) => a.isDrawer);
+        const cwo = p.typedAccounts.find((a) => a.isCashWithOwner);
+        assert.equal(drawer.amount, 500);
+        assert.equal(drawer.required, false);
+        let res = await post(ctx, [], p.proposalHash);
+        assert.equal(res.status, 400);
+        assert.deepEqual(res.body.missing.map((m) => m.accountId), [cwo.accountId]);
+        // Sending the prefilled number back as typed keeps it.
+        const data = must(await post(ctx, [{ accountId: drawer.accountId, amount: 500 }, { accountId: cwo.accountId, amount: 0 }], p.proposalHash), 201);
+        assert.equal(data.capital, 500);
+    });
+
+    test("Idempotency-Key unchanged: same key replays 200, header still required", async () => {
+        const { ctx } = await workedExample();
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        const amounts = await zeroAmounts(ctx);
+        const k = key();
+        const first = must(await post(ctx, amounts, p.proposalHash, k), 201);
+        const replay = await post(ctx, amounts, p.proposalHash, k);
+        assert.equal(replay.status, 200);
+        assert.equal(replay.body.data.openingEntryId, first.openingEntryId);
+        const none = await ctx.api.post("/ledger/start", { confirm: true, amounts, proposalHash: p.proposalHash });
+        assert.equal(none.status, 400, "the Idempotency-Key header is still required");
     });
 });

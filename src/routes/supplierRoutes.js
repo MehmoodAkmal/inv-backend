@@ -1,6 +1,6 @@
 import express from "express";
 import {
-    createSupplier, getSuppliers, getSupplier, updateSupplier, deactivateSupplier,
+    createSupplier, getSuppliers, getSupplier, updateSupplier, deactivateSupplier, reactivateSupplier,
     getSupplierLedger, paySupplier,
 } from "../controller/supplierController.js";
 import { authentication } from "../middleware/authentication.js";
@@ -27,6 +27,7 @@ const staff = (action) => [
 // GET    /suppliers/:id           suppliers.view
 // PUT    /suppliers/:id           suppliers.edit    { name?, phone?, address? }  (balances can't be edited)
 // DELETE /suppliers/:id           suppliers.edit    deactivate (soft)
+// POST   /suppliers/:id/reactivate suppliers.edit   { confirmDuplicate? }  400 already active; 409 DUPLICATE vs ACTIVE suppliers
 // GET    /suppliers/:id/ledger    suppliers.view    ?page&limit  newest first
 //   data { supplier, entries [{ type opening|purchase|payment, amount, balanceAfter, branchId, refType, refId, note, createdBy, createdAt }] }
 // POST   /suppliers/:id/payments  suppliers.pay     { amount, branchId (owner; staff: own branch), note?, allowAdvance? }
@@ -37,6 +38,7 @@ supplierRouter.get("/suppliers", ...staff("view"), getSuppliers);
 supplierRouter.get("/suppliers/:id", ...staff("view"), getSupplier);
 supplierRouter.put("/suppliers/:id", ...staff("edit"), updateSupplier);
 supplierRouter.delete("/suppliers/:id", ...staff("edit"), deactivateSupplier);
+supplierRouter.post("/suppliers/:id/reactivate", ...staff("edit"), reactivateSupplier);
 supplierRouter.get("/suppliers/:id/ledger", ...staff("view"), getSupplierLedger);
 supplierRouter.post("/suppliers/:id/payments", ...staff("pay"), paySupplier);
 

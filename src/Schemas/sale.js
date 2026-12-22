@@ -19,7 +19,7 @@ const saleItemSchema = new mongoose.Schema({
     quantity: {
         type: Number,
         required: true,
-        min: 1,
+        min: 0.001, // kg and litre items can be sold in fractions (3 decimals)
     },
     sellingPrice: {
         type: Number,
@@ -190,7 +190,7 @@ const saleSchema = new mongoose.Schema({
     // charged a price the seller may not set (price_changed) or landed on a
     // day that was already closed (day_closed, see afterDayClose).
     needsReview:  { type: Boolean, default: false },
-    reviewReasons: { type: [{ type: String, enum: ["short_stock", "price_changed", "day_closed"] }], default: undefined },
+    reviewReasons: { type: [{ type: String, enum: ["short_stock", "price_changed", "day_closed", "discount_high", "below_cost"] }], default: undefined },
     // True when the sale's business day already had a (not rejected) day
     // close at the branch. No default: normal sales don't store the field.
     afterDayClose: { type: Boolean },

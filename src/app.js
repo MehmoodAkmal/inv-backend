@@ -88,6 +88,11 @@ app.get(["/", "/health", "/api/health"], (req, res) => {
   });
 });
 
+// Unknown route: same JSON error contract as every other failure (no HTML page).
+app.use((req, res) => {
+  return res.status(404).json({ success: false, message: "Route not found", code: "NOT_FOUND" });
+});
+
 app.use((err, req, res, next) => {
   if (err.message && err.message.startsWith("Not allowed by CORS")) {
     return res.status(403).json({ success: false, message: err.message });

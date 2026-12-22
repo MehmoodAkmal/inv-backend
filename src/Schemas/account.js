@@ -61,8 +61,11 @@ export const isDrawerKey = (systemKey) => typeof systemKey === "string" && syste
  * which skips Mongoose middleware (see db/backfillMoneyAccounts.js).
  * Upsert on { organizationId, systemKey } with $setOnInsert to stay idempotent.
  */
+/** The generated name of a branch's cash drawer. */
+export const drawerNameFor = (branchName) => (branchName ? `Cash drawer (${String(branchName).trim()})`.slice(0, 80) : "Cash drawer");
+
 export function drawerAccountDoc({ organizationId, branchId, branchName, createdBy = null }) {
-    const name = branchName ? `Cash drawer (${String(branchName).trim()})`.slice(0, 80) : "Cash drawer";
+    const name = drawerNameFor(branchName);
     return {
         organizationId,
         code: `DRAWER-${String(branchId)}`,

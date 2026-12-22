@@ -4,6 +4,7 @@ import { objectId, resolveBranch, failValidation, assertId } from "../utils/cont
 import { validateInput } from "../utils/validation.js";
 import { todayLocal } from "../utils/period.js";
 import * as dayClose from "../services/dayCloseService.js";
+import { redactMoneyOut } from "../utils/dayCloseRedaction.js";
 
 const dateString = () => joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/)
     .messages({ "string.pattern.base": "{#label} must be a date in YYYY-MM-DD format" });
@@ -59,7 +60,7 @@ export const getExpectedCash = async (req, res) => {
         await dayClose.requireBranch(organizationId, branchId);
         const date = dayClose.resolveDay(value.date);
         const data = await dayClose.expectedCash({ organizationId, branchId, date });
-        return res.status(200).json({ success: true, message: "Expected cash calculated", data });
+        return res.status(200).json({ success: true, message: "Expected cash calculated", data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "getExpectedCash");
     }
@@ -84,7 +85,7 @@ export const postDayClose = async (req, res) => {
             userId: req.user.id,
             role: req.user.role,
         });
-        return res.status(201).json({ success: true, message: `Day ${date} closed`, data });
+        return res.status(201).json({ success: true, message: `Day ${date} closed`, data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "postDayClose");
     }
@@ -107,7 +108,7 @@ export const getDayCloses = async (req, res) => {
         }
         const month = value.month || todayLocal().slice(0, 7);
         const data = await dayClose.listMonth({ organizationId, branchId, month });
-        return res.status(200).json({ success: true, message: "Day closes fetched", data });
+        return res.status(200).json({ success: true, message: "Day closes fetched", data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "getDayCloses");
     }
@@ -117,7 +118,7 @@ export const getDayCloses = async (req, res) => {
 export const getPendingCloses = async (req, res) => {
     try {
         const data = await dayClose.listPending({ organizationId: req.user.organizationId });
-        return res.status(200).json({ success: true, message: "Pending day closes fetched", data });
+        return res.status(200).json({ success: true, message: "Pending day closes fetched", data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "getPendingCloses");
     }
@@ -132,7 +133,7 @@ export const approveDayClose = async (req, res) => {
         const data = await dayClose.approveClose({
             organizationId: req.user.organizationId, closeId: req.params.id, userId: req.user.id, note: value.note,
         });
-        return res.status(200).json({ success: true, message: `Day ${data.date} approved`, data });
+        return res.status(200).json({ success: true, message: `Day ${data.date} approved`, data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "approveDayClose");
     }
@@ -147,7 +148,7 @@ export const rejectDayClose = async (req, res) => {
         const data = await dayClose.rejectClose({
             organizationId: req.user.organizationId, closeId: req.params.id, userId: req.user.id, reason: value.reason,
         });
-        return res.status(200).json({ success: true, message: `Day ${data.date} sent back`, data });
+        return res.status(200).json({ success: true, message: `Day ${data.date} sent back`, data: redactMoneyOut(data, req) });
     } catch (err) {
         return sendError(res, err, "rejectDayClose");
     }

@@ -30,7 +30,7 @@ const stockBatchSchema = new mongoose.Schema({
     initialQuantity: {
         type: Number,
         required: true,
-        min: 1,
+        min: 0.001,
     },
     remainingQuantity: {
         type: Number,
@@ -63,6 +63,16 @@ const stockBatchSchema = new mongoose.Schema({
         // Stock in: the money account the paid part came from. Absent = the
         // branch's cash drawer (or nothing paid). No default.
     },
+    clientRequestId: {
+        type: String,
+        trim: true,
+        // Idempotency-Key of POST /stock/add. Optional, no default, no backfill.
+    },
+    clientRequestHash: {
+        type: String,
+        // Fingerprint of the request body saved with the key: the same key with
+        // another body is refused (IDEMPOTENCY_KEY_REUSED).
+    },
 }, { timestamps: true });
 
 // Compound index for ultra-fast FIFO retrieval (oldest active batches first)
@@ -76,6 +86,12 @@ stockBatchSchema.index({
 
 // Index on batch number for quick lookups
 stockBatchSchema.index({ organizationId: 1, batchNumber: 1 });
+
+// One batch per Idempotency-Key per organization (partial: old batches have none).
+stockBatchSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
 
 const StockBatch = mongoose.model("StockBatch", stockBatchSchema);
 export default StockBatch;

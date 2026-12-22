@@ -1,7 +1,8 @@
 import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import Branch from "../Schemas/branch.js";
-import { AppError } from "../utils/transaction.js";
+import { AppError, round2 } from "../utils/transaction.js";
+import { roundQty, QTY_EPS } from "../utils/quantity.js";
 
 /**
  * Low-level stock building blocks shared by sales, transfers, adjustments,
@@ -40,9 +41,12 @@ export async function requireActiveBranch(organizationId, branchId, session, lab
  * allocations: [{ batchId, batchNumber, quantity, costPrice }] oldest first.
  * Throws AppError 400 when there is not enough stock.
  */
-export async function removeStockFIFO({ organizationId, branchId, item, qty, userId, session }) {
+export async function removeStockFIFO({ organizationId, branchId, item, qty: rawQty, userId, session }) {
+    const qty = roundQty(rawQty);
+    // Stock is always a multiple of 0.001 (plus float noise), so the half-step
+    // tolerance only absorbs noise, never a missing unit.
     const stockDoc = await Stock.findOneAndUpdate(
-        { organizationId, branchId, itemId: item._id, quantity: { $gte: qty } },
+        { organizationId, branchId, itemId: item._id, quantity: { $gte: qty - QTY_EPS } },
         { $inc: { quantity: -qty } },
         { returnDocument: "after", session }
     );
@@ -51,18 +55,32 @@ export async function removeStockFIFO({ organizationId, branchId, item, qty, use
             .session(session).lean();
         throw new AppError(
             400,
-            `Insufficient stock for "${item.name}" (available: ${current?.quantity ?? 0})`
+            `Insufficient stock for "${item.name}" (available: ${roundQty(current?.quantity ?? 0)})`
         );
     }
+    const newQuantity = await settleStockQuantity(stockDoc, session);
 
     const { allocations, totalCost } = await allocateFIFO({ organizationId, branchId, item, qty, userId, session });
 
     return {
-        previousQuantity: stockDoc.quantity + qty,
-        newQuantity: stockDoc.quantity,
+        previousQuantity: roundQty(newQuantity + qty),
+        newQuantity,
         allocations,
         totalCost,
     };
+}
+
+/**
+ * After an $inc: when the stored quantity carries float noise (0.30000000000000004),
+ * write it back rounded to 3 decimals. Compare-and-set on the value just read;
+ * only decimal items ever need it. Returns the rounded quantity.
+ */
+export async function settleStockQuantity(stockDoc, session) {
+    const rounded = roundQty(stockDoc.quantity);
+    if (rounded !== stockDoc.quantity) {
+        await Stock.updateOne({ _id: stockDoc._id, quantity: stockDoc.quantity }, { $set: { quantity: rounded } }, { session });
+    }
+    return rounded;
 }
 
 /**
@@ -79,9 +97,9 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
 
     // Legacy stock that was added before batches existed: cover the gap
     // with an opening batch at the item's cost price.
-    const batchQty = batches.reduce((s, b) => s + b.remainingQuantity, 0);
+    const batchQty = roundQty(batches.reduce((s, b) => s + b.remainingQuantity, 0));
     if (batchQty < qty) {
-        const missingQty = qty - batchQty;
+        const missingQty = roundQty(qty - batchQty);
         const [openingBatch] = await StockBatch.create([{
             organizationId, branchId, itemId: item._id,
             batchNumber: `GAPFILL-${Date.now().toString(36).toUpperCase()}`,
@@ -100,8 +118,8 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
     const allocations = [];
     for (const b of batches) {
         if (needed <= 0) break;
-        const take = Math.min(b.remainingQuantity, needed);
-        b.remainingQuantity -= take;
+        const take = roundQty(Math.min(b.remainingQuantity, needed));
+        b.remainingQuantity = roundQty(b.remainingQuantity - take);
         if (b.remainingQuantity <= 0) {
             b.remainingQuantity = 0;
             b.status = "depleted";
@@ -109,10 +127,10 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
         await b.save({ session });
         allocations.push({ batchId: b._id, batchNumber: b.batchNumber, quantity: take, costPrice: b.costPrice });
         totalCost += take * b.costPrice;
-        needed -= take;
+        needed = roundQty(needed - take);
     }
 
-    return { allocations, totalCost };
+    return { allocations, totalCost: round2(totalCost) };
 }
 
 /**
@@ -124,12 +142,13 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
  * Returns { taken, short, previousQuantity, newQuantity, allocations, totalCost }
  * (allocations/totalCost cover only the `taken` units).
  */
-export async function removeAvailableStockFIFO({ organizationId, branchId, item, qty, userId, session }) {
+export async function removeAvailableStockFIFO({ organizationId, branchId, item, qty: rawQty, userId, session }) {
+    const qty = roundQty(rawQty);
     for (let attempt = 0; attempt < 5; attempt += 1) {
         const current = await Stock.findOne({ organizationId, branchId, itemId: item._id })
             .session(session).lean();
-        const available = Math.max(0, current?.quantity ?? 0);
-        const take = Math.min(qty, available);
+        const available = Math.max(0, roundQty(current?.quantity ?? 0));
+        const take = roundQty(Math.min(qty, available));
         if (take <= 0) {
             return { taken: 0, short: qty, previousQuantity: available, newQuantity: available, allocations: [], totalCost: 0 };
         }
@@ -139,12 +158,13 @@ export async function removeAvailableStockFIFO({ organizationId, branchId, item,
             { returnDocument: "after", session }
         );
         if (!stockDoc) continue; // changed meanwhile: read again
+        const newQuantity = Math.max(0, await settleStockQuantity(stockDoc, session));
         const { allocations, totalCost } = await allocateFIFO({ organizationId, branchId, item, qty: take, userId, session });
         return {
             taken: take,
-            short: qty - take,
-            previousQuantity: stockDoc.quantity + take,
-            newQuantity: stockDoc.quantity,
+            short: roundQty(qty - take),
+            previousQuantity: roundQty(newQuantity + take),
+            newQuantity,
             allocations,
             totalCost,
         };
@@ -161,13 +181,14 @@ export async function removeAvailableStockFIFO({ organizationId, branchId, item,
  */
 export async function addStockLots({ organizationId, branchId, itemId, lots, batchPrefix, note, userId, session }) {
     const merged = [];
-    for (const lot of lots) {
+    for (const raw of lots) {
+        const lot = { quantity: roundQty(raw.quantity), costPrice: raw.costPrice };
         if (!(lot.quantity > 0)) continue;
         const last = merged[merged.length - 1];
-        if (last && last.costPrice === lot.costPrice) last.quantity += lot.quantity;
+        if (last && last.costPrice === lot.costPrice) last.quantity = roundQty(last.quantity + lot.quantity);
         else merged.push({ quantity: lot.quantity, costPrice: lot.costPrice });
     }
-    const quantity = merged.reduce((s, l) => s + l.quantity, 0);
+    const quantity = roundQty(merged.reduce((s, l) => s + l.quantity, 0));
     if (quantity <= 0) throw new AppError(400, "Nothing to add");
 
     const batches = await StockBatch.create(merged.map((lot, i) => ({
@@ -187,17 +208,18 @@ export async function addStockLots({ organizationId, branchId, itemId, lots, bat
         { returnDocument: "after", upsert: true, session, setDefaultsOnInsert: false }
     );
 
+    const newQuantity = await settleStockQuantity(stock, session);
     return {
-        previousQuantity: stock.quantity - quantity,
-        newQuantity: stock.quantity,
+        previousQuantity: roundQty(newQuantity - quantity),
+        newQuantity,
         batches,
         quantity,
-        totalCost: merged.reduce((s, l) => s + l.quantity * l.costPrice, 0),
+        totalCost: round2(merged.reduce((s, l) => s + l.quantity * l.costPrice, 0)),
     };
 }
 
 /** Current stock quantity of one item in one branch (0 when no record). */
 export async function currentQuantity(organizationId, branchId, itemId, session) {
     const doc = await Stock.findOne({ organizationId, branchId, itemId }).session(session).lean();
-    return doc?.quantity ?? 0;
+    return roundQty(doc?.quantity ?? 0);
 }

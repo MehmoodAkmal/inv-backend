@@ -9,7 +9,8 @@ import {
   skipSetupStepSchema,
 } from "../validation/account.js";
 import * as setupService from "../services/setupService.js";
-import { sendError } from "../utils/transaction.js";
+import { sendError, AppError } from "../utils/transaction.js";
+import { resolvePhoneUpdate } from "../utils/phone.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { subscriptionSummary } from "../utils/subscriptionAccess.js";
@@ -83,6 +84,8 @@ export const getAccountProfile = async (req, res) => {
               subscriptionStatus: organization.subscriptionStatus,
               maxBranches: organization.maxBranches,
               adjustmentApprovalLimit: organization.adjustmentApprovalLimit ?? 10000,
+              discountLimitManager: organization.discountLimitManager ?? 10,
+              discountLimitCashier: organization.discountLimitCashier ?? 5,
             }
           : null,
         employee: employee
@@ -131,7 +134,9 @@ export const updateAccountProfile = async (req, res) => {
     user.firstName = firstName;
     user.lastName = lastName;
     user.email = email.toLowerCase();
-    user.phone = phone ? phone.trim() : null;
+    // Checked only when the phone changed (an old bad number never blocks other edits).
+    const newPhone = resolvePhoneUpdate(user.phone, phone);
+    if (newPhone !== undefined) user.phone = newPhone;
     await user.save();
 
     // Synchronize linked employee name and phone if one exists
@@ -140,7 +145,7 @@ export const updateAccountProfile = async (req, res) => {
         { userId: user._id },
         {
           name: `${firstName} ${lastName}`.trim(),
-          ...(phone ? { phone: phone.trim() } : {}),
+          ...(newPhone ? { phone: newPhone } : {}),
         }
       );
     } catch (empErr) {
@@ -168,6 +173,7 @@ export const updateAccountProfile = async (req, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof AppError) return sendError(res, error, "updateAccountProfile");
     console.error("updateAccountProfile error:", error);
     return res.status(500).json({ success: false, message: "Failed to update account profile" });
   }
@@ -239,7 +245,8 @@ export const updateOrganizationSettings = async (req, res) => {
     const { error, value } = validateInput(updateOrganizationSchema, req.body);
     if (error) return failValidation(res, error);
 
-    const { name, currency, currencyCode, currencySymbol, adjustmentApprovalLimit } = value;
+    const { name, currency, currencyCode, currencySymbol, adjustmentApprovalLimit,
+      discountLimitManager, discountLimitCashier } = value;
     const resolvedCurrency = {
       code: (currency?.code || currencyCode || "PKR").toUpperCase().trim(),
       symbol: (currency?.symbol || currencySymbol || "Rs.").trim(),
@@ -251,8 +258,10 @@ export const updateOrganizationSettings = async (req, res) => {
         name: name.trim(),
         currency: resolvedCurrency,
         ...(adjustmentApprovalLimit !== undefined ? { adjustmentApprovalLimit } : {}),
+        ...(discountLimitManager !== undefined ? { discountLimitManager } : {}),
+        ...(discountLimitCashier !== undefined ? { discountLimitCashier } : {}),
       },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
 
     if (!updatedOrg) {
@@ -270,6 +279,8 @@ export const updateOrganizationSettings = async (req, res) => {
         subscriptionStatus: updatedOrg.subscriptionStatus,
         maxBranches: updatedOrg.maxBranches,
         adjustmentApprovalLimit: updatedOrg.adjustmentApprovalLimit ?? 10000,
+        discountLimitManager: updatedOrg.discountLimitManager ?? 10,
+        discountLimitCashier: updatedOrg.discountLimitCashier ?? 5,
       },
     });
   } catch (error) {

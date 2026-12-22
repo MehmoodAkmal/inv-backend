@@ -6,6 +6,8 @@ import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
+import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
+import { resolvePhoneUpdate } from "../utils/phone.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -28,11 +30,14 @@ export async function incrementSupplierBalance(supplierId, organizationId, delta
     return rounded;
 }
 
-export async function createSupplier({ organizationId, userId, name, phone, address, openingBalance = 0 }) {
+export async function createSupplier({ organizationId, userId, name, phone, address, openingBalance = 0, confirmDuplicate = false }) {
     return runInTransaction(async (session) => {
         const opening = round2(openingBalance);
+        // Same name (any case or spacing, inactive included): blocked with the
+        // same phone, a warning without one (QA Phase 1 fixes, B1).
+        await assertNoDuplicatePerson(Supplier, organizationId, { name, phone, confirmDuplicate, label: "Supplier", session });
         const [supplier] = await Supplier.create([{
-            organizationId, name,
+            organizationId, name: cleanName(name),
             phone: phone || null,
             address: address || null,
             openingBalance: opening,
@@ -48,6 +53,58 @@ export async function createSupplier({ organizationId, userId, name, phone, addr
         // General ledger #8: Dr opening balance equity, Cr supplier dues.
         await post(session, organizationId, () => supplierOpeningDraft({ supplier, userId }));
         return supplier;
+    });
+}
+
+/**
+ * PUT /suppliers/:id. The duplicate rule runs only when the name or the phone
+ * changed, and the phone rule only when the phone changed, so an old record
+ * can still be edited. Returns the updated lean supplier.
+ */
+export async function updateSupplier({ organizationId, id, changes }) {
+    return runInTransaction(async (session) => {
+        const supplier = await Supplier.findOne({ _id: id, organizationId }).session(session).lean();
+        if (!supplier) throw new AppError(404, "Supplier not found");
+        const { confirmDuplicate = false, ...rest } = changes;
+        const set = { ...rest };
+        if ("name" in set) set.name = cleanName(set.name);
+        const phone = resolvePhoneUpdate(supplier.phone, set.phone);
+        if (phone === undefined) delete set.phone; else set.phone = phone;
+        if ("address" in set && !set.address) set.address = null;
+        const nameChanged = "name" in set && set.name !== supplier.name;
+        if (nameChanged || "phone" in set) {
+            await assertNoDuplicatePerson(Supplier, organizationId, {
+                name: set.name ?? supplier.name,
+                phone: "phone" in set ? set.phone : supplier.phone,
+                excludeId: supplier._id, confirmDuplicate, label: "Supplier", session,
+            });
+        }
+        if (!Object.keys(set).length) return supplier;
+        return Supplier.findOneAndUpdate(
+            { _id: id, organizationId }, { $set: set },
+            { returnDocument: "after", runValidators: true, session },
+        ).lean();
+    });
+}
+
+/**
+ * POST /suppliers/:id/reactivate. 400 when already active; 409 DUPLICATE when
+ * an ACTIVE supplier now has the same name (same rule as create, so a
+ * "same name" warning can be confirmed with confirmDuplicate).
+ */
+export async function reactivateSupplier({ organizationId, id, confirmDuplicate = false }) {
+    return runInTransaction(async (session) => {
+        const supplier = await Supplier.findOne({ _id: id, organizationId }).session(session).lean();
+        if (!supplier) throw new AppError(404, "Supplier not found");
+        if (supplier.isActive) throw new AppError(400, "Supplier is already active");
+        await assertNoDuplicatePerson(Supplier, organizationId, {
+            name: supplier.name, phone: supplier.phone, excludeId: supplier._id,
+            activeOnly: true, confirmDuplicate, label: "Supplier", session,
+        });
+        return Supplier.findOneAndUpdate(
+            { _id: id, organizationId, isActive: false }, { $set: { isActive: true } },
+            { returnDocument: "after", session },
+        ).lean();
     });
 }
 

@@ -3,6 +3,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import Organization from "../Schemas/organization.js";
 import Item from "../Schemas/item.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { assertQtyForUnit, roundQty, lineAmount, qtyGte } from "../utils/quantity.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch, currentQuantity } from "./inventoryCore.js";
 import { post } from "./ledger/postingService.js";
 import { adjustmentDraft } from "./ledger/rules.js";
@@ -24,7 +25,7 @@ export const DEFAULT_APPROVAL_LIMIT = 10000;
 
 function movementNote(adj) {
     const sign = adj.quantityChange > 0 ? "+" : "−";
-    return `Adjustment (${adj.reason}) ${sign}${Math.abs(adj.quantityChange)}${adj.note ? `: ${adj.note}` : ""}`;
+    return `Adjustment (${adj.reason}) ${sign}${roundQty(Math.abs(adj.quantityChange))}${adj.note ? `: ${adj.note}` : ""}`;
 }
 
 /**
@@ -34,7 +35,7 @@ function movementNote(adj) {
  * than the stock now in the branch.
  */
 export async function applyAdjustmentStock(adj, item, userId, session, { skipPost = false } = {}) {
-    const qty = Math.abs(adj.quantityChange);
+    const qty = roundQty(Math.abs(adj.quantityChange));
     let result;
     let batchId = null;
 
@@ -103,8 +104,9 @@ export async function createAdjustment(input) {
         const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session).lean();
         if (!item) throw new AppError(400, "Item not found or inactive");
 
+        assertQtyForUnit(item.unit, quantityChange, { field: "quantityChange", itemName: item.name });
         const unitCost = Number(item.costPrice) || 0;
-        const value = round2(Math.abs(quantityChange) * unitCost);
+        const value = lineAmount(Math.abs(quantityChange), unitCost);
 
         const org = await Organization.findById(organizationId).session(session).lean();
         const limit = org?.adjustmentApprovalLimit ?? DEFAULT_APPROVAL_LIMIT;
@@ -112,7 +114,7 @@ export async function createAdjustment(input) {
 
         const [adj] = await StockAdjustment.create([{
             organizationId, branchId, itemId: item._id, itemName: item.name,
-            quantityChange, reason, note: note || null,
+            quantityChange: roundQty(quantityChange), reason, note: note || null,
             status: needsApproval ? "pending" : "applied",
             unitCost, value,
             createdBy: userId,
@@ -122,7 +124,7 @@ export async function createAdjustment(input) {
             // Fail fast: a removal the branch cannot cover now would be refused anyway.
             if (quantityChange < 0) {
                 const available = await currentQuantity(organizationId, branchId, item._id, session);
-                if (available < Math.abs(quantityChange)) {
+                if (!qtyGte(available, Math.abs(quantityChange))) {
                     throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`, {
                         code: "BUSINESS_RULE", field: "quantityChange",
                     });

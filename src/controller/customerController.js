@@ -1,11 +1,14 @@
+import mongoose from "mongoose";
 import Customer from "../Schemas/customer.js";
 import Branch from "../Schemas/branch.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
-import { createCustomerSchema, updateCustomerSchema } from "../validation/customer.js";
+import { createCustomerSchema, updateCustomerSchema, reactivateCustomerSchema } from "../validation/customer.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
-import { runInTransaction } from "../utils/transaction.js";
+import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
+import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
+import { resolvePhoneUpdate } from "../utils/phone.js";
 import { post } from "../services/ledger/postingService.js";
 import { customerOpeningDraft } from "../services/ledger/rules.js";
 
@@ -36,10 +39,16 @@ export const createCustomer = async (req, res) => {
         // In a transaction so the general-ledger entry of the opening balance
         // (#9) is saved or lost together with the customer.
         const customer = await runInTransaction(async (session) => {
+            // Same name (any case or spacing, inactive included) in this organization:
+            // blocked with the same phone, a warning without one (QA Phase 1 fixes, B1).
+            await assertNoDuplicatePerson(Customer, organizationId, {
+                name: value.name, phone: value.phone, confirmDuplicate: value.confirmDuplicate === true,
+                label: "Customer", session,
+            });
             const [created] = await Customer.create([{
                 organizationId,
                 branchId,
-                name:           value.name,
+                name:           cleanName(value.name),
                 phone:          value.phone || null,
                 address:        value.address || null,
                 openingBalance: value.openingBalance || 0,
@@ -55,6 +64,7 @@ export const createCustomer = async (req, res) => {
             data:    customer,
         });
     } catch (err) {
+        if (err instanceof AppError) return sendError(res, err, "createCustomer");
         console.error("createCustomer error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }
@@ -152,11 +162,29 @@ export const updateCustomer = async (req, res) => {
         const customer = await Customer.findOne(filter);
         if (!customer) return fail(res, 404, "Customer not found");
 
-        const updated = await Customer.findByIdAndUpdate(
-            id,
-            { $set: value },
-            { new: true, runValidators: true }
-        );
+        // isActive is ignored here (use POST /customers/:id/reactivate); the
+        // phone is checked only when it changed; the duplicate rule runs only
+        // when the name or the phone changed.
+        const { isActive: _ignored, confirmDuplicate, ...changes } = value;
+        if ("name" in changes) changes.name = cleanName(changes.name);
+        const phone = resolvePhoneUpdate(customer.phone, changes.phone);
+        if (phone === undefined) delete changes.phone; else changes.phone = phone;
+        const nameChanged = "name" in changes && changes.name !== customer.name;
+        let updated = customer;
+        if (nameChanged || "phone" in changes) {
+            await assertNoDuplicatePerson(Customer, organizationId, {
+                name: changes.name ?? customer.name,
+                phone: "phone" in changes ? changes.phone : customer.phone,
+                excludeId: customer._id, confirmDuplicate: confirmDuplicate === true, label: "Customer",
+            });
+        }
+        if (Object.keys(changes).length) {
+            updated = await Customer.findByIdAndUpdate(
+                id,
+                { $set: changes },
+                { returnDocument: "after", runValidators: true }
+            );
+        }
 
         return res.status(200).json({
             success: true,
@@ -164,6 +192,7 @@ export const updateCustomer = async (req, res) => {
             data:    updated,
         });
     } catch (err) {
+        if (err instanceof AppError) return sendError(res, err, "updateCustomer");
         console.error("updateCustomer error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }
@@ -195,6 +224,57 @@ export const deactivateCustomer = async (req, res) => {
         });
     } catch (err) {
         console.error("deactivateCustomer error:", err);
+        return fail(res, 500, "An unexpected error occurred");
+    }
+};
+
+// POST /customers/:id/reactivate { confirmDuplicate? } — turn a customer back on
+// (permission customers.deactivate). 400 already active or its branch is closed;
+// 409 DUPLICATE when an ACTIVE customer now has the same name (and phone).
+export const reactivateCustomer = async (req, res) => {
+    try {
+        const { error, value } = validateInput(reactivateCustomerSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+
+        const { organizationId, role } = req.user;
+        const { id } = req.params;
+        if (!mongoose.isValidObjectId(id)) return fail(res, 404, "Customer not found");
+
+        const filter = { _id: id, organizationId };
+        if (role === "manager" || role === "cashier") {
+            const locked = req.allowedBranchId;
+            if (!locked) return fail(res, 400, "No branch assigned to your account");
+            filter.branchId = locked;
+        }
+
+        const updated = await runInTransaction(async (session) => {
+            const customer = await Customer.findOne(filter).session(session);
+            if (!customer) throw new AppError(404, "Customer not found");
+            if (customer.isActive) throw new AppError(400, "Customer is already active");
+            const branch = await Branch.findOne({ _id: customer.branchId, organizationId, isActive: true }).select("_id").session(session).lean();
+            if (!branch) {
+                throw new AppError(400, "This customer's branch is closed. Reopen the branch first.",
+                    { code: "BUSINESS_RULE", field: "branchId" });
+            }
+            await assertNoDuplicatePerson(Customer, organizationId, {
+                name: customer.name, phone: customer.phone, excludeId: customer._id, activeOnly: true,
+                confirmDuplicate: value.confirmDuplicate === true, label: "Customer", session,
+            });
+            return Customer.findOneAndUpdate(
+                { _id: customer._id, organizationId, isActive: false },
+                { $set: { isActive: true } },
+                { returnDocument: "after", session },
+            );
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: "Customer reactivated successfully",
+            data:    updated,
+        });
+    } catch (err) {
+        if (err instanceof AppError) return sendError(res, err, "reactivateCustomer");
+        console.error("reactivateCustomer error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }
 };

@@ -170,7 +170,7 @@ export const updateStaff = async (req, res) => {
         const updatedUser = await User.findByIdAndUpdate(
             id,
             { $set: value },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         ).select(SAFE_FIELDS);
 
         return res.status(200).json({

@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
 import Sale from "../Schemas/sale.js";
 import SaleReturn from "../Schemas/saleReturn.js";
+import StockAdjustment from "../Schemas/stockAdjustment.js";
+import StockTransfer from "../Schemas/stockTransfer.js";
 import Expense from "../Schemas/expense.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
@@ -44,9 +46,11 @@ export const RETURN_GROUP_FIELDS = {
     creditAmount: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalRefund", 0] } },
     cost:         { $sum: "$totalCost" },
     units:        { $sum: { $sum: "$items.quantity" } },
+    // Cost of returned goods that did NOT go back on the shelf (damaged / expired).
+    writtenOffCost: { $sum: { $ifNull: ["$writtenOffCost", 0] } },
 };
 
-export const emptyReturns = () => ({ count: 0, amount: 0, cashAmount: 0, creditAmount: 0, cost: 0, units: 0 });
+export const emptyReturns = () => ({ count: 0, amount: 0, cashAmount: 0, creditAmount: 0, cost: 0, units: 0, writtenOffCost: 0 });
 
 export function shapeReturns(r) {
     if (!r) return emptyReturns();
@@ -57,6 +61,7 @@ export function shapeReturns(r) {
         creditAmount: r2(r.creditAmount),
         cost:         r2(r.cost),
         units:        r.units ?? 0,
+        writtenOffCost: r2(r.writtenOffCost),
     };
 }
 
@@ -80,7 +85,7 @@ export async function returnTotals(matchStage) {
 const MONEY_FIELDS = [
     "salesBeforeReturns", "cashSalesBeforeReturns", "creditSalesBeforeReturns", "discount",
     "cogsBeforeReturns", "returnsAmount", "returnsCash", "returnsCredit", "returnsCost",
-    "cashRefunds", "expenses", "salaries", "customerPayments",
+    "cashRefunds", "expenses", "salaries", "customerPayments", "stockLost", "stockFound",
 ];
 const COUNT_FIELDS = ["saleCount", "unitsSold", "returnCount", "returnsUnits"];
 
@@ -110,6 +115,55 @@ export function roundTotals(t) {
 const isZeroTotals = (t) => [...MONEY_FIELDS, ...COUNT_FIELDS].every((f) => !t[f]);
 
 /**
+ * Stock lost and found in a range, per branch: Map<branchId string, { stockLost, stockFound }>
+ * (rupees, unrounded sums). ONE rule for every legacy report (same as the books' Stock differences):
+ *   lost  = cost of applied stock adjustments that remove stock (FIFO costValue, by appliedAt,
+ *           count corrections included) + the transfer shortfall (totalShortfallValue of a received
+ *           transfer, by receivedAt, at the SENDING branch) + writtenOffCost of returns that did not
+ *           go back on the shelf (by the return's createdAt)
+ *   found = cost of applied adjustments that add stock.
+ * range: { start, end (exclusive) }. branchId null = every branch.
+ */
+export async function stockLossByBranch(orgId, branchId, range, maxTimeMS = null) {
+    const limit = (q) => (maxTimeMS ? q.option({ maxTimeMS }) : q);
+    const base = scope(orgId, branchId);
+    const cost = { $ifNull: ["$costValue", "$value"] };
+    const [adjustments, transfers, writtenOff] = await Promise.all([
+        limit(StockAdjustment.aggregate([
+            { $match: { ...base, status: "applied", appliedAt: { $gte: range.start, $lt: range.end } } },
+            { $group: {
+                _id: "$branchId",
+                lost:  { $sum: { $cond: [{ $lt: ["$quantityChange", 0] }, cost, 0] } },
+                found: { $sum: { $cond: [{ $gt: ["$quantityChange", 0] }, cost, 0] } },
+            }},
+        ])),
+        limit(StockTransfer.aggregate([
+            { $match: {
+                organizationId: orgId, ...(branchId ? { fromBranchId: branchId } : {}),
+                status: "received", receivedAt: { $gte: range.start, $lt: range.end },
+                totalShortfallValue: { $gt: 0 },
+            } },
+            { $group: { _id: "$fromBranchId", lost: { $sum: "$totalShortfallValue" } } },
+        ])),
+        limit(SaleReturn.aggregate([
+            { $match: { ...base, createdAt: { $gte: range.start, $lt: range.end }, restocked: false } },
+            { $group: { _id: "$branchId", lost: { $sum: { $ifNull: ["$writtenOffCost", 0] } } } },
+        ])),
+    ]);
+    const out = new Map();
+    const get = (b) => {
+        const k = String(b);
+        if (!out.has(k)) out.set(k, { stockLost: 0, stockFound: 0 });
+        return out.get(k);
+    };
+    for (const a of adjustments) { const g = get(a._id); g.stockLost += a.lost; g.stockFound += a.found; }
+    for (const t of transfers) get(t._id).stockLost += t.lost;
+    for (const w of writtenOff) get(w._id).stockLost += w.lost;
+    for (const [k, v] of out) out.set(k, { stockLost: r2(v.stockLost), stockFound: r2(v.stockFound) });
+    return out;
+}
+
+/**
  * Live totals for a range, per branch.
  * range: { start, end (exclusive), startDate, endExclusiveDate } (see period.js)
  * Returns Map<branchId string, totals>.
@@ -122,7 +176,7 @@ export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = nul
     const months = monthFractions(range.startDate, range.endExclusiveDate);
     const fraction = new Map(months.map((m) => [m.key, m.fraction]));
 
-    const [sales, returns, expenses, salaries, payments] = await Promise.all([
+    const [sales, returns, expenses, salaries, payments, stockLoss] = await Promise.all([
         limit(Sale.aggregate([
             { $match: { ...base, createdAt } },
             { $group: {
@@ -166,6 +220,7 @@ export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = nul
             { $match: { ...base, type: "payment", createdAt } },
             { $group: { _id: "$branchId", amount: { $sum: "$amount" } } },
         ])),
+        stockLossByBranch(orgId, branchId, range, maxTimeMS),
     ]);
 
     const map = new Map();
@@ -191,6 +246,7 @@ export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = nul
     }
     for (const s of salaries) get(s._id.b).salaries += s.amount * (fraction.get(s._id.m) ?? 0);
     for (const p of payments) get(p._id).customerPayments = p.amount;
+    for (const [b, l] of stockLoss) Object.assign(get(b), l);
 
     for (const [k, t] of map) map.set(k, roundTotals(t));
     return map;
@@ -286,7 +342,9 @@ export function summaryFrom(t) {
     const netSales = r2(t.salesBeforeReturns - t.returnsAmount);
     const costOfGoods = r2(t.cogsBeforeReturns - t.returnsCost);
     const grossProfit = r2(netSales - costOfGoods);
-    const netProfit = r2(grossProfit - t.expenses - t.salaries);
+    const stockLost = r2(t.stockLost ?? 0);
+    const stockFound = r2(t.stockFound ?? 0);
+    const netProfit = r2(grossProfit - t.expenses - t.salaries - stockLost + stockFound);
     return {
         netSales,
         salesBeforeReturns: r2(t.salesBeforeReturns),
@@ -301,6 +359,8 @@ export function summaryFrom(t) {
         grossMarginPct: pct(grossProfit, netSales),
         expenses: r2(t.expenses),
         salaries: r2(t.salaries),
+        stockLost,
+        stockFound,
         netProfit,
         netMarginPct: pct(netProfit, netSales),
         cashCollected: r2(t.cashSalesBeforeReturns + t.customerPayments - t.cashRefunds),
@@ -334,6 +394,8 @@ export function profitLossFrom(t) {
             .sort((a, b) => b.amount - a.amount),
         expenses: s.expenses,
         salaries: s.salaries,
+        stockLost: s.stockLost,
+        stockFound: s.stockFound,
         netProfit: s.netProfit,
         netMarginPct: s.netMarginPct,
     };

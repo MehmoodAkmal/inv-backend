@@ -1,4 +1,5 @@
 import { round2 } from "../utils/transaction.js";
+import { roundQty } from "../utils/quantity.js";
 
 /**
  * Pure helpers for transfer lots. They live outside transferService so the
@@ -18,10 +19,10 @@ export function splitLots(allocations, receivedQty, fallbackCost) {
     let shortfallValue = 0;
     let left = receivedQty;
     for (const lot of lots) {
-        const take = Math.min(lot.quantity, left);
+        const take = roundQty(Math.min(lot.quantity, left));
         if (take > 0) received.push({ quantity: take, costPrice: lot.costPrice });
-        shortfallValue += (lot.quantity - take) * lot.costPrice;
-        left -= take;
+        shortfallValue += roundQty(lot.quantity - take) * lot.costPrice;
+        left = roundQty(left - take);
     }
     return { received, shortfallValue: round2(shortfallValue) };
 }

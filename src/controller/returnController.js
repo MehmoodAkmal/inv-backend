@@ -5,17 +5,22 @@ import * as returnService from "../services/returnService.js";
 import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
 import { objectId, assertId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { qty } from "../utils/quantity.js";
+import { canSeeCost, stripReturnCost, stripWhen } from "../utils/costVisibility.js";
 
 const createSchema = joi.object({
     items: joi.array().items(joi.object({
         itemId:   objectId().required(),
-        quantity: joi.number().integer().min(1).required(),
+        quantity: qty().required(),
     })).min(1).unique("itemId").required()
         .messages({ "array.unique": "Each item can appear only once in a return" }),
     reason: joi.string().trim().max(200).optional().allow("", null),
     note:   joi.string().trim().max(500).optional().allow("", null),
     // Money account the cash refund was paid from (null/absent = the
     // branch's drawer). Used only when part of the refund is paid out.
+    // Put the goods back on the shelf? Absent = yes, except for a damaged / expired reason.
+    restock:    joi.boolean().optional(),
+    reasonCode: joi.string().valid("damaged", "wrongItem", "notNeeded", "expired", "other").optional(),
     refundAccountId: objectId().optional().allow(null, ""),
 });
 
@@ -35,6 +40,8 @@ export const createSaleReturn = async (req, res) => {
             items: value.items,
             reason: value.reason,
             note: value.note,
+            restock: value.restock,
+            reasonCode: value.reasonCode,
             refundAccountId: value.refundAccountId || null,
             idempotencyKey: getIdempotencyKey(req),
             allowedBranchId: ownBranch(req),
@@ -43,7 +50,7 @@ export const createSaleReturn = async (req, res) => {
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Return already recorded" : "Return recorded",
-            data: saleReturn,
+            data: stripWhen(!(await canSeeCost(req)), stripReturnCost, saleReturn),
         });
     } catch (err) {
         return sendError(res, err, "createSaleReturn");
@@ -66,7 +73,7 @@ export const getSaleReturns = async (req, res) => {
             .sort({ createdAt: 1 })
             .lean();
 
-        return res.status(200).json({ success: true, message: "Returns fetched successfully", data: returns });
+        return res.status(200).json({ success: true, message: "Returns fetched successfully", data: stripWhen(!(await canSeeCost(req)), stripReturnCost, returns) });
     } catch (err) {
         return sendError(res, err, "getSaleReturns");
     }

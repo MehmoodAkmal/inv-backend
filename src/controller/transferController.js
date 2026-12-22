@@ -4,6 +4,8 @@ import * as transferService from "../services/transferService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
+import { qty, qtyOrZero } from "../utils/quantity.js";
+import { canSeeCost, stripTransferCost, stripWhen } from "../utils/costVisibility.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 const sendSchema = joi.object({
@@ -11,7 +13,7 @@ const sendSchema = joi.object({
     toBranchId:   objectId().required(),
     items: joi.array().items(joi.object({
         itemId:   objectId().required(),
-        quantity: joi.number().integer().min(1).required(),
+        quantity: qty().required(),
     })).min(1).unique("itemId").required()
         .messages({ "array.unique": "Each item can appear only once in a transfer" }),
     note: joi.string().max(500).optional().allow("", null),
@@ -20,7 +22,7 @@ const sendSchema = joi.object({
 const receiveSchema = joi.object({
     items: joi.array().items(joi.object({
         itemId:           objectId().required(),
-        receivedQuantity: joi.number().integer().min(0).required(),
+        receivedQuantity: qtyOrZero().required(),
     })).unique("itemId").optional(),
     note: joi.string().max(500).optional().allow("", null),
 });
@@ -56,7 +58,7 @@ export const sendTransfer = async (req, res) => {
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Transfer already recorded" : "Stock sent",
-            data: transfer,
+            data: stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer),
         });
     } catch (err) {
         return sendError(res, err, "sendTransfer");
@@ -81,7 +83,7 @@ export const receiveTransfer = async (req, res) => {
             note: value.note,
             allowedBranchId: ownBranch(req),
         });
-        return res.status(200).json({ success: true, message: "Transfer received", data: transfer });
+        return res.status(200).json({ success: true, message: "Transfer received", data: stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer) });
     } catch (err) {
         return sendError(res, err, "receiveTransfer");
     }
@@ -104,7 +106,7 @@ export const cancelTransfer = async (req, res) => {
             reason: value.reason,
             allowedBranchId: ownBranch(req),
         });
-        return res.status(200).json({ success: true, message: "Transfer cancelled; stock returned", data: transfer });
+        return res.status(200).json({ success: true, message: "Transfer cancelled; stock returned", data: stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer) });
     } catch (err) {
         return sendError(res, err, "cancelTransfer");
     }
@@ -144,7 +146,7 @@ export const getTransfers = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Transfers fetched successfully",
-            data,
+            data: stripWhen(!(await canSeeCost(req)), stripTransferCost, data),
             pagination: formatPagination(total, page, limit),
         });
     } catch (err) {
@@ -172,7 +174,7 @@ export const getTransferById = async (req, res) => {
             if (!sides.includes(own)) return fail(res, 404, "Transfer not found");
         }
 
-        return res.status(200).json({ success: true, message: "Transfer fetched successfully", data: transfer });
+        return res.status(200).json({ success: true, message: "Transfer fetched successfully", data: stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer) });
     } catch (err) {
         return sendError(res, err, "getTransferById");
     }

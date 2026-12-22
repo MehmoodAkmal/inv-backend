@@ -203,6 +203,16 @@ const SOURCES = {
     ap: "Supplier balances, net, inactive suppliers included (Head office)",
 };
 
+/** The latest approved close of each branch (drawer prefill), by branch id. */
+async function drawerPrefill(organizationId) {
+    const closes = await DayClose.aggregate([
+        { $match: { organizationId: oid(organizationId), status: { $nin: ["pending", "rejected"] } } },
+        { $sort: { date: -1, closedAt: -1 } },
+        { $group: { _id: "$branchId", date: { $first: "$date" }, leftInDrawer: { $first: "$leftInDrawer" } } },
+    ]);
+    return new Map(closes.map((c) => [String(c._id), c]));
+}
+
 // ── Proposal ──────────────────────────────────────────────────────────────
 
 /**
@@ -221,14 +231,10 @@ export async function buildProposal(organizationId) {
     const nameOf = (k) => (k === "head" ? "Head office" : (branchName.get(k) ?? "Unknown branch"));
 
     // Drawer prefill: the latest approved close of each branch (status approved, or none for old closes).
-    const closes = await DayClose.aggregate([
-        { $match: { organizationId: oid(organizationId), status: { $nin: ["pending", "rejected"] } } },
-        { $sort: { date: -1, closedAt: -1 } },
-        { $group: { _id: "$branchId", date: { $first: "$date" }, leftInDrawer: { $first: "$leftInDrawer" } } },
-    ]);
-    const prefill = new Map(closes.map((c) => [String(c._id), c]));
+    const prefill = await drawerPrefill(organizationId);
     const typed = accounts.map((a) => {
-        let amount = 0;
+        // A blank is null, never 0: the owner must type every amount (0 if none).
+        let amount = null;
         let source = "Type the balance";
         let prefilled = false;
         if (a.isDrawer) {
@@ -237,7 +243,7 @@ export async function buildProposal(organizationId) {
             else if (c) source = `The close of ${c.date} did not record the cash left in the drawer: type the cash you counted`;
             else source = "No day close yet: type the cash you counted";
         } else if (a.isCashWithOwner) source = "Cash the owner holds outside the shops: type the amount";
-        return { ...a, amount, prefilled, source };
+        return { ...a, amount, prefilled, required: !prefilled, source };
     }).sort((a, b) => (a.branchName ?? "~").localeCompare(b.branchName ?? "~") || Number(b.isDrawer) - Number(a.isDrawer) || a.name.localeCompare(b.name));
 
     const lines = [];
@@ -255,7 +261,7 @@ export async function buildProposal(organizationId) {
 
     const sum = (m) => [...m.values()].reduce((s, v) => s + v, 0);
     const derivedAssets = sum(bal.inventory) + sum(bal.transit) + sum(bal.ar);
-    const typedTotal = typed.reduce((s, t) => s + toPaisa(t.amount), 0);
+    const typedTotal = typed.reduce((s, t) => s + toPaisa(t.amount ?? 0), 0);
     const capital = (derivedAssets + typedTotal - bal.ap) / 100;
 
     // Pre-flight.
@@ -322,7 +328,7 @@ export async function buildProposal(organizationId) {
         typedAccounts: typed,
         ownerCapital: {
             amount: capital,
-            note: "Computed: stock + transit + customer dues + the typed cash and accounts - supplier dues. Typed amounts shown here are the prefilled ones.",
+            note: "Computed: stock + transit + customer dues + the typed cash and accounts - supplier dues. Typed amounts shown here are the prefilled ones; an account with no prefill has amount null until the owner types it.",
             derivedAssets: derivedAssets / 100,
             supplierDues: bal.ap / 100,
         },
@@ -359,6 +365,28 @@ async function resolveAmounts(organizationId, amounts, session = null) {
         }
     }
     return out;
+}
+
+/**
+ * Every active money account the proposal left blank (not prefilled from a
+ * day close) needs a typed amount, 0 included. A blank must never become 0
+ * silently. Throws 400 BUSINESS_RULE (field amounts) listing what is missing.
+ */
+async function assertRequiredAmounts(organizationId, typed) {
+    const { rows } = await typedAccounts(organizationId, null);
+    const prefill = await drawerPrefill(organizationId);
+    const given = new Set(typed.map((t) => t.accountId));
+    const missing = rows.filter((a) => {
+        if (given.has(a.accountId)) return false;
+        const c = a.isDrawer ? prefill.get(a.branchId) : null;
+        return !(c && c.leftInDrawer != null); // a prefilled drawer is not required
+    });
+    if (!missing.length) return;
+    const label = (a) => (a.branchName ? `${a.name} (${a.branchName})` : a.name);
+    throw new AppError(400, `Type an amount for every account (0 if there is none). Missing: ${missing.map(label).join(", ")}`, {
+        code: "BUSINESS_RULE", field: "amounts",
+        details: { missing: missing.map((a) => ({ accountId: a.accountId, name: a.name, branchId: a.branchId, branchName: a.branchName })) },
+    });
 }
 
 /** Net posted so far (Dr - Cr, paisa) per account key and partition, from entries dated >= startedAt. */
@@ -467,6 +495,7 @@ export async function startForOwner({
     }
 
     const typed = await resolveAmounts(organizationId, amounts);
+    await assertRequiredAmounts(organizationId, typed);
     let resumed = false;
     if (existing) {
         resumed = true; // phase 1 is done, finish phase 2

@@ -12,7 +12,9 @@ import mongoose from "mongoose";
  * day close skips legacy entries: their real payout time is unknown.
  */
 const salaryPayoutSchema = new mongoose.Schema({
-    amount:    { type: Number, required: true, min: 0.01 },
+    // Positive = a payout; negative = a reversal of an earlier payout (kind
+    // "reversal"). Never 0.
+    amount:    { type: Number, required: true, validate: { validator: (v) => v !== 0, message: "amount must not be 0" } },
     paidAt:    { type: Date, required: true },
     branchId:  { type: mongoose.Schema.Types.ObjectId, ref: "Branch" },  // absent on legacy entries
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },    // absent on legacy entries
@@ -24,6 +26,15 @@ const salaryPayoutSchema = new mongoose.Schema({
     // The money account this payout came from. Absent = the branch's cash
     // drawer (legacy entries never have it). No default.
     moneyAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+    // "bonus" = paid above the monthly salary on purpose; "reversal" = a
+    // negative entry that undoes entry `reversesIndex`. Absent = a normal payout.
+    kind: { type: String, enum: ["bonus", "reversal"] },
+    reversesIndex: { type: Number, min: 0 },
+    // Set once on a payout that has been reversed (the ledger entry itself is
+    // never changed; the reversal is a new entry).
+    reversedAt: { type: Date },
+    reversedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    reversalReason: { type: String, trim: true },
 }, { _id: false });
 
 const salaryPaymentSchema = new mongoose.Schema({
@@ -53,7 +64,8 @@ const salaryPaymentSchema = new mongoose.Schema({
     amount: {
         type: Number,
         required: true,
-        min: 0.01,
+        min: 0,
+        // Net amount paid (payouts minus reversals); can be 0 after a full reversal.
         // Actual amount paid — may be partial, full, or include bonus.
         // Does not need to equal Employee.monthlySalary.
         // On upsert (follow-up partial payment), the controller adds to

@@ -12,7 +12,7 @@ const allocationSchema = new mongoose.Schema({
 const transferLineSchema = new mongoose.Schema({
     itemId:   { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
     itemName: { type: String, required: true, trim: true }, // snapshot
-    quantity: { type: Number, required: true, min: 1 },     // sent
+    quantity: { type: Number, required: true, min: 0.001 }, // sent
     costValue: { type: Number, required: true, min: 0 },    // FIFO cost of the sent units
     batchAllocations: [allocationSchema],
     // Set on receive:
@@ -72,6 +72,8 @@ stockTransferSchema.index(
 stockTransferSchema.index({ organizationId: 1, fromBranchId: 1, createdAt: -1 });
 stockTransferSchema.index({ organizationId: 1, toBranchId: 1, createdAt: -1 });
 stockTransferSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
+// Legacy P&L transfer shortfall: received transfers by receivedAt.
+stockTransferSchema.index({ organizationId: 1, status: 1, receivedAt: 1 });
 
 const StockTransfer = mongoose.model("StockTransfer", stockTransferSchema);
 export default StockTransfer;

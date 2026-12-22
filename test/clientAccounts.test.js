@@ -162,7 +162,7 @@ describe("POST /admin/organizations", () => {
         assert.equal(user.role, "admin");
         assert.equal(String(user.organizationId), String(organization._id));
         assert.equal(user.mustChangePassword, true);
-        assert.equal(user.phone, "0300-1234567");
+        assert.equal(user.phone, "03001234567");
         assert.notEqual(user.password, temporaryPassword); // stored hashed
 
         // The owner signs in with the temporary password and is asked to change it

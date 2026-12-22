@@ -191,7 +191,7 @@ describe("login", () => {
     test("the super admin signs in with subscription null", async () => {
         // The test super admin's @test.local email fails login validation
         const email = `super${Date.now()}@example.com`;
-        const sa = await M("User").findOneAndUpdate({ role: "superAdmin" }, { $set: { email } }, { new: true });
+        const sa = await M("User").findOneAndUpdate({ role: "superAdmin" }, { $set: { email } }, { returnDocument: "after" });
         try {
             const res = await call("post", "/login", null, { email, password: process.env.SUPER_PASS });
             assert.equal(res.status, 200, res.body.message);

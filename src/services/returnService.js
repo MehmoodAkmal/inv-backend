@@ -5,6 +5,8 @@ import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import Item from "../Schemas/item.js";
+import { assertQtyForUnit, roundQty, lineAmount, QTY_EPS } from "../utils/quantity.js";
 import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
@@ -18,6 +20,8 @@ import { returnDraft } from "./ledger/rules.js";
  *     so parallel returns can never return more than was sold;
  *   - the goods go back into the sale's branch as new batches at the cost the
  *     sale used (newest allocation first), with a "sale_return" movement;
+ *     unless restock is false (default for damaged / expired): then no batch,
+ *     no movement, the return stores restocked:false and writtenOffCost;
  *   - refund = qty × line price − proportional share of the sale discount;
  *   - credit sale: the customer's balance goes down (never below 0) with a
  *     "return" ledger entry, any extra is refunded in cash; cash sale: cash.
@@ -50,6 +54,15 @@ export async function createReturn(input) {
     }
 }
 
+/**
+ * Does this reason mean the goods are unfit to sell again? `damaged` and
+ * `expired`, as a code or as the old English label (any case).
+ */
+export function isLossReason(value) {
+    const v = String(value ?? "").trim().toLowerCase();
+    return v === "damaged" || v === "expired";
+}
+
 /** Cost lots for `qty` units of a sale line, newest allocation first, after `alreadyReturned`. */
 function returnLots(line, alreadyReturned, qty) {
     const allocations = (line.batchAllocations ?? []).slice().reverse();
@@ -61,12 +74,12 @@ function returnLots(line, alreadyReturned, qty) {
     for (const a of allocations) {
         let avail = a.quantity;
         const s = Math.min(skip, avail);
-        skip -= s;
-        avail -= s;
-        const take = Math.min(avail, need);
+        skip = roundQty(skip - s);
+        avail = roundQty(avail - s);
+        const take = roundQty(Math.min(avail, need));
         if (take > 0) {
             lots.push({ quantity: take, costPrice: a.costPrice });
-            need -= take;
+            need = roundQty(need - take);
         }
         if (need <= 0) break;
     }
@@ -78,8 +91,10 @@ function returnLots(line, alreadyReturned, qty) {
 async function createReturnInSession(input, session) {
     const {
         organizationId, userId, saleId, items, reason, note, idempotencyKey, allowedBranchId,
-        refundAccountId = null,
+        refundAccountId = null, reasonCode = null,
     } = input;
+    // Goods back on the shelf? Explicit choice wins; otherwise damaged / expired are written off.
+    const restock = input.restock ?? !isLossReason(reasonCode ?? reason);
 
     const sale = await Sale.findOne({ _id: saleId, organizationId }).session(session);
     if (!sale) throw new AppError(404, "Sale not found");
@@ -87,6 +102,15 @@ async function createReturnInSession(input, session) {
         throw new AppError(404, "Sale not found");
     }
     await requireActiveBranch(organizationId, sale.branchId, session);
+
+    // Whole-unit items (piece, bag, box) can only come back in whole numbers.
+    const unitDocs = await Item.find({ _id: { $in: items.map((r) => r.itemId) }, organizationId })
+        .select("unit name").session(session).lean();
+    const unitById = new Map(unitDocs.map((i) => [i._id.toString(), i]));
+    items.forEach((r, i) => {
+        const it = unitById.get(r.itemId.toString());
+        if (it) assertQtyForUnit(it.unit, r.quantity, { field: `items.${i}.quantity`, itemName: it.name });
+    });
 
     const returnId = new mongoose.Types.ObjectId();
     const returnedNow = new Map(); // sale line _id → qty returned by this request
@@ -97,23 +121,24 @@ async function createReturnInSession(input, session) {
         const lines = sale.items.filter((l) => l.itemId.toString() === req.itemId.toString());
         if (!lines.length) throw new AppError(400, `Item ${req.itemId} is not part of this sale`);
 
-        const returnable = lines.reduce((s, l) => s + (l.quantity - (l.returnedQuantity || 0)), 0);
-        if (req.quantity > returnable) {
+        const returnable = roundQty(lines.reduce((s, l) => s + (l.quantity - (l.returnedQuantity || 0)), 0));
+        const reqQty = roundQty(req.quantity);
+        if (reqQty > returnable + QTY_EPS) {
             throw new AppError(
                 400,
                 `Cannot return ${req.quantity} of "${lines[0].itemName}": only ${returnable} left to return on this sale`
             );
         }
 
-        let left = req.quantity;
+        let left = reqQty;
         for (const line of lines) {
             if (left <= 0) break;
-            const prevReturned = line.returnedQuantity || 0;
-            const take = Math.min(line.quantity - prevReturned, left);
+            const prevReturned = roundQty(line.returnedQuantity || 0);
+            const take = roundQty(Math.min(line.quantity - prevReturned, left));
             if (take <= 0) continue;
             plan.push({ line, qty: take, prevReturned });
             returnedNow.set(line._id.toString(), take);
-            left -= take;
+            left = roundQty(left - take);
         }
     }
 
@@ -128,7 +153,7 @@ async function createReturnInSession(input, session) {
                 items: { $elemMatch: {
                     _id: line._id,
                     $or: [
-                        { returnedQuantity: { $lte: line.quantity - qty } },
+                        { returnedQuantity: { $lte: roundQty(line.quantity - qty) + QTY_EPS } },
                         { returnedQuantity: { $exists: false } },
                     ],
                 } },
@@ -139,20 +164,32 @@ async function createReturnInSession(input, session) {
         if (upd.matchedCount !== 1) {
             throw new AppError(409, `"${line.itemName}" was returned by another request; please reload the sale`);
         }
+        // Drop float noise from the stored counter (0.1 + 0.2).
+        if (!Number.isInteger(qty) || !Number.isInteger(prevReturned)) {
+            await Sale.updateOne(
+                { _id: sale._id, organizationId, "items._id": line._id },
+                { $set: { "items.$.returnedQuantity": roundQty(prevReturned + qty) } },
+                { session }
+            );
+        }
 
         const lots = returnLots(line, prevReturned, qty);
-        const added = await addStockLots({
-            organizationId,
-            branchId: sale.branchId,
-            itemId: line.itemId,
-            lots,
-            batchPrefix: "RET",
-            note: `Returned from sale ${sale._id.toString().slice(-6).toUpperCase()}`,
-            userId,
-            session,
-        });
+        // Written off: nothing goes back on the shelf, but the cost the sale used is kept
+        // on the line so the loss is known (totalCost, writtenOffCost, the books).
+        const added = restock
+            ? await addStockLots({
+                organizationId,
+                branchId: sale.branchId,
+                itemId: line.itemId,
+                lots,
+                batchPrefix: "RET",
+                note: `Returned from sale ${sale._id.toString().slice(-6).toUpperCase()}`,
+                userId,
+                session,
+            })
+            : { totalCost: lots.reduce((c, l) => c + l.quantity * l.costPrice, 0), batches: [] };
 
-        const grossAmount = round2(qty * line.sellingPrice);
+        const grossAmount = lineAmount(qty, line.sellingPrice);
         const discountShare = sale.subtotal > 0 ? round2((sale.discount || 0) * grossAmount / sale.subtotal) : 0;
 
         returnLines.push({
@@ -170,7 +207,7 @@ async function createReturnInSession(input, session) {
             })),
         });
 
-        movements.push({
+        if (restock) movements.push({
             organizationId,
             branchId: sale.branchId,
             itemId: line.itemId,
@@ -188,7 +225,7 @@ async function createReturnInSession(input, session) {
 
     // ── Totals; a return that completes the sale refunds exactly what is left ──
     const fullyReturned = sale.items.every((l) =>
-        (l.returnedQuantity || 0) + (returnedNow.get(l._id.toString()) || 0) >= l.quantity);
+        roundQty((l.returnedQuantity || 0) + (returnedNow.get(l._id.toString()) || 0)) >= roundQty(l.quantity));
     let totalRefund = round2(returnLines.reduce((s, l) => s + l.refundAmount, 0));
     if (fullyReturned) {
         const remaining = round2(sale.totalAmount - (sale.returnedAmount || 0));
@@ -274,12 +311,14 @@ async function createReturnInSession(input, session) {
         reason: reason || null,
         note: note || null,
         createdBy: userId,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(restock ? {} : { restocked: false, writtenOffCost: totalCost }),
         ...(refundFrom ? { refundAccountId: refundFrom } : {}),
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 
-    await StockMovement.create(movements, { session, ordered: true });
+    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
     if (ledgerEntry) await LedgerEntry.create([ledgerEntry], { session });
     if (closed) {
         await logNowChange(closed, {

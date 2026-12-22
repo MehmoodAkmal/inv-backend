@@ -118,7 +118,9 @@ describe("period section on a clean business", () => {
         const cash = await net("cash_short_over");
         assert.notEqual(stock, 0, "the scenario has stock differences");
         assert.notEqual(cash, 0, "the day close left a cash difference");
-        assert.equal(part("stockDifferences"), -stock);
+        // A3: the Reports page now has its own Stock lost / Stock found lines, so the part shows only
+        // what books and Reports still differ on. Here (adjustments and a transfer shortage) that is 0.
+        assert.equal(part("stockDifferences"), 0);
         assert.equal(part("cashShortOver"), -cash);
 
         // Salary: the books count the 700 paid today; Reports count the share of the month the window covers.

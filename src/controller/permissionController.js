@@ -72,7 +72,7 @@ export const updateRolePermissions = async (req, res) => {
         await Permission.findOneAndUpdate(
             { organizationId: req.user.organizationId, role, userId: null },
             { $set: { permissions } },
-            { upsert: true, new: true, runValidators: true }
+            { upsert: true, returnDocument: "after", runValidators: true }
         );
         return res.json({ success: true, message: `${role} default permissions updated`, data: { role, permissions } });
     } catch (error) {
@@ -119,7 +119,7 @@ export const updateUserPermissions = async (req, res) => {
         await Permission.findOneAndUpdate(
             { organizationId: req.user.organizationId, role: user.role, userId: user._id },
             { $set: { permissions } },
-            { upsert: true, new: true, runValidators: true }
+            { upsert: true, returnDocument: "after", runValidators: true }
         );
         return res.json({ success: true, message: "User permissions updated", data: { permissions } });
     } catch (error) {

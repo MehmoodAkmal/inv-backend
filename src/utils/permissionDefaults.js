@@ -25,7 +25,7 @@ export const SYSTEM_DEFAULTS = {
     cashier: {
         sales:      { view: true,  create: true, review: false, editPrice: false },
         stock:      { view: true,  addPurchase: false },
-        customers:  { view: true,  create: false, edit: false, deactivate: false },
+        customers:  { view: true,  create: true,  edit: false, deactivate: false },
         payments:   { record: true, viewLedger: true },
         expenses:   { view: false, create: false, edit: false },
         salary:     { view: false, record: false },

@@ -8,6 +8,7 @@ import * as itemService from "../services/itemService.js";
 import { generateItemSku, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { canSeeCost, stripItemCost, stripWhen } from "../utils/costVisibility.js";
 
 export { generateItemSku };
 
@@ -90,7 +91,7 @@ export const createItem = async (req, res) => {
             idempotencyKey: getIdempotencyKey(req),
         });
 
-        const item = result.item.toObject();
+        const item = stripWhen(!(await canSeeCost(req)), stripItemCost, result.item.toObject());
         delete item.clientRequestId;
         const showStock = openingStock.length > 0 || result.openingStock.length > 0;
 
@@ -139,6 +140,9 @@ export const getItems = async (req, res) => {
             .populate("categoryId", "name")   // attach category name for display
             .sort({ name: 1 });
 
+        // Purchase cost is for the owner and people with cost rights only.
+        const hideCost = !(await canSeeCost(req));
+
         if (isPaginated) {
             const [items, total] = await Promise.all([
                 query.skip(skip).limit(limit).lean(),
@@ -148,7 +152,7 @@ export const getItems = async (req, res) => {
             return res.status(200).json({
                 success: true,
                 message: "Items fetched successfully",
-                data: items,
+                data: stripWhen(hideCost, stripItemCost, items),
                 pagination: formatPagination(total, page, limit),
             });
         }
@@ -158,7 +162,7 @@ export const getItems = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Items fetched successfully",
-            data: items,
+            data: stripWhen(hideCost, stripItemCost, items),
         });
     } catch (error) {
         console.error("getItems error:", error);
@@ -242,13 +246,13 @@ export const updateItem = async (req, res) => {
         const updated = await Item.findByIdAndUpdate(
             id,
             { $set: value },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         ).populate("categoryId", "name");
 
         return res.status(200).json({
             success: true,
             message: "Item updated successfully",
-            data: updated,
+            data: (await canSeeCost(req)) ? updated : stripItemCost(updated.toJSON()),
         });
     } catch (error) {
         if (error.code === 11000) return sendDuplicateItem(res, error);

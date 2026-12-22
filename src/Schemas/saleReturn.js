@@ -4,7 +4,7 @@ const returnLineSchema = new mongoose.Schema({
     itemId:     { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
     itemName:   { type: String, required: true, trim: true },
     saleLineId: { type: mongoose.Schema.Types.ObjectId, required: true }, // Sale.items[]._id
-    quantity:   { type: Number, required: true, min: 1 },
+    quantity:   { type: Number, required: true, min: 0.001 },
     sellingPrice:  { type: Number, required: true, min: 0 },  // from the sale line
     grossAmount:   { type: Number, required: true },          // quantity × sellingPrice
     discountShare: { type: Number, default: 0 },              // proportional share of the sale discount
@@ -44,6 +44,13 @@ const saleReturnSchema = new mongoose.Schema({
     cashRefund:    { type: Number, default: 0 }, // paid back in cash (record only)
 
     reason:    { type: String, trim: true, default: null },
+    // Machine code of the reason (damaged, wrongItem, notNeeded, expired, other). Optional, no default.
+    reasonCode: { type: String, trim: true },
+    // false = the goods did NOT go back on the shelf (damaged or expired): no stock lot, no
+    // sale_return movement, the cost is a stock loss (writtenOffCost = totalCost). No default:
+    // old returns have no field and count as restocked.
+    restocked:      { type: Boolean },
+    writtenOffCost: { type: Number, min: 0 },
     note:      { type: String, trim: true, default: null },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
 

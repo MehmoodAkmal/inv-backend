@@ -5,21 +5,29 @@ import { AppError, getIdempotencyKey, sendError, round2 } from "../utils/transac
 import { objectId, assertId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
+import { phone, phoneOnUpdate } from "../utils/phone.js";
 import * as supplierService from "../services/supplierService.js";
 
 const createSchema = joi.object({
     name:           joi.string().trim().min(1).max(120).required(),
-    phone:          joi.string().trim().max(30).optional().allow("", null),
+    phone:          phone({ max: 30 }),
     address:        joi.string().trim().max(300).optional().allow("", null),
     openingBalance: joi.number().min(0).default(0),
+    // Retry after a "same name" warning (a different supplier with the same name).
+    confirmDuplicate: joi.boolean().optional(),
 });
 
 // Balances are never edited directly (only purchases and payments move them).
 const updateSchema = joi.object({
     name:    joi.string().trim().min(1).max(120),
-    phone:   joi.string().trim().max(30).allow("", null),
+    phone:   phoneOnUpdate({ max: 30 }),
     address: joi.string().trim().max(300).allow("", null),
+    confirmDuplicate: joi.boolean(),
 }).min(1);
+
+const reactivateSchema = joi.object({
+    confirmDuplicate: joi.boolean().optional(),
+});
 
 const paymentSchema = joi.object({
     amount:       joi.number().min(0.01).required(),
@@ -113,14 +121,10 @@ export const updateSupplier = async (req, res) => {
     try {
         const { error, value } = validateInput(updateSchema, req.body ?? {});
         if (error) return failValidation(res, error);
-        await findSupplier(req.user.organizationId, req.params.id);
-        const set = { ...value };
-        for (const k of ["phone", "address"]) if (k in set && !set[k]) set[k] = null;
-        const updated = await Supplier.findOneAndUpdate(
-            { _id: req.params.id, organizationId: req.user.organizationId },
-            { $set: set },
-            { returnDocument: "after", runValidators: true }
-        ).lean();
+        assertId(req.params.id, "Supplier");
+        const updated = await supplierService.updateSupplier({
+            organizationId: req.user.organizationId, id: req.params.id, changes: value,
+        });
         return res.status(200).json({ success: true, message: "Supplier updated", data: shape(updated) });
     } catch (err) {
         return sendError(res, err, "updateSupplier");
@@ -136,6 +140,21 @@ export const deactivateSupplier = async (req, res) => {
         return res.status(200).json({ success: true, message: "Supplier deactivated", data: null });
     } catch (err) {
         return sendError(res, err, "deactivateSupplier");
+    }
+};
+
+// POST /suppliers/:id/reactivate { confirmDuplicate? } — turn a supplier back on
+export const reactivateSupplier = async (req, res) => {
+    try {
+        const { error, value } = validateInput(reactivateSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        assertId(req.params.id, "Supplier");
+        const supplier = await supplierService.reactivateSupplier({
+            organizationId: req.user.organizationId, id: req.params.id, confirmDuplicate: value.confirmDuplicate === true,
+        });
+        return res.status(200).json({ success: true, message: "Supplier reactivated", data: shape(supplier) });
+    } catch (err) {
+        return sendError(res, err, "reactivateSupplier");
     }
 };
 

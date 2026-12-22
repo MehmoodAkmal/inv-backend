@@ -151,21 +151,23 @@ export function expenseDraft({ expense, money, version = 1, userId }) {
 export function salaryDraft({ doc, index, money }) {
     const entry = doc.payments?.[index];
     if (!entry || entry.legacy) return null;
-    const amount = round2(entry.amount);
-    if (!(amount > 0)) return null;
+    const signed = round2(entry.amount);
+    if (!signed) return null;
     need(money, "money account");
     const branchId = entry.branchId ?? doc.branchId;
+    const amount = Math.abs(signed);
+    // A negative amount is a reversal of an earlier payout: the sides swap
+    // (Dr money / Cr salary expense). The original entry is never touched.
     return {
         date: entry.paidAt,
         sourceType: "salary",
         sourceId: doc._id,
         postingKey: `sal:${doc._id}:${index}`,
-        memo: `Salary ${doc.month}`,
+        memo: signed < 0 ? `Salary ${doc.month} (reversed)` : `Salary ${doc.month}`,
         createdBy: entry.createdBy,
-        lines: [
-            line("expense:salary", branchId, amount, 0),
-            line(moneyRef(money), money.branchId, 0, amount),
-        ],
+        lines: signed < 0
+            ? [line(moneyRef(money), money.branchId, amount, 0), line("expense:salary", branchId, 0, amount)]
+            : [line("expense:salary", branchId, amount, 0), line(moneyRef(money), money.branchId, 0, amount)],
     };
 }
 
@@ -261,7 +263,8 @@ export function saleDraft({ sale, customer, money, ledger }) {
  * #3 Return of a sale (corrected discount split, plan 1.1 f).
  *   Dr Sales returns (subtotal, gross)  Cr Discounts given (the discount share)
  *   Cr AR (creditApplied, customer's branch)  Cr money (cashRefund)
- *   Dr Inventory / Cr COGS (totalCost)
+ *   Dr Inventory / Cr COGS (totalCost); when restocked is false (damaged or
+ *   expired goods that did not go back on the shelf): Dr Stock differences / Cr COGS
  * The residual between subtotal - discountShare and totalRefund (only when
  * the refund was clamped) goes to Discounts given on the matching side.
  */
@@ -278,7 +281,9 @@ export function returnDraft({ saleReturn, customer, money }) {
     else lines.push(line("discounts_given", branchId, -discount, 0));
     if (credit > 0) lines.push(line("ar", need(customer, "customer").branchId, 0, credit));
     if (cash > 0) lines.push(line(moneyRef(need(money, "money account")), money.branchId, 0, cash));
-    lines.push(line("inventory", branchId, cost, 0), line("cogs", branchId, 0, cost));
+    // A written-off return (restocked false) never went back on the shelf: the cost is a stock
+    // loss (Dr Stock differences) instead of Dr Inventory. COGS is netted either way.
+    lines.push(line(r.restocked === false ? "stock_differences" : "inventory", branchId, cost, 0), line("cogs", branchId, 0, cost));
     return {
         date: r.createdAt,
         sourceType: "return",

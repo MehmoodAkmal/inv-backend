@@ -7,16 +7,20 @@ import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as stockService from "../services/stockService.js";
-import { sendError } from "../utils/transaction.js";
+import { sendError, getIdempotencyKey } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
+import { qty } from "../utils/quantity.js";
 import { failValidation } from "../utils/controllerHelpers.js";
+import { canSeeCost, stripStockRowCost, stripBatchCost, stripMovementCost, stripWhen } from "../utils/costVisibility.js";
+
+export const SELLING_PRICE_RIGHT_MESSAGE = "You need the Items: Edit right to change the selling price";
 
 const objectId = () => joi.string().hex().length(24);
 
 const addStockSchema = joi.object({
     itemId:       objectId().required(),
     branchId:     objectId().required(),
-    quantity:     joi.number().positive().required(),
+    quantity:     qty().required(),
     costPrice:    joi.number().min(0).optional(),
     sellingPrice: joi.number().min(0).optional(),
     batchNumber:  joi.string().trim().max(50).optional().allow(""),
@@ -29,6 +33,9 @@ const addStockSchema = joi.object({
     // drawer). Used only when something is paid to the supplier, or when
     // there is no supplier; ignored otherwise.
     paidFromAccountId: objectId().optional().allow(null, ""),
+    // Stock the shop already had (setup Opening stock step): its own line in
+    // the Stock report instead of "Bought in".
+    opening:      joi.boolean().optional(),
 });
 
 const movementQuerySchema = joi.object({
@@ -50,6 +57,18 @@ export const addStock = async (req, res) => {
 
         const { organizationId, role, id: userId } = req.user;
 
+        // Changing the selling price is an Items: Edit act. Stock in only
+        // needs stock.addPurchase, so a price in the body is refused (never
+        // ignored) unless the owner, or the user has items.edit.
+        if (value.sellingPrice !== undefined && role !== "admin" && !req.permissions?.items?.edit) {
+            return res.status(403).json({
+                success: false,
+                message: SELLING_PRICE_RIGHT_MESSAGE,
+                code: "BUSINESS_RULE",
+                errors: { sellingPrice: SELLING_PRICE_RIGHT_MESSAGE },
+            });
+        }
+
         if (role === "manager" || role === "cashier") {
             const allowed = req.allowedBranchId?.toString();
             if (!allowed || allowed !== value.branchId) {
@@ -59,13 +78,15 @@ export const addStock = async (req, res) => {
 
         const data = await stockService.addStock({
             ...value, supplierId: value.supplierId || null, paidFromAccountId: value.paidFromAccountId || null,
-            organizationId, userId,
+            organizationId, userId, idempotencyKey: getIdempotencyKey(req),
         });
 
-        return res.status(201).json({
+        const { replayed, ...rest } = data;
+        return res.status(replayed ? 200 : 201).json({
             success: true,
-            message: "Stock added successfully with batch tracking",
-            data,
+            message: replayed ? "This stock in was already saved" : "Stock added successfully with batch tracking",
+            replayed,
+            data: { ...rest, replayed },
         });
     } catch (err) {
         return sendError(res, err, "addStock");
@@ -198,10 +219,11 @@ export const getStockByBranch = async (req, res) => {
             const criticalCount = stats?.criticalCount ?? 0;
             const lowCount = stats?.lowCount ?? 0;
 
+            const seeCost = await canSeeCost(req);
             const data = stockDocs
                 .filter((s) => s.itemId)
                 .map((s) => ({
-                    ...s,
+                    ...stripWhen(!seeCost, stripStockRowCost, s),
                     isLowStock: s.quantity <= (s.itemId.reorderLevel ?? 0),
                 }));
 
@@ -212,7 +234,8 @@ export const getStockByBranch = async (req, res) => {
                 pagination: formatPagination(total, page, limit),
                 summary: {
                     totalSKUs,
-                    totalStockValue: round2(stats?.totalStockValue ?? 0),
+                    // Stock value is at purchase cost: hidden without cost rights.
+                    ...(seeCost ? { totalStockValue: round2(stats?.totalStockValue ?? 0) } : {}),
                     criticalCount,
                     lowCount,
                     healthyCount: Math.max(0, totalSKUs - criticalCount - lowCount),
@@ -222,10 +245,11 @@ export const getStockByBranch = async (req, res) => {
 
         stockDocs = await query.lean();
 
+        const seeCost = await canSeeCost(req);
         const data = stockDocs
             .filter((s) => s.itemId)
             .map((s) => ({
-                ...s,
+                ...stripWhen(!seeCost, stripStockRowCost, s),
                 isLowStock: s.quantity <= (s.itemId.reorderLevel ?? 0),
             }));
 
@@ -279,7 +303,7 @@ export const getStockMovementHistory = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Stock movement history fetched successfully",
-            data:    movements,
+            data:    stripWhen(!(await canSeeCost(req)), stripMovementCost, movements),
             pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
         });
     } catch (err) {
@@ -318,7 +342,7 @@ export const getStockBatches = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Stock batches fetched successfully",
-            data: batches,
+            data: stripWhen(!(await canSeeCost(req)), stripBatchCost, batches),
         });
     } catch (err) {
         console.error("getStockBatches error:", err);

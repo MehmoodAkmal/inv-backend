@@ -269,6 +269,49 @@ export async function expectedCash({ organizationId, branchId, date }) {
     };
 }
 
+/**
+ * QA fix A6 (item 4): the owner dashboard's "Today's till". It sums the same
+ * expectedCash() the Close the day screen uses, for Karachi today, so the two
+ * numbers can never disagree.
+ *   cashInDrawerNow   Σ expectedCash (the day's net drawer cash, no opening float)
+ *   otherAccounts     Σ breakdown.notInDrawer.sales (JazzCash, bank, ...)
+ *   owedFromToday     today's credit sales total minus the part paid at sale
+ *   cashSalesInDrawer / customerPaymentsCash  the two drawer inflows
+ * `branchIds` null/empty = every active branch of the organization (the caller
+ * has already applied manager/cashier branch scope). Branches are read in
+ * groups of 10 to keep the load on the database small.
+ */
+export async function todayTill({ organizationId, branchIds = null, date = null }) {
+    const day = date || todayLocal();
+    let ids = (branchIds || []).map(String);
+    if (!ids.length) {
+        const rows = await Branch.find({ organizationId, isActive: true }).select("_id").lean();
+        ids = rows.map((b) => String(b._id));
+    }
+    const results = [];
+    for (let i = 0; i < ids.length; i += 10) {
+        const chunk = ids.slice(i, i + 10);
+        results.push(...await Promise.all(chunk.map((branchId) => expectedCash({ organizationId, branchId, date: day }))));
+    }
+    const { start, end } = dayRange(day);
+    const orgOid = new mongoose.Types.ObjectId(String(organizationId));
+    const saleMatch = { organizationId: orgOid, paymentType: "credit", createdAt: { $gte: start, $lt: end } };
+    if (ids.length) saleMatch.branchId = { $in: ids.map((b) => new mongoose.Types.ObjectId(b)) };
+    const credit = await Sale.aggregate([
+        { $match: saleMatch },
+        { $group: { _id: null, total: { $sum: "$totalAmount" }, paid: { $sum: { $ifNull: ["$amountPaid", 0] } } } },
+    ]);
+    const sum = (f) => round2(results.reduce((t, r) => t + f(r), 0));
+    return {
+        date: day,
+        cashInDrawerNow: sum((r) => r.expectedCash),
+        otherAccounts: sum((r) => r.breakdown.notInDrawer.sales),
+        owedFromToday: round2((credit[0]?.total ?? 0) - (credit[0]?.paid ?? 0)),
+        cashSalesInDrawer: sum((r) => r.breakdown.cashSales),
+        customerPaymentsCash: sum((r) => r.breakdown.customerPaymentsCash),
+    };
+}
+
 /** { id, name } for a populated user, else the raw id (or null). */
 function person(u) {
     if (u && typeof u === "object" && u.firstName !== undefined) {

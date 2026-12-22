@@ -254,7 +254,7 @@ describe("expense date: not after today in Karachi time", () => {
 });
 
 describe("salary payments[]", () => {
-    test("201 then 200: payments has both payouts, amount is the sum; status, paidOn and note as before", async () => {
+    test("201 then 200: payments has both payouts, amount is the sum; server status, paidOn and note", async () => {
         const ctx = await seedOrg();
         const emp = await newEmployee(ctx, ctx.branch);
         const first = await ctx.api.post("/salary", { employeeId: emp._id, month: "2026-08", amount: 1000.1, status: "partial", note: "Advance" });
@@ -274,7 +274,7 @@ describe("salary payments[]", () => {
         const d = second.body.data;
         assert.equal(d._id, first.body.data._id);
         assert.equal(d.amount, 1000.3, "rounded to 2 decimals like before");
-        assert.equal(d.status, "paid"); // status default "paid" replaces "partial", as before
+        assert.equal(d.status, "partial"); // computed on the server: 1,000.30 of 30,000 (A8)
         assert.equal(d.note, "Advance"); // no new note → old note kept, as before
         assert.equal(d.payments.length, 2);
         assert.deepEqual(d.payments.map((p) => p.amount), [1000.1, 0.2]);

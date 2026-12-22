@@ -4,13 +4,14 @@ import * as adjustmentService from "../services/adjustmentService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
+import { qtySigned } from "../utils/quantity.js";
+import { canSeeCost, stripAdjustmentCost, stripWhen } from "../utils/costVisibility.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 const createSchema = joi.object({
     branchId:       objectId().optional(),
     itemId:         objectId().required(),
-    quantityChange: joi.number().integer().invalid(0).required()
-        .messages({ "any.invalid": "quantityChange must not be zero" }),
+    quantityChange: qtySigned().required(),
     reason: joi.string().valid(...ADJUSTMENT_REASONS).required(),
     note: joi.string().trim().max(500).when("reason", {
         is: "other",
@@ -54,7 +55,7 @@ export const createAdjustment = async (req, res) => {
             message: pending
                 ? "Adjustment saved and waiting for the owner's approval"
                 : "Stock adjusted",
-            data: adjustment,
+            data: stripWhen(!(await canSeeCost(req)), stripAdjustmentCost, adjustment),
         });
     } catch (err) {
         return sendError(res, err, "createAdjustment");
@@ -129,7 +130,7 @@ export const getAdjustments = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Adjustments fetched successfully",
-            data,
+            data: stripWhen(!(await canSeeCost(req)), stripAdjustmentCost, data),
             pagination: formatPagination(total, page, limit),
         });
     } catch (err) {
@@ -151,7 +152,7 @@ export const getAdjustmentById = async (req, res) => {
             .populate("rejectedBy", "firstName lastName")
             .lean();
         if (!adjustment) throw new AppError(404, "Adjustment not found");
-        return res.status(200).json({ success: true, message: "Adjustment fetched successfully", data: adjustment });
+        return res.status(200).json({ success: true, message: "Adjustment fetched successfully", data: stripWhen(!(await canSeeCost(req)), stripAdjustmentCost, adjustment) });
     } catch (err) {
         return sendError(res, err, "getAdjustmentById");
     }

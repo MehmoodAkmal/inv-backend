@@ -63,6 +63,13 @@ const stockMovementSchema = new mongoose.Schema({
         trim: true,
         default: null,
     },
+    kind: {
+        type: String,
+        enum: ["opening"],
+        // "opening": the stock the shop already had when the product or branch
+        // was set up (type is still "purchase"). Absent on every other movement
+        // and on old data, which stays "Bought in". No default, no index.
+    },
     createdBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",

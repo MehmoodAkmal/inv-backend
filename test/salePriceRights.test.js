@@ -102,12 +102,16 @@ describe("who may change the selling price", () => {
         assert.equal(res.body.data.items[0].sellingPrice, 130);
     });
 
-    test("cashier at the list price with a discount up to the subtotal is fine", async () => {
+    test("cashier at the list price with a discount within the limit is fine; bigger ones are refused (A2)", async () => {
         const { ctx, item, cashier } = await shop();
-        const some = await cashier.api.post("/sales", body(ctx, item._id, 150, { discount: 20, amountPaid: 130 }));
+        const some = await cashier.api.post("/sales", body(ctx, item._id, 150, { discount: 7.5, amountPaid: 142.5 }));
         assert.equal(some.status, 201, some.body.message);
+        const over = await cashier.api.post("/sales", body(ctx, item._id, 150, { discount: 20, amountPaid: 130 }));
+        assert.equal(over.status, 403);
+        assert.equal(over.body.code, "DISCOUNT_LIMIT");
         const all = await cashier.api.post("/sales", body(ctx, item._id, 150, { discount: 150, amountPaid: 0 }));
-        assert.equal(all.status, 201, all.body.message);
+        assert.equal(all.status, 400);
+        assert.equal(all.body.code, "BUSINESS_RULE");
     });
 
     test("cashier with a discount above the subtotal: 400 errors.discount, nothing sold", async () => {

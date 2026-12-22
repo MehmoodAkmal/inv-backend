@@ -1,7 +1,8 @@
 import mongoose from "mongoose";
 import Account, { drawerAccountDoc, drawerSystemKey, isDrawerKey } from "../Schemas/account.js";
 import Branch from "../Schemas/branch.js";
-import { AppError } from "../utils/transaction.js";
+import { AppError, runInTransaction } from "../utils/transaction.js";
+import { findSameName, cleanName } from "../utils/duplicates.js";
 
 /**
  * Money accounts (General ledger Phase 1, plans/general-ledger.md §3, §5).
@@ -160,20 +161,48 @@ async function requireOrgBranch(organizationId, branchId, session = null) {
     return branch;
 }
 
+/**
+ * Refuses a money account that repeats another one of the organization: same
+ * name (trimmed, spaces collapsed, any case), same kind, same branch (null =
+ * Head office) and same last 4 digits (none = none). Turned-off accounts count
+ * too (the message says to turn it back on). 409 DUPLICATE on `name`.
+ * QA Phase 1 fixes, step B1, item 17.
+ */
+export async function assertUniqueMoneyAccount(organizationId, { name, moneyKind, branchId = null, last4 = null }, { excludeId = null, activeOnly = false, session = null } = {}) {
+    const [hit] = await findSameName(Account, organizationId, name, {
+        excludeId, activeOnly, session,
+        extra: { isMoney: true, moneyKind, branchId: branchId ?? null, last4: last4 || null },
+        select: "name isActive",
+    });
+    if (!hit) return;
+    const off = hit.isActive === false;
+    throw new AppError(
+        409,
+        off
+            ? `A money account named "${hit.name}" already exists but is turned off. Turn it back on instead of adding it again.`
+            : `A money account named "${hit.name}" already exists for this branch and type. Choose another name or add the last 4 digits.`,
+        { code: "DUPLICATE", field: "name", details: { reason: off ? "exists_inactive" : "exists", existingId: String(hit._id) } },
+    );
+}
+
 /** POST /money-accounts (owner). branchId null/absent = Head office. */
 export async function createAccount({ organizationId, userId, name, moneyKind, branchId = null, last4 = null }) {
     await requireOrgBranch(organizationId, branchId);
     const _id = new mongoose.Types.ObjectId();
-    const account = await Account.create({
-        _id,
-        organizationId,
-        code: `${moneyKind.toUpperCase()}-${String(_id)}`,
-        name,
-        isMoney: true,
-        moneyKind,
-        branchId: branchId ?? null,
-        last4: last4 || null,
-        createdBy: userId,
+    const account = await runInTransaction(async (session) => {
+        await assertUniqueMoneyAccount(organizationId, { name, moneyKind, branchId, last4 }, { session });
+        const [created] = await Account.create([{
+            _id,
+            organizationId,
+            code: `${moneyKind.toUpperCase()}-${String(_id)}`,
+            name: cleanName(name),
+            isMoney: true,
+            moneyKind,
+            branchId: branchId ?? null,
+            last4: last4 || null,
+            createdBy: userId,
+        }], { session });
+        return created;
     });
     return shapeAccount(account.toObject());
 }
@@ -218,8 +247,20 @@ export async function updateAccount({ organizationId, id, changes }) {
         }
         account.last4 = changes.last4 || null;
     }
-    if (changes.name !== undefined) account.name = changes.name;
+    if (changes.name !== undefined) account.name = cleanName(changes.name);
     if (changes.isActive !== undefined) account.isActive = changes.isActive;
+
+    // Only a change of name, branch or last 4 digits (or turning it back on)
+    // is compared, so an old duplicate can still be edited in other ways.
+    const identityChanged = account.isModified("name") || account.isModified("branchId") || account.isModified("last4");
+    const turnedOn = account.isModified("isActive") && account.isActive === true;
+    if (identityChanged || turnedOn) {
+        await assertUniqueMoneyAccount(
+            organizationId,
+            { name: account.name, moneyKind: account.moneyKind, branchId: account.branchId, last4: account.last4 },
+            { excludeId: account._id, activeOnly: !identityChanged },
+        );
+    }
 
     await account.save();
     return shapeAccount(account.toObject());

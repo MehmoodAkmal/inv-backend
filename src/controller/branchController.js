@@ -1,10 +1,18 @@
+import mongoose from "mongoose";
 import Branch from "../Schemas/branch.js";
 import Organization from "../Schemas/organization.js";
 import { createBranchSchema, updateBranchSchema } from "../validation/branch.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
-import { runInTransaction } from "../utils/transaction.js";
+import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { ensureDrawer } from "../services/moneyAccountService.js";
+import Account, { drawerNameFor, drawerSystemKey } from "../Schemas/account.js";
+import { assertUniqueBranchName, checkCanClose, cleanBranchName } from "../services/branchService.js";
+
+const planLimitBody = (maxBranches, activeBranchCount) => ({
+    success: false,
+    message: `Your plan allows ${maxBranches} active branch${maxBranches === 1 ? "" : "es"} and you already have ${activeBranchCount}. Deactivate a branch or upgrade your plan to add another.`,
+});
 
 // POST /branches — admin only
 export const createBranch = async (req, res) => {
@@ -12,7 +20,8 @@ export const createBranch = async (req, res) => {
         const { error, value } = validateInput(createBranchSchema, req.body);
         if (error) return failValidation(res, error);
 
-        const { name, address } = value;
+        const name = cleanBranchName(value.name);
+        const { address } = value;
         const organizationId = req.user.organizationId;
 
         // Enforce per-plan branch limit
@@ -26,6 +35,7 @@ export const createBranch = async (req, res) => {
 
         // The branch and its cash drawer (money account) are saved together.
         const result = await runInTransaction(async (session) => {
+            await assertUniqueBranchName(organizationId, name, { session });
             const activeBranchCount = await Branch.countDocuments({
                 organizationId,
                 isActive: true,
@@ -46,10 +56,7 @@ export const createBranch = async (req, res) => {
         // Plan limit: a whole-form error, deliberately left without code/field.
         if (result.limit) {
             const { maxBranches, activeBranchCount } = result.limit;
-            return res.status(400).json({
-                success: false,
-                message: `Your plan allows ${maxBranches} active branch${maxBranches === 1 ? "" : "es"} and you already have ${activeBranchCount}. Deactivate a branch or upgrade your plan to add another.`,
-            });
+            return res.status(400).json(planLimitBody(maxBranches, activeBranchCount));
         }
         const { branch } = result;
 
@@ -59,11 +66,7 @@ export const createBranch = async (req, res) => {
             data: branch,
         });
     } catch (error) {
-        console.error("createBranch error:", error);
-        return res.status(500).json({
-            success: false,
-            message: "An unexpected error occurred",
-        });
+        return sendError(res, error, "createBranch");
     }
 };
 
@@ -161,11 +164,27 @@ export const updateBranch = async (req, res) => {
             });
         }
 
-        const updatedBranch = await Branch.findByIdAndUpdate(
-            id,
-            { $set: value },
-            { new: true, runValidators: true }
-        );
+        const set = { ...value };
+        if (set.name !== undefined) set.name = cleanBranchName(set.name);
+
+        // The branch and its cash drawer's name change together.
+        const updatedBranch = await runInTransaction(async (session) => {
+            if (set.name !== undefined) await assertUniqueBranchName(organizationId, set.name, { excludeId: id, session });
+            const updated = await Branch.findOneAndUpdate(
+                { _id: id, organizationId },
+                { $set: set },
+                { returnDocument: "after", runValidators: true, session },
+            );
+            if (set.name !== undefined && set.name !== branch.name) {
+                // Only the generated name is replaced; a name the owner chose stays.
+                await Account.updateOne(
+                    { organizationId, systemKey: drawerSystemKey(id), name: drawerNameFor(branch.name) },
+                    { $set: { name: drawerNameFor(set.name) } },
+                    { session },
+                );
+            }
+            return updated;
+        });
 
         return res.status(200).json({
             success: true,
@@ -173,15 +192,21 @@ export const updateBranch = async (req, res) => {
             data: updatedBranch,
         });
     } catch (error) {
-        console.error("updateBranch error:", error);
-        return res.status(500).json({
-            success: false,
-            message: "An unexpected error occurred",
-        });
+        return sendError(res, error, "updateBranch");
     }
 };
 
-// DELETE /branches/:id — admin only (soft delete)
+// GET /branches/:id/close-check — what stops this branch from being closed
+export const getCloseCheck = async (req, res) => {
+    try {
+        const result = await checkCanClose({ organizationId: req.user.organizationId, branchId: req.params.id });
+        return res.status(200).json({ success: true, message: "Close check done", data: result });
+    } catch (error) {
+        return sendError(res, error, "getCloseCheck");
+    }
+};
+
+// DELETE /branches/:id — close a branch (soft delete). Refused while it still holds anything.
 export const deactivateBranch = async (req, res) => {
     try {
         const { id } = req.params;
@@ -203,18 +228,63 @@ export const deactivateBranch = async (req, res) => {
             });
         }
 
-        await Branch.findByIdAndUpdate(id, { $set: { isActive: false } });
+        const { canClose, blockers, warnings } = await checkCanClose({ organizationId, branchId: id });
+        if (!canClose) {
+            throw new AppError(
+                409,
+                `"${branch.name}" cannot be closed yet: ${blockers.map((b) => b.text).join(" ")}`,
+                { code: "BUSINESS_RULE", details: { reason: "BRANCH_NOT_EMPTY", blockers, warnings } },
+            );
+        }
+
+        // Compare-and-set so two closes at once do the work once.
+        await Branch.updateOne({ _id: id, organizationId, isActive: true }, { $set: { isActive: false } });
 
         return res.status(200).json({
             success: true,
             message: "Branch deactivated successfully",
             data: null,
+            warnings,
         });
     } catch (error) {
-        console.error("deactivateBranch error:", error);
-        return res.status(500).json({
-            success: false,
-            message: "An unexpected error occurred",
+        return sendError(res, error, "deactivateBranch");
+    }
+};
+
+// POST /branches/:id/reopen — turn a closed branch back on
+export const reopenBranch = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const organizationId = req.user.organizationId;
+
+        if (!mongoose.isValidObjectId(id)) return res.status(404).json({ success: false, message: "Branch not found" });
+        const organization = await Organization.findById(organizationId);
+        if (!organization) return res.status(404).json({ success: false, message: "Organization not found" });
+
+        const result = await runInTransaction(async (session) => {
+            const branch = await Branch.findOne({ _id: id, organizationId }).session(session);
+            if (!branch) throw new AppError(404, "Branch not found");
+            if (branch.isActive) throw new AppError(400, "Branch is already active");
+
+            const activeBranchCount = await Branch.countDocuments({ organizationId, isActive: true }).session(session);
+            const maxBranches = organization.maxBranches ?? 1;
+            if (activeBranchCount >= maxBranches) return { limit: { maxBranches, activeBranchCount } };
+
+            await assertUniqueBranchName(organizationId, branch.name, { excludeId: id, activeOnly: true, session });
+            const reopened = await Branch.findOneAndUpdate(
+                { _id: id, organizationId, isActive: false },
+                { $set: { isActive: true } },
+                { returnDocument: "after", session },
+            );
+            if (!reopened) throw new AppError(400, "Branch is already active");
+            // Same drawer as before (same systemKey), so ledger partitions stay intact.
+            await ensureDrawer(reopened, session, { createdBy: req.user.id });
+            return { branch: reopened };
         });
+
+        if (result.limit) return res.status(400).json(planLimitBody(result.limit.maxBranches, result.limit.activeBranchCount));
+        return res.status(200).json({ success: true, message: "Branch reopened successfully", data: result.branch });
+    } catch (error) {
+        return sendError(res, error, "reopenBranch");
     }
 };

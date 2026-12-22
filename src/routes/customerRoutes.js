@@ -1,5 +1,5 @@
 import express from "express";
-import { createCustomer, getCustomers, updateCustomer, deactivateCustomer } from "../controller/customerController.js";
+import { createCustomer, getCustomers, updateCustomer, deactivateCustomer, reactivateCustomer } from "../controller/customerController.js";
 import { createWriteOff, reverseWriteOff, listWriteOffs, getWriteOff } from "../controller/customerWriteOffController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -12,6 +12,8 @@ customerRouter.post(   "/customers",     authentication, authorization("admin", 
 customerRouter.get(    "/customers",     authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "view"),       branchScope, getCustomers);
 customerRouter.put(    "/customers/:id", authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "edit"),       branchScope, updateCustomer);
 customerRouter.delete( "/customers/:id", authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "deactivate"), branchScope, deactivateCustomer);
+// POST /customers/:id/reactivate { confirmDuplicate? }  customers.deactivate. 400 already active / branch closed; 409 DUPLICATE vs ACTIVE customers.
+customerRouter.post(   "/customers/:id/reactivate", authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "deactivate"), branchScope, reactivateCustomer);
 
 // Customer write-off (bad debt), owner only. plans/customer-write-off.md
 // POST /customers/:id/write-off { amount, reason } + Idempotency-Key (required)

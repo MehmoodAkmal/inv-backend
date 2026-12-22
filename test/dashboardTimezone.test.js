@@ -37,7 +37,7 @@ describe("dashboard summary day cut", () => {
         assert.deepEqual(Object.keys(d).sort(), [
             "branchId", "lowStockItemCount", "outstandingCreditTotal", "thisMonth", "today", "trend7Days", "yesterday",
         ]);
-        assert.deepEqual(Object.keys(d.today).sort(), ["cashSales", "creditSales", "returns", "saleCount", "totalAmount"]);
+        assert.deepEqual(Object.keys(d.today).sort(), ["cashSales", "creditSales", "returns", "saleCount", "till", "totalAmount"]);
 
         assert.equal(d.today.saleCount, 1);
         assert.equal(d.today.totalAmount, 300);

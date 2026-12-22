@@ -1,7 +1,9 @@
 import joi from "joi";
+import mongoose from "mongoose";
 import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Sale from "../Schemas/sale.js";
+import { localMidnight, todayLocal } from "../utils/period.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as paymentService from "../services/paymentService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
@@ -149,85 +151,65 @@ export const getCustomersWithBalance = async (req, res) => {
             filter.branchId = req.query.branchId;
         }
 
+        // The totals describe the whole branch scope, not the search result.
+        const scopeFilter = { ...filter };
+
         if (req.query.search && req.query.search.trim()) {
             const escaped = req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const reg = new RegExp(escaped, "i");
             filter.$or = [{ name: reg }, { phone: reg }];
         }
 
-        const now = new Date();
-        const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+        // aggregate() does not cast: organizationId / branchId must be ObjectIds
+        // or nothing matches (QA item 10: Total outstanding was always 0).
+        const toOid = (v) => new mongoose.Types.ObjectId(String(v));
+        const aggScope = { ...scopeFilter, organizationId: toOid(organizationId) };
+        if (scopeFilter.branchId) aggScope.branchId = toOid(scopeFilter.branchId);
 
+        // Collected this month: month start is the Karachi 1st, not UTC.
+        const monthStart = localMidnight(`${todayLocal().slice(0, 7)}-01`);
         const paymentFilter = {
-            organizationId,
+            organizationId: toOid(organizationId),
             type: "payment",
-            createdAt: { $gte: startOfMonth },
+            createdAt: { $gte: monthStart },
         };
-        if (filter.branchId) {
-            paymentFilter.branchId = filter.branchId;
-        }
+        if (scopeFilter.branchId) paymentFilter.branchId = toOid(scopeFilter.branchId);
 
         const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
 
-        let query = Customer.find(filter)
+        const query = Customer.find(filter)
             .populate("branchId", "name")
             .sort({ currentBalance: -1 });
 
-        let customers;
-        let totalCount = 0;
-
-        if (isPaginated) {
-            const [pageCustomers, count, totalsAgg, collectedAgg] = await Promise.all([
-                query.skip(skip).limit(limit).lean(),
-                Customer.countDocuments(filter),
-                Customer.aggregate([
-                    { $match: filter },
-                    { $group: { _id: null, totalOutstanding: { $sum: "$currentBalance" } } },
-                ]),
-                LedgerEntry.aggregate([
-                    { $match: paymentFilter },
-                    { $group: { _id: null, total: { $sum: "$amount" } } },
-                ]),
-            ]);
-
-            customers = pageCustomers;
-            totalCount = count;
-            const totalCollectedThisMonth = round2(collectedAgg[0]?.total ?? 0);
-            const totalOutstanding = round2(totalsAgg[0]?.totalOutstanding ?? 0);
-
-            return res.status(200).json({
-                success: true,
-                message: "Outstanding balances fetched successfully",
-                data: customers,
-                summary: {
-                    totalOutstanding,
-                    customerCount: totalCount,
-                    totalCollectedThisMonth,
-                },
-                pagination: formatPagination(totalCount, page, limit),
-            });
-        }
-
-        const [allCustomers, collectedAgg] = await Promise.all([
-            query.lean(),
+        const [rows, totalsAgg, collectedAgg, matchCount] = await Promise.all([
+            (isPaginated ? query.skip(skip).limit(limit) : query).lean(),
+            Customer.aggregate([
+                { $match: aggScope },
+                { $group: { _id: null, totalOutstanding: { $sum: "$currentBalance" }, customerCount: { $sum: 1 } } },
+            ]),
             LedgerEntry.aggregate([
                 { $match: paymentFilter },
                 { $group: { _id: null, total: { $sum: "$amount" } } },
             ]),
+            isPaginated ? Customer.countDocuments(filter) : Promise.resolve(0),
         ]);
 
         const totalCollectedThisMonth = round2(collectedAgg[0]?.total ?? 0);
-        const totalOutstanding = round2(allCustomers.reduce((sum, c) => sum + (c.currentBalance || 0), 0));
+        const totalOutstanding = round2(totalsAgg[0]?.totalOutstanding ?? 0);
+        const customerCount = totalsAgg[0]?.customerCount ?? 0;
+        // Each row's share of the branch total, 2 decimals (0 when nothing is owed).
+        const data = rows.map((c) => ({
+            ...c,
+            percentOfTotal: totalOutstanding > 0 ? round2(((c.currentBalance || 0) / totalOutstanding) * 100) : 0,
+        }));
+        const summary = { totalOutstanding, customerCount, totalCollectedThisMonth };
 
         return res.status(200).json({
             success: true,
             message: "Outstanding balances fetched successfully",
-            data:    allCustomers,
-            summary: {
-                totalOutstanding,
-                customerCount: allCustomers.length,
-                totalCollectedThisMonth,
-            },
+            data,
+            summary,
+            ...(isPaginated ? { pagination: formatPagination(matchCount, page, limit) } : {}),
         });
     } catch (err) {
         console.error("getCustomersWithBalance error:", err);

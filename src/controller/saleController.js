@@ -11,6 +11,8 @@ import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js"
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { qty } from "../utils/quantity.js";
+import { canSeeCost, stripSaleCost, stripWhen } from "../utils/costVisibility.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -21,7 +23,13 @@ const createSaleSchema = joi.object({
     items: joi.array().items(
         joi.object({
             itemId:       objectId().required(),
-            quantity:     joi.number().integer().min(1).required(),
+            // Offline sales are never refused for a new quantity rule: any
+            // positive number is accepted and rounded in the service.
+            quantity:     joi.when("/offline", {
+                is: true,
+                then: joi.number().positive().required(),
+                otherwise: qty().required(),
+            }),
             sellingPrice: joi.number().min(0).required(),
         })
     ).min(1).required(),
@@ -87,6 +95,7 @@ export const createSale = async (req, res) => {
             offline:        value.offline,
             soldAt:         value.soldAt || null,
             moneyAccountId: value.moneyAccountId || null,
+            role,
             // Only the owner and people with sales.editPrice may charge a
             // price other than the product's price (discounts are separate).
             canEditPrice:   role === "admin" || Boolean(req.permissions?.sales?.editPrice),
@@ -95,11 +104,30 @@ export const createSale = async (req, res) => {
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Sale already recorded" : "Sale recorded successfully",
-            data:    sale,
+            data:    await withoutCostFor(req, sale),
         });
     } catch (err) {
         return sendError(res, err, "createSale");
     }
+};
+
+// A6 (item 14): `balanceDue` on a sale is a point-in-time number (customer
+// payments go to the customer ledger, not to the sale). Rows also carry
+// `leftOnCreditAtSale` = total minus the part paid at the sale, so the screen
+// can name it honestly; `balanceDue` stays for old clients.
+const withCreditAtSale = (sale) => ({
+    ...sale,
+    leftOnCreditAtSale: sale.paymentType === "credit"
+        ? Math.max(0, Math.round(((sale.totalAmount ?? 0) - (sale.amountPaid ?? 0)) * 100) / 100)
+        : 0,
+});
+
+// Item 8: purchase cost (costPriceAtSale, FIFO lots) only for people with
+// cost rights; a cashier's sale list, detail, review and create responses
+// carry none. `sale` may be a lean object or a Mongoose document.
+const withoutCostFor = async (req, sale) => {
+    if (await canSeeCost(req)) return sale;
+    return stripSaleCost(typeof sale?.toObject === "function" ? sale.toObject() : sale);
 };
 
 // ── 2. getSales ────────────────────────────────────────────────────────────
@@ -144,7 +172,7 @@ export const getSales = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Sales fetched successfully",
-            data:    sales,
+            data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, sales.map(withCreditAtSale)),
             pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
         });
     } catch (err) {
@@ -176,7 +204,7 @@ export const getSaleById = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Sale fetched successfully",
-            data:    sale,
+            data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, withCreditAtSale(sale)),
         });
     } catch (err) {
         console.error("getSaleById error:", err);
@@ -228,8 +256,9 @@ export const getSalesForReview = async (req, res) => {
             Sale.countDocuments(filter),
         ]);
 
+        const hideCost = !(await canSeeCost(req));
         const data = sales.map((s) => ({
-            ...s,
+            ...(hideCost ? stripSaleCost(s) : s),
             shortLines: s.items
                 .filter((l) => l.shortQuantity > 0)
                 .map((l) => ({ itemId: l.itemId, itemName: l.itemName, quantity: l.quantity, shortQuantity: l.shortQuantity })),
@@ -264,7 +293,7 @@ export const reviewSale = async (req, res) => {
             organizationId, saleId: req.params.id, allowedBranchId, userId,
             resolution: value.resolution, note: value.note,
         });
-        return res.status(200).json({ success: true, message: "Sale review recorded", data: sale });
+        return res.status(200).json({ success: true, message: "Sale review recorded", data: await withoutCostFor(req, sale) });
     } catch (err) {
         return sendError(res, err, "reviewSale");
     }

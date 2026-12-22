@@ -4,6 +4,7 @@ import * as stockCountService from "../services/stockCountService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
+import { qtyOrZero } from "../utils/quantity.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
 /** Re-read a count with branch, category and people as names, like GET /stock-counts/:id. */
@@ -28,7 +29,7 @@ const createSchema = joi.object({
 
 const linesArray = joi.array().items(joi.object({
     itemId:          objectId().required(),
-    countedQuantity: joi.number().integer().min(0).allow(null).required(),
+    countedQuantity: qtyOrZero().allow(null).required(),
 })).min(1).unique("itemId").required();
 
 const rejectSchema = joi.object({

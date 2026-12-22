@@ -1,6 +1,6 @@
 import Employee from "../Schemas/employee.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
-import { recordSalaryPaymentSchema, getSalaryPaymentsSchema } from "../validation/salary.js";
+import { recordSalaryPaymentSchema, getSalaryPaymentsSchema, reverseSalaryPaymentSchema } from "../validation/salary.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
@@ -8,6 +8,7 @@ import { closedToday, logNowChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
 import { post } from "../services/ledger/postingService.js";
 import { salaryDraft } from "../services/ledger/rules.js";
+import { assertNotOverpaid, reversePayout, salaryStatus } from "../services/salaryService.js";
 
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
@@ -18,7 +19,8 @@ export const recordSalaryPayment = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const { organizationId, role, id: userId } = req.user;
-        const { employeeId, month, amount, status, note, moneyAccountId } = value;
+        // `status` from an old client is ignored: the server computes it.
+        const { employeeId, month, amount, note, moneyAccountId, isBonus } = value;
 
         // Verify employee belongs to this org
         const employee = await Employee.findOne({ _id: employeeId, organizationId, isActive: true });
@@ -48,6 +50,9 @@ export const recordSalaryPayment = async (req, res) => {
         // and a DayCloseChange row (kind "salary", cashEffect −amount).
         const { salaryPayment, created } = await runInTransaction(async (session) => {
             const existing = await SalaryPayment.findOne({ organizationId, employeeId, month }, null, { session });
+            // Over the agreed salary needs the Bonus tick; the status is computed here.
+            assertNotOverpaid({ monthlySalary: employee.monthlySalary, existingTotal: existing?.amount ?? 0, amount, isBonus });
+            const status = salaryStatus(employee.monthlySalary, round2((existing?.amount ?? 0) + amount));
 
             const now = new Date();
             // Absent = the employee's branch drawer; an invalid account is a 400.
@@ -59,6 +64,7 @@ export const recordSalaryPayment = async (req, res) => {
             // The day close subtracts these from that branch's drawer on that day.
             const entry = {
                 amount, paidAt: now, branchId, createdBy: userId, note: note || null,
+                ...(isBonus ? { kind: "bonus" } : {}),
                 ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
                 ...(closed ? { afterDayClose: true } : {}),
             };
@@ -138,6 +144,39 @@ export const recordSalaryPayment = async (req, res) => {
         }
         if (err instanceof AppError) return sendError(res, err, "recordSalaryPayment");
         console.error("recordSalaryPayment error:", err);
+        return fail(res, 500, "An unexpected error occurred");
+    }
+};
+
+// ── 1b. reverseSalaryPayment ───────────────────────────────────────────────
+// POST /salary/:id/reverse { paymentIndex, reason } — same permission and branch
+// scope as recording. Idempotent by nature: the second attempt is refused (409).
+export const reverseSalaryPayment = async (req, res) => {
+    try {
+        const { error, value } = validateInput(reverseSalaryPaymentSchema, req.body);
+        if (error) return failValidation(res, error);
+        const { organizationId, role, id: userId } = req.user;
+        if (!/^[a-f0-9]{24}$/i.test(String(req.params.id))) return fail(res, 404, "Salary record not found");
+
+        let branchLock = null;
+        if (role !== "admin") {
+            branchLock = req.allowedBranchId?.toString();
+            if (!branchLock) return fail(res, 403, "You can only correct salary payments of your branch");
+        }
+
+        const result = await runInTransaction((session) => reversePayout({
+            organizationId, salaryId: req.params.id, paymentIndex: value.paymentIndex,
+            reason: value.reason, userId, branchLock, session,
+        }));
+        return res.status(200).json({
+            success: true,
+            message: "Salary payment reversed",
+            data: result.doc,
+            reversal: { index: result.reversalIndex, amount: result.amount, afterDayClose: result.afterDayClose },
+        });
+    } catch (err) {
+        if (err instanceof AppError) return sendError(res, err, "reverseSalaryPayment");
+        console.error("reverseSalaryPayment error:", err);
         return fail(res, 500, "An unexpected error occurred");
     }
 };

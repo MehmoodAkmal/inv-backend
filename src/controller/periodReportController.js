@@ -83,7 +83,7 @@ function respond(res, message, q, result) {
  */
 const PROFIT_KEYS = new Set([
     "costOfGoods", "grossProfit", "grossMarginPct", "netProfit", "netMarginPct",
-    "expenses", "salaries", "marginPct", "cost", "bestBranch", "worstBranch",
+    "expenses", "salaries", "stockLost", "stockFound", "marginPct", "cost", "bestBranch", "worstBranch",
     "topByProfit", "bottomByProfit", "owedToSuppliers",
 ]);
 

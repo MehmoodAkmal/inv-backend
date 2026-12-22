@@ -1,5 +1,5 @@
 import express from "express";
-import { recordSalaryPayment, getSalaryPayments } from "../controller/salaryController.js";
+import { recordSalaryPayment, getSalaryPayments, reverseSalaryPayment } from "../controller/salaryController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -15,6 +15,16 @@ salaryRouter.post(
     checkPermission("salary", "record"),
     branchScope,
     recordSalaryPayment
+);
+
+// POST /api/v1/salary/:id/reverse — correct a payout (same permission as recording)
+salaryRouter.post(
+    ["/salary/:id/reverse", "/salary-payments/:id/reverse"],
+    authentication,
+    authorization("admin", "manager", "cashier"),
+    checkPermission("salary", "record"),
+    branchScope,
+    reverseSalaryPayment
 );
 
 // GET /api/v1/salary or /api/v1/salary-payments — staff roles; permission middleware decides access

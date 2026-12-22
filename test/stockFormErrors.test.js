@@ -210,8 +210,8 @@ describe("phase 3: migrated body validation", () => {
         expectMap(wrapped, '"[1].itemId" length must be 24 characters long',
             ["lines.1.countedQuantity", "lines.1.itemId"]);
 
-        const bare = await ctx.api.put(`/stock-counts/${fakeId()}/lines`, [{ itemId: fakeId(), countedQuantity: 1.5 }]);
-        expectMap(bare, '"[0].countedQuantity" must be an integer', ["lines.0.countedQuantity"]);
+        const bare = await ctx.api.put(`/stock-counts/${fakeId()}/lines`, [{ itemId: fakeId(), countedQuantity: 1.2345 }]);
+        expectMap(bare, "Quantity can have at most 3 decimal places", ["lines.0.countedQuantity"]);
 
         const empty = await ctx.api.put(`/stock-counts/${fakeId()}/lines`, { lines: [] });
         expectMap(empty, '"value" must contain at least 1 items', ["lines"]);

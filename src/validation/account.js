@@ -1,10 +1,12 @@
 import joi from "joi";
+import { phoneOnUpdate } from "../utils/phone.js";
 
 export const updateProfileSchema = joi.object({
   firstName: joi.string().min(2).max(50).trim().required(),
   lastName: joi.string().min(2).max(50).trim().required(),
   email: joi.string().email().lowercase().trim().required(),
-  phone: joi.string().max(25).trim().allow("", null).optional(),
+  // Checked against the stored phone in the controller (only when it changed).
+  phone: phoneOnUpdate({ max: 25 }),
 });
 
 export const changePasswordSchema = joi.object({
@@ -39,6 +41,9 @@ export const updateOrganizationSchema = joi.object({
   currencyCode: joi.string().max(10).trim().uppercase().optional(),
   currencySymbol: joi.string().max(10).trim().optional(),
   adjustmentApprovalLimit: joi.number().min(0).optional(),
+  // Percent of the sale subtotal a manager / cashier may discount (0 = none).
+  discountLimitManager: joi.number().min(0).max(100).optional(),
+  discountLimitCashier: joi.number().min(0).max(100).optional(),
 });
 
 export const skipSetupStepSchema = joi.object({

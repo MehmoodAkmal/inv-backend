@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import Stock from "../Schemas/stock.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import StockBatch from "../Schemas/stockBatch.js";
@@ -5,6 +6,8 @@ import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import Supplier from "../Schemas/supplier.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { settleStockQuantity } from "./inventoryCore.js";
+import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { recordPurchase } from "./supplierService.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
@@ -22,7 +25,64 @@ import { stockInDraft } from "./ledger/rules.js";
  * batch and the movement keep the supplierId. Any failure rolls back all of it.
  */
 export async function addStock(input) {
-    return runInTransaction((session) => addStockInSession(input, session));
+    const { organizationId, idempotencyKey } = input;
+    if (!idempotencyKey) {
+        return { ...(await runInTransaction((session) => addStockInSession(input, session))), replayed: false };
+    }
+
+    const hash = requestHash(input);
+    const first = await replayOf(organizationId, idempotencyKey, hash);
+    if (first) return first;
+
+    try {
+        const result = await runInTransaction((session) => addStockInSession({ ...input, requestHash: hash }, session));
+        return { ...result, replayed: false };
+    } catch (err) {
+        // Two identical requests at the same moment: the second loses on the
+        // unique key index. Return the first one's result.
+        if (err?.code === 11000 && err.keyPattern?.clientRequestId) {
+            const existing = await replayOf(organizationId, idempotencyKey, hash);
+            if (existing) return existing;
+        }
+        throw err;
+    }
+}
+
+/** Fingerprint of what the caller asked for (the key itself and the user are not part of it). */
+function requestHash(input) {
+    const pick = {
+        itemId: String(input.itemId), branchId: String(input.branchId),
+        quantity: roundQty(input.quantity),
+        costPrice: input.costPrice ?? null, sellingPrice: input.sellingPrice ?? null,
+        batchNumber: (input.batchNumber || "").trim().toUpperCase(), note: input.note || "",
+        supplierId: input.supplierId ? String(input.supplierId) : null,
+        paidAmount: input.paidAmount ?? null,
+        paidFromAccountId: input.paidFromAccountId ? String(input.paidFromAccountId) : null,
+        opening: !!input.opening,
+    };
+    return crypto.createHash("sha256").update(JSON.stringify(pick)).digest("hex");
+}
+
+/**
+ * The saved result of an earlier request with this key, or null. Same key with
+ * another body: 409 IDEMPOTENCY_KEY_REUSED. Shape is as the first answer, with
+ * the current stock total and supplier balance.
+ */
+async function replayOf(organizationId, idempotencyKey, hash) {
+    const batch = await StockBatch.findOne({ organizationId, clientRequestId: idempotencyKey });
+    if (!batch) return null;
+    if (batch.clientRequestHash && batch.clientRequestHash !== hash) {
+        throw new AppError(409, "This Idempotency-Key was already used for a different stock in", { code: "IDEMPOTENCY_KEY_REUSED" });
+    }
+    const [stock, movement, supplier] = await Promise.all([
+        Stock.findOne({ organizationId, branchId: batch.branchId, itemId: batch.itemId }),
+        StockMovement.findOne({ organizationId, batchId: batch._id, type: "purchase" }),
+        batch.supplierId ? Supplier.findOne({ _id: batch.supplierId, organizationId }).lean() : null,
+    ]);
+    return {
+        stock, batch, movement, replayed: true,
+        ...(supplier ? { supplier: { id: supplier._id, name: supplier.name, currentBalance: supplier.currentBalance } } : {}),
+    };
 }
 
 /**
@@ -31,9 +91,10 @@ export async function addStock(input) {
  */
 export async function addStockInSession(input, session) {
     const {
-        organizationId, userId, itemId, branchId, quantity, costPrice, sellingPrice, batchNumber, note,
-        supplierId = null, paidAmount, paidFromAccountId = null,
+        organizationId, userId, itemId, branchId, costPrice, sellingPrice, batchNumber, note,
+        supplierId = null, paidAmount, paidFromAccountId = null, idempotencyKey, requestHash: hash, opening = false,
     } = input;
+    const quantity = roundQty(input.quantity);
 
     if (paidAmount !== undefined && paidAmount !== null && !supplierId) {
         throw new AppError(400, "paidAmount needs a supplierId");
@@ -45,6 +106,7 @@ export async function addStockInSession(input, session) {
 
     const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session);
     if (!item) throw new AppError(400, "Invalid item");
+    assertQtyForUnit(item.unit, quantity, { itemName: item.name });
 
     const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true }).session(session).lean();
     if (!branch) throw new AppError(400, "Invalid branch");
@@ -55,7 +117,7 @@ export async function addStockInSession(input, session) {
     if (supplierId) {
         supplier = await Supplier.findOne({ _id: supplierId, organizationId, isActive: true }).session(session).lean();
         if (!supplier) throw new AppError(400, "Supplier not found or inactive");
-        const value = round2(quantity * batchCost);
+        const value = lineAmount(quantity, batchCost);
         if ((paidAmount ?? 0) > value) {
             throw new AppError(400, `paidAmount cannot be more than the stock value (${value})`, { code: "BUSINESS_RULE", field: "paidAmount" });
         }
@@ -85,6 +147,7 @@ export async function addStockInSession(input, session) {
         supplierId: supplier?._id ?? null,
         ...(paidFrom ? { paidFromAccountId: paidFrom } : {}),
         createdBy: userId,
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: hash } : {}),
     }], { session });
 
     const stock = await Stock.findOneAndUpdate(
@@ -92,6 +155,8 @@ export async function addStockInSession(input, session) {
         { $inc: { quantity } },
         { returnDocument: "after", upsert: true, session, setDefaultsOnInsert: false }
     );
+    const newQuantity = await settleStockQuantity(stock, session);
+    stock.quantity = newQuantity;
 
     if (costPrice !== undefined || sellingPrice !== undefined) {
         if (costPrice !== undefined) item.costPrice = batchCost;
@@ -106,7 +171,7 @@ export async function addStockInSession(input, session) {
             organizationId,
             supplierId: supplier._id,
             branchId,
-            value: quantity * batchCost,
+            value: lineAmount(quantity, batchCost),
             paidAmount: paidAmount ?? 0,
             refType: "StockBatch",
             refId: batch._id,
@@ -121,13 +186,14 @@ export async function addStockInSession(input, session) {
         organizationId, branchId, itemId,
         type: "purchase",
         quantity,
-        previousQuantity: stock.quantity - quantity,
+        previousQuantity: roundQty(newQuantity - quantity),
         newQuantity: stock.quantity,
         refId: batch._id,
         batchId: batch._id,
         costPrice: batchCost,
         note: note || null,
         supplierId: supplier?._id ?? null,
+        ...(opening ? { kind: "opening" } : {}),
         createdBy: userId,
     }], { session });
 
@@ -135,7 +201,7 @@ export async function addStockInSession(input, session) {
     // what the supplier ledger got (paidAmount, 0 when none).
     await post(session, organizationId, async () => stockInDraft({
         batch, supplier, userId,
-        paid: supplier ? Math.min(round2(paidAmount ?? 0), round2(quantity * batchCost)) : 0,
+        paid: supplier ? Math.min(round2(paidAmount ?? 0), lineAmount(quantity, batchCost)) : 0,
         money: {
             moneyAccountId: paidFrom,
             branchId: await moneyBranchOf({ organizationId, branchId, accountId: paidFrom, session }),

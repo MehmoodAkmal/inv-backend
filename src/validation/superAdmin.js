@@ -1,4 +1,5 @@
 import joi from "joi";
+import { phone } from "../utils/phone.js";
 import {
   DEFAULT_GRACE_DAYS, MAX_GRACE_DAYS, MIN_GRACE_DAYS, SUBSCRIPTION_TYPES,
 } from "../utils/subscription.js";
@@ -13,7 +14,7 @@ export const createClientSchema = joi.object({
   ownerFirstName: joi.string().min(2).max(50).trim().required(),
   ownerLastName: joi.string().min(2).max(50).trim().required(),
   ownerEmail: joi.string().email().lowercase().trim().required(),
-  ownerPhone: joi.string().max(25).trim().allow("", null).optional(),
+  ownerPhone: phone({ max: 25 }),
   currency: joi
     .object({
       code: joi.string().max(10).trim().uppercase().default("PKR"),

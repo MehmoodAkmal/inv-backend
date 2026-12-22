@@ -6,6 +6,7 @@ import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { splitLots } from "./transferLots.js";
+import { assertQtyForUnit, roundQty, QTY_EPS } from "../utils/quantity.js";
 import { post } from "./ledger/postingService.js";
 import { transferSendDraft, transferReceiveDraft, transferCancelDraft } from "./ledger/rules.js";
 
@@ -85,6 +86,11 @@ async function sendInSession(input, session) {
     const missing = itemIds.find((id) => !itemMap.has(id));
     if (missing) throw new AppError(400, `Item not found or inactive: ${missing}`);
 
+    items.forEach((l, i) => {
+        const it = itemMap.get(l.itemId.toString());
+        assertQtyForUnit(it.unit, l.quantity, { field: `items.${i}.quantity`, itemName: it.name });
+    });
+
     const transferId = new mongoose.Types.ObjectId();
     const transferNumber = makeTransferNumber();
     const lines = [];
@@ -92,7 +98,7 @@ async function sendInSession(input, session) {
 
     for (const line of items) {
         const item = itemMap.get(line.itemId.toString());
-        const qty = line.quantity;
+        const qty = roundQty(line.quantity);
 
         const taken = await removeStockFIFO({
             organizationId, branchId: fromBranch._id, item, qty, userId, session,
@@ -129,7 +135,7 @@ async function sendInSession(input, session) {
         toBranchId: toBranch._id,
         status: "sent",
         items: lines,
-        totalQuantity: lines.reduce((s, l) => s + l.quantity, 0),
+        totalQuantity: roundQty(lines.reduce((s, l) => s + l.quantity, 0)),
         totalValue: round2(lines.reduce((s, l) => s + l.costValue, 0)),
         note: note || null,
         sentBy: userId,
@@ -170,6 +176,10 @@ async function receiveInSession(input, session) {
     const fromBranch = await Branch.findOne({ _id: transfer.fromBranchId, organizationId })
         .select("name").session(session).lean();
 
+    const itemDocs = await Item.find({ _id: { $in: transfer.items.map((l) => l.itemId) }, organizationId })
+        .session(session).lean();
+    const itemMap = new Map(itemDocs.map((i) => [i._id.toString(), i]));
+
     // Received quantity per item (default: everything that was sent).
     const lineByItem = new Map(transfer.items.map((l) => [l.itemId.toString(), l]));
     const receivedByItem = new Map();
@@ -177,18 +187,18 @@ async function receiveInSession(input, session) {
         const key = r.itemId.toString();
         const line = lineByItem.get(key);
         if (!line) throw new AppError(400, `Item ${key} is not part of this transfer`);
-        if (r.receivedQuantity > line.quantity) {
+        const it = itemMap.get(key);
+        if (it) {
+            assertQtyForUnit(it.unit, r.receivedQuantity, { field: `items.${index}.receivedQuantity`, itemName: it.name });
+        }
+        if (roundQty(r.receivedQuantity) > line.quantity + QTY_EPS) {
             // Field path is the line's index in the request body's `items`.
             throw new AppError(400, `Received quantity for "${line.itemName}" cannot be more than sent (${line.quantity})`, {
                 code: "BUSINESS_RULE", field: `items.${index}.receivedQuantity`,
             });
         }
-        receivedByItem.set(key, r.receivedQuantity);
+        receivedByItem.set(key, roundQty(r.receivedQuantity));
     }
-
-    const itemDocs = await Item.find({ _id: { $in: [...lineByItem.keys()] }, organizationId })
-        .session(session).lean();
-    const itemMap = new Map(itemDocs.map((i) => [i._id.toString(), i]));
 
     const movements = [];
     const lineUpdates = [];
@@ -201,7 +211,7 @@ async function receiveInSession(input, session) {
         const receivedQty = receivedByItem.has(key) ? receivedByItem.get(key) : line.quantity;
         const fallbackCost = line.quantity > 0 ? line.costValue / line.quantity : (itemMap.get(key)?.costPrice ?? 0);
         const { received, shortfallValue } = splitLots(line.batchAllocations ?? [], receivedQty, fallbackCost);
-        const shortfall = line.quantity - receivedQty;
+        const shortfall = roundQty(line.quantity - receivedQty);
 
         if (receivedQty > 0) {
             const added = await addStockLots({
@@ -233,8 +243,8 @@ async function receiveInSession(input, session) {
         }
 
         lineUpdates.push({ receivedQty, shortfall, shortfallValue });
-        totalReceived += receivedQty;
-        totalShortfall += shortfall;
+        totalReceived = roundQty(totalReceived + receivedQty);
+        totalShortfall = roundQty(totalShortfall + shortfall);
         totalShortfallValue += shortfallValue;
     }
 

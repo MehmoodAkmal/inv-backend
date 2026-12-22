@@ -1,4 +1,5 @@
 import joi from "joi";
+import { qty } from "../utils/quantity.js";
 
 const UNITS = ["kg", "bag", "piece", "litre", "box"];
 
@@ -15,7 +16,7 @@ export const createItemSchema = joi.object({
     // (same rules as POST /stock/add: any positive quantity).
     openingStock: joi.array().max(50).items(joi.object({
         branchId: joi.string().hex().length(24).required(),
-        quantity: joi.number().positive().required(),
+        quantity: qty().required(),
     })).unique("branchId").optional().messages({
         "array.unique": "Each branch can be listed only once in opening stock",
         "array.max": "Opening stock can have at most 50 branches",

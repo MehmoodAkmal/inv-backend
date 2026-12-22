@@ -14,6 +14,7 @@ import {
     r2, pct, growthPct, scope, emptyTotals, summaryFrom, profitLossFrom,
     loadPeriodTotals, moneyOwedByBranch, seriesList, isZeroTotals,
 } from "./reportCore.js";
+import { roundQty } from "../utils/quantity.js";
 import { localDateString, daysBetween, businessTimeZone } from "../utils/period.js";
 import { owedToSuppliers, supplierDues as supplierDuesData } from "./supplierService.js";
 
@@ -180,6 +181,7 @@ export const SLOW_MOVER_DAYS = 60;
 
 const emptyMovements = () => ({
     purchased: { units: 0, value: 0 },
+    openingStock: { units: 0, value: 0 },
     sold: { units: 0 },
     transferredIn: { units: 0 },
     transferredOut: { units: 0 },
@@ -204,12 +206,15 @@ async function stockMovements(orgId, branchId, range) {
             }},
             { $addFields: {
                 kind: { $cond: [
+                    { $and: [ { $eq: ["$type", "purchase"] }, { $eq: ["$kind", "opening"] } ] },
+                    "opening",
+                { $cond: [
                     { $and: [
                         { $eq: ["$type", "transfer_in"] },
                         { $eq: [{ $arrayElemAt: ["$transfer.fromBranchId", 0] }, "$branchId"] },
                     ] },
                     "transfer_cancelled", "$type",
-                ] },
+                ] } ] },
             }},
             { $group: {
                 _id: { b: "$branchId", k: "$kind" },
@@ -237,23 +242,23 @@ async function stockMovements(orgId, branchId, range) {
         return byBranch.get(k);
     };
     const KIND = {
-        purchase: "purchased", sale: "sold", transfer_in: "transferredIn", transfer_out: "transferredOut",
+        purchase: "purchased", opening: "openingStock", sale: "sold", transfer_in: "transferredIn", transfer_out: "transferredOut",
         transfer_cancelled: "transferCancelledBack", sale_return: "returnedByCustomers",
     };
     for (const m of moves) {
         const field = KIND[m._id.k];
         if (!field) continue;
         for (const target of [get(m._id.b), total]) {
-            target[field].units += m.units;
-            if (field === "purchased") target[field].value = r2(target[field].value + m.value);
+            target[field].units = roundQty(target[field].units + m.units);
+            if (field === "purchased" || field === "openingStock") target[field].value = r2(target[field].value + m.value);
         }
     }
     for (const a of adjustments) {
         for (const target of [get(a._id.b), total]) {
             const adj = target.adjusted;
-            adj.added += a.added;
-            adj.removed += a.removed;
-            adj.net = adj.added - adj.removed;
+            adj.added = roundQty(adj.added + a.added);
+            adj.removed = roundQty(adj.removed + a.removed);
+            adj.net = roundQty(adj.added - adj.removed);
             adj.valueAdded = r2(adj.valueAdded + a.valueAdded);
             adj.valueRemoved = r2(adj.valueRemoved + a.valueRemoved);
             let row = adj.byReason.find((x) => x.reason === a._id.r);
@@ -261,8 +266,8 @@ async function stockMovements(orgId, branchId, range) {
                 row = { reason: a._id.r, added: 0, removed: 0, valueAdded: 0, valueRemoved: 0 };
                 adj.byReason.push(row);
             }
-            row.added += a.added;
-            row.removed += a.removed;
+            row.added = roundQty(row.added + a.added);
+            row.removed = roundQty(row.removed + a.removed);
             row.valueAdded = r2(row.valueAdded + a.valueAdded);
             row.valueRemoved = r2(row.valueRemoved + a.valueRemoved);
         }
@@ -323,7 +328,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
         if (!item) continue;
         const key = `${s.branchId}:${s.itemId}`;
         const lot = lotMap.get(key);
-        const lotUnits = lot?.units ?? 0;
+        const lotUnits = roundQty(lot?.units ?? 0);
         const lotValue = lot?.value ?? 0;
         // Lots cover the stock; any stock without lots (added before lots
         // existed) is valued at the item's cost price.
@@ -334,7 +339,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
 
         const row = branchRow(s.branchId);
         row.stockValue += value;
-        row.units += s.quantity;
+        row.units = roundQty(row.units + s.quantity);
         if (s.quantity > 0) row.itemsInStock += 1;
         if (!item.isActive) continue;
 
@@ -457,17 +462,17 @@ async function productSalesData(orgId, branchId, period, categoryItemIds) {
     for (const s of sold) {
         rows.set(String(s._id), {
             itemId: s._id, itemName: s.itemName,
-            units: s.units, sales: s.gross - s.discountShare, cost: s.cost,
+            units: roundQty(s.units), sales: s.gross - s.discountShare, cost: s.cost,
             returnedUnits: 0, returnsAmount: 0,
         });
     }
     for (const r of returned) {
         const k = String(r._id);
         const row = rows.get(k) ?? { itemId: r._id, itemName: r.itemName, units: 0, sales: 0, cost: 0, returnedUnits: 0, returnsAmount: 0 };
-        row.units -= r.units;
+        row.units = roundQty(row.units - r.units);
         row.sales -= r.refund;
         row.cost -= r.cost;
-        row.returnedUnits += r.units;
+        row.returnedUnits = roundQty(row.returnedUnits + r.units);
         row.returnsAmount += r.refund;
         rows.set(k, row);
     }

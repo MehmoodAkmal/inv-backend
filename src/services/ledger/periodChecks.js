@@ -328,7 +328,10 @@ function reportFigures(t) {
     const cogs = p100(t.cogsBeforeReturns) - p100(t.returnsCost);
     const expenses = p100(t.expenses);
     const salaries = p100(t.salaries);
-    return { netSales, cogs, expenses, salaries, net: netSales - cogs - expenses - salaries };
+    // Stock lost less stock found (adjustments, transfer shortage, written-off returns); a closed
+    // month's snapshot has none, so it reads 0 there and the frozenMonths part absorbs the gap.
+    const stockNet = p100(t.stockLost) - p100(t.stockFound);
+    return { netSales, cogs, expenses, salaries, stockNet, net: netSales - cogs - expenses - salaries - stockNet };
 }
 
 async function plOld(ctx) {
@@ -353,7 +356,7 @@ async function plOld(ctx) {
     // Net profit L - R = (L - V) + (V - R); every part is its effect on the profit (Books minus Reports).
     const bridge = [
         { code: "salaryBasis", amount: -(L.salaries - V.salaries) },
-        { code: "stockDifferences", amount: -L.stockDiff },
+        { code: "stockDifferences", amount: -(L.stockDiff - V.stockNet) },
         { code: "cashShortOver", amount: -L.cashShort },
         { code: "cogsRounding", amount: -(L.cogs - V.cogs) },
         { code: "frozenMonths", amount: V.net - R.net },
