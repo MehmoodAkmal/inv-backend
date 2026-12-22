@@ -259,6 +259,16 @@ describe("Start: guards", () => {
         assert.equal((await checkLedger({ organizationId: ctx.org._id })).ok, true);
     });
 
+    test("preflight: the turned-off money accounts warning names them with their branch", async () => {
+        const { ctx } = await workedExample();
+        const old = must(await ctx.api.post("/money-accounts", { name: "Old bank", moneyKind: "bank", branchId: null }));
+        must(await ctx.api.delete(`/money-accounts/${old._id}`, {}), 200);
+        const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);
+        const w = p.preflight.warnings.find((x) => x.code === "INACTIVE_MONEY_ACCOUNTS");
+        assert.equal(w.count, 1);
+        assert.deepEqual(w.accounts, [{ name: "Old bank", branchName: null }]);
+    });
+
     test("amounts: negative, unknown, inactive, duplicate and non-money accounts are refused and nothing starts", async () => {
         const { ctx, hbl } = await workedExample();
         const p = must(await ctx.api.get("/ledger/opening-proposal"), 200);

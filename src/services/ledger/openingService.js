@@ -182,7 +182,11 @@ async function typedAccounts(organizationId, session) {
         branchName: a.branchId ? (names.get(String(a.branchId))?.name ?? null) : null,
         last4: a.last4 ?? null,
     }));
-    return { rows, inactive: accounts.length - rows.length, branches };
+    const inactiveAccounts = accounts.filter((a) => a.isActive === false).slice(0, 10).map((a) => ({
+        name: a.name,
+        branchName: a.branchId ? (names.get(String(a.branchId))?.name ?? null) : null,
+    }));
+    return { rows, inactive: accounts.length - rows.length, inactiveAccounts, branches };
 }
 
 /** Make sure the chart, every active branch's drawer and Cash with owner exist (idempotent; cheap when they do). */
@@ -226,7 +230,7 @@ export async function buildProposal(organizationId) {
     }
     await ensureChartIfNeeded(organizationId);
     const bal = await readBalances(organizationId);
-    const { rows: accounts, inactive, branches } = await typedAccounts(organizationId, null);
+    const { rows: accounts, inactive, inactiveAccounts, branches } = await typedAccounts(organizationId, null);
     const branchName = new Map(branches.map((b) => [String(b._id), b.name]));
     const nameOf = (k) => (k === "head" ? "Head office" : (branchName.get(k) ?? "Unknown branch"));
 
@@ -318,7 +322,7 @@ export async function buildProposal(organizationId) {
             customers: bal.facts.negativeCustomers, suppliers: bal.facts.negativeSuppliers,
         });
     }
-    if (inactive) warnings.push({ code: "INACTIVE_MONEY_ACCOUNTS", message: "Turned-off money accounts get no opening amount.", count: inactive });
+    if (inactive) warnings.push({ code: "INACTIVE_MONEY_ACCOUNTS", message: "Turned-off money accounts get no opening amount.", count: inactive, accounts: inactiveAccounts });
 
     return {
         started: status.started,

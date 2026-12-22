@@ -162,6 +162,7 @@ export const getSales = async (req, res) => {
             Sale.find(filter)
                 .populate("customerId", "name phone")
                 .populate("createdBy",  "firstName lastName")
+                .populate("moneyAccountId", "name moneyKind last4")
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
@@ -197,6 +198,7 @@ export const getSaleById = async (req, res) => {
         const sale = await Sale.findOne(filter)
             .populate("customerId", "name phone address")
             .populate("createdBy",  "firstName lastName")
+            .populate("moneyAccountId", "name moneyKind last4")
             .lean();
 
         if (!sale) return fail(res, 404, "Sale not found");

@@ -380,3 +380,26 @@ describe("what the cashier still needs keeps working", () => {
         assert.equal("grossProfit" in res.body.data, false);
     });
 });
+
+describe("sale list and detail show the money account name", () => {
+    test("a JazzCash sale returns the account name, and a cashier still gets no cost", async () => {
+        const ctx = await seedOrg();
+        const jazz = await ctx.api.post("/money-accounts", { name: "JazzCash Shop", moneyKind: "jazzcash", branchId: ctx.branch._id.toString(), last4: "4321" });
+        assert.equal(jazz.status, 201, jazz.body.message);
+        const item = await createItem(ctx, { costPrice: 5, sellingPrice: 10 });
+        await stockIn(ctx, item._id, 10, 5);
+        const sale = await ctx.api.post("/sales", { ...cashSale(ctx, item._id, 1, 10), moneyAccountId: jazz.body.data._id });
+        assert.equal(sale.status, 201, sale.body.message);
+        const cashier = await staffUser(ctx, "cashier", ctx.branch._id);
+        for (const api of [ctx.api, cashier.api]) {
+            const list = await api.get("/sales");
+            assert.equal(list.status, 200, list.body.message);
+            assert.equal(list.body.data[0].moneyAccountId.name, "JazzCash Shop");
+            const one = await api.get(`/sales/${sale.body.data._id}`);
+            assert.equal(one.status, 200, one.body.message);
+            assert.equal(one.body.data.moneyAccountId.name, "JazzCash Shop");
+            assert.equal(one.body.data.moneyAccountId.last4, "4321");
+        }
+        noCost((await cashier.api.get("/sales")).body);
+    });
+});
