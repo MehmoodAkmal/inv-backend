@@ -13,6 +13,7 @@ import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { returnDraft } from "./ledger/rules.js";
+import { assertFeature } from "../utils/features.js";
 
 /**
  * Customer returns against a sale. One transaction per return:
@@ -41,6 +42,7 @@ export async function createReturn(input) {
         const existing = await SaleReturn.findOne({ organizationId, clientRequestId: idempotencyKey });
         if (existing) return { saleReturn: existing, replayed: true };
     }
+    if (input.refundAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "refundAccountId");
 
     try {
         const saleReturn = await runInTransaction((session) => createReturnInSession(input, session));

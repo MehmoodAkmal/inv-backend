@@ -202,6 +202,7 @@ export const paySupplier = async (req, res) => {
             note: value.note,
             allowAdvance: value.allowAdvance,
             moneyAccountId: value.moneyAccountId || null,
+            disabledFeatures: req.disabledFeatures,
             idempotencyKey: getIdempotencyKey(req),
         });
         return res.status(replayed ? 200 : 201).json({

@@ -3,6 +3,7 @@ import SalaryPayment from "../Schemas/salaryPayment.js";
 import { recordSalaryPaymentSchema, getSalaryPaymentsSchema, reverseSalaryPaymentSchema } from "../validation/salary.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { assertFeature } from "../utils/features.js";
 import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
 import { closedToday, logNowChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
@@ -21,6 +22,8 @@ export const recordSalaryPayment = async (req, res) => {
         const { organizationId, role, id: userId } = req.user;
         // `status` from an old client is ignored: the server computes it.
         const { employeeId, month, amount, note, moneyAccountId, isBonus } = value;
+
+        if (moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
 
         // Verify employee belongs to this org
         const employee = await Employee.findOne({ _id: employeeId, organizationId, isActive: true });

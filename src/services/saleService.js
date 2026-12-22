@@ -16,6 +16,7 @@ import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
+import { assertFeature } from "../utils/features.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
 export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
@@ -44,6 +45,10 @@ export async function createSale(input) {
         if (existing) return { sale: existing, replayed: true };
     }
 
+    // Feature gates: after the replay lookup, and never for an offline sale
+    // (it already happened at the counter, so it is recorded).
+    if (!offline) assertSaleFeatures(input);
+
     // Checked after the replay lookup: a retry of an old offline sale must
     // still return the original even when its soldAt is now out of range.
     const timing = offline ? await offlineTiming(organizationId, soldAt) : null;
@@ -60,6 +65,13 @@ export async function createSale(input) {
         }
         throw err;
     }
+}
+
+function assertSaleFeatures({ disabledFeatures, discount, paymentType, customerId, moneyAccountId }) {
+    if (discount > 0) assertFeature(disabledFeatures, "discounts", "discount");
+    if (paymentType === "credit") assertFeature(disabledFeatures, "udhaar", "paymentType");
+    if (customerId) assertFeature(disabledFeatures, "udhaar", "customerId");
+    if (moneyAccountId) assertFeature(disabledFeatures, "moneyAccounts", "moneyAccountId");
 }
 
 /**

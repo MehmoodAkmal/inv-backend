@@ -3,10 +3,21 @@ import { phone } from "../utils/phone.js";
 import {
   DEFAULT_GRACE_DAYS, MAX_GRACE_DAYS, MIN_GRACE_DAYS, SUBSCRIPTION_TYPES,
 } from "../utils/subscription.js";
+import { FEATURE_KEYS } from "../utils/features.js";
 
 export const RENEW_MONTHS = Object.freeze([1, 3, 6, 12]);
 
 const graceDays = joi.number().integer().min(MIN_GRACE_DAYS).max(MAX_GRACE_DAYS);
+
+// null = every feature. Checked as a whole so the error sits on "features".
+const features = joi.array().items(joi.string()).allow(null)
+  .custom((value, helpers) => {
+    const unknown = value.filter((key) => !FEATURE_KEYS.includes(key));
+    return unknown.length ? helpers.message({ custom: `Unknown feature: ${unknown.join(", ")}` }) : value;
+  });
+
+// PUT /admin/organizations/:id/features
+export const updateFeaturesSchema = joi.object({ features: features.required() });
 
 // POST /admin/organizations — the super admin sets up a new client
 export const createClientSchema = joi.object({
@@ -23,6 +34,7 @@ export const createClientSchema = joi.object({
     .default({ code: "PKR", symbol: "Rs." }),
   subscriptionPlan: joi.string().valid("free", "basic", "pro").default("basic"),
   maxBranches: joi.number().integer().min(1).required(),
+  features: features.optional(),
   // LEGACY, not used for access: still accepted from older clients, ignored
   subscriptionStatus: joi.any().strip(),
   subscriptionType: joi.string().valid(...SUBSCRIPTION_TYPES).required(),

@@ -12,6 +12,7 @@ import { recordPurchase } from "./supplierService.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { stockInDraft } from "./ledger/rules.js";
+import { assertFeature } from "../utils/features.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -27,12 +28,14 @@ import { stockInDraft } from "./ledger/rules.js";
 export async function addStock(input) {
     const { organizationId, idempotencyKey } = input;
     if (!idempotencyKey) {
+        assertStockInFeatures(input);
         return { ...(await runInTransaction((session) => addStockInSession(input, session))), replayed: false };
     }
 
     const hash = requestHash(input);
     const first = await replayOf(organizationId, idempotencyKey, hash);
     if (first) return first;
+    assertStockInFeatures(input);
 
     try {
         const result = await runInTransaction((session) => addStockInSession({ ...input, requestHash: hash }, session));
@@ -46,6 +49,13 @@ export async function addStock(input) {
         }
         throw err;
     }
+}
+
+/** Body fields of a feature the client does not have. Run after the replay lookup. */
+function assertStockInFeatures({ disabledFeatures, supplierId, paidAmount, paidFromAccountId }) {
+    if (supplierId) assertFeature(disabledFeatures, "suppliers", "supplierId");
+    if (paidAmount !== undefined && paidAmount !== null) assertFeature(disabledFeatures, "suppliers", "paidAmount");
+    if (paidFromAccountId) assertFeature(disabledFeatures, "moneyAccounts", "paidFromAccountId");
 }
 
 /** Fingerprint of what the caller asked for (the key itself and the user are not part of it). */

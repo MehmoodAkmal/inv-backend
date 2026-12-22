@@ -1,6 +1,7 @@
 import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Employee from "../Schemas/employee.js";
+import Permission from "../Schemas/permission.js";
 import { createStaffSchema, updateStaffSchema } from "../validation/auth.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
@@ -112,15 +113,22 @@ export const getStaff = async (req, res) => {
             filter.branchId = req.query.branchId;
         }
 
-        const staff = await User.find(filter)
-            .select(SAFE_FIELDS)
-            .populate("branchId", "name")
-            .sort({ createdAt: -1 });
+        const [staff, overrides] = await Promise.all([
+            User.find(filter)
+                .select(SAFE_FIELDS)
+                .populate("branchId", "name")
+                .sort({ createdAt: -1 }),
+            Permission.find({ organizationId, userId: { $ne: null } }).select("userId role").lean(),
+        ]);
+
+        // An override is keyed by (org, role, user), so one left under another
+        // role is ignored by permission resolution and is not "custom" here.
+        const custom = new Set(overrides.map((o) => `${o.role}:${o.userId}`));
 
         return res.status(200).json({
             success: true,
             message: "Staff fetched successfully",
-            data: staff,
+            data: staff.map((s) => ({ ...s.toJSON(), hasCustomPermissions: custom.has(`${s.role}:${s._id}`) })),
         });
     } catch (error) {
         console.error("getStaff error:", error);

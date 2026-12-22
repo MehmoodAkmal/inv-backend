@@ -8,6 +8,7 @@ import { post } from "./ledger/postingService.js";
 import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
+import { assertFeature } from "../utils/features.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -179,6 +180,7 @@ export async function paySupplier(input) {
         const existing = await replay();
         if (existing) return existing;
     }
+    if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
 
     try {
         const result = await runInTransaction((session) => paySupplierInSession(input, session));

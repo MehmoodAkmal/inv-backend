@@ -4,6 +4,7 @@ import Customer from "../Schemas/customer.js";
 import Stock from "../Schemas/stock.js";
 import Organization from "../Schemas/organization.js";
 import { round2 } from "../utils/transaction.js";
+import { disabledFeatures } from "../utils/features.js";
 
 /**
  * Everything the Counter needs to sell offline in one branch.
@@ -23,15 +24,25 @@ export async function buildCatalog({ organizationId, branchId, since = null }) {
     const serverTime = new Date();
     const changed = since ? { updatedAt: { $gte: since } } : {};
 
-    const [org, categories, stockRows, changedStockItemIds, customers] = await Promise.all([
-        Organization.findById(organizationId).select("currency").lean(),
+    // Read fresh (not the cached features): the delta below depends on it.
+    const org = await Organization.findById(organizationId)
+        .select("currency enabledFeatures updatedAt").lean();
+    // Without udhaar the Counter gets no customers. If the organization changed
+    // since the last sync (the feature may just have been turned back on), send
+    // every customer, not only the changed ones.
+    const noCustomers = disabledFeatures(org).includes("udhaar");
+    const customerChanged = since && org?.updatedAt >= since ? {} : changed;
+
+    const [categories, stockRows, changedStockItemIds, customers] = await Promise.all([
         Category.find({ organizationId, isActive: true }).select("name").sort({ name: 1 }).lean(),
         Stock.find({ organizationId, branchId }).select("itemId quantity").lean(),
         since
             ? Stock.find({ organizationId, branchId, ...changed }).distinct("itemId")
             : Promise.resolve(null),
-        Customer.find({ organizationId, isActive: true, ...changed })
-            .select("name phone currentBalance").sort({ name: 1 }).lean(),
+        noCustomers
+            ? Promise.resolve([])
+            : Customer.find({ organizationId, isActive: true, ...customerChanged })
+                .select("name phone currentBalance").sort({ name: 1 }).lean(),
     ]);
 
     const itemFilter = { organizationId, isActive: true };

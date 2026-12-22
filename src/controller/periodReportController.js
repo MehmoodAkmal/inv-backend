@@ -3,6 +3,7 @@ import Branch from "../Schemas/branch.js";
 import Category from "../Schemas/category.js";
 import { AppError, sendError } from "../utils/transaction.js";
 import { objectId } from "../utils/controllerHelpers.js";
+import { trimReport } from "../utils/features.js";
 import {
     PERIOD_TYPES, PeriodError, resolvePeriod, previousPeriod, sameLastYear, periodJSON, todayLocal,
 } from "../utils/period.js";
@@ -59,7 +60,9 @@ async function readQuery(req) {
     return { orgId, branchId, period, compareTo, value };
 }
 
+/** Every period report goes out through here, so hidden features' numbers never do. */
 function respond(res, message, q, result) {
+    const disabled = res.req.disabledFeatures;
     return res.status(200).json({
         success: true,
         message,
@@ -71,8 +74,8 @@ function respond(res, message, q, result) {
             closedMonths: result.closedMonths,
             compareSource: result.compareSource,
         } : {}),
-        data: result.data,
-        compare: result.compare ?? null,
+        data: trimReport(result.data, disabled),
+        compare: trimReport(result.compare ?? null, disabled),
     });
 }
 
@@ -126,6 +129,10 @@ export const getBranchPerformance = handle("getBranchPerformance", async (req, r
     const q = await readQuery(req);
     q.branchId = null; // always every branch
     const result = await reports.branchPerformance(q);
+    // Rows come ranked by profit; without profit reports rank them by sales
+    if (req.disabledFeatures?.includes("profitReports")) {
+        for (const side of [result.data, result.compare]) side?.branches.sort((a, b) => b.netSales - a.netSales);
+    }
     return respond(res, "Branch performance generated", q, result);
 });
 

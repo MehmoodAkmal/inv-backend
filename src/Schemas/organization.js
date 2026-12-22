@@ -89,6 +89,12 @@ const organizationSchema = new mongoose.Schema({
     // owner has no limit.
     discountLimitManager: { type: Number, min: 0, max: 100 },
     discountLimitCashier: { type: Number, min: 0, max: 100 },
+    // Features the client may use (plans/staff-access-and-features.md).
+    // ABSENT means everything; [] means core only. default: undefined on
+    // purpose: toggleOrganizationStatus does findById + save, and an array
+    // default would write [] into old orgs and hide every feature. No enum, so
+    // removing a key later never breaks a save (Joi validates the keys).
+    enabledFeatures: { type: [String], default: undefined },
     setupSkippedSteps: {
         type: [{ type: String, enum: ["team", "firstSale"] }],
         default: [],

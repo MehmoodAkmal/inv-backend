@@ -56,6 +56,7 @@ export const recordPayment = async (req, res) => {
             referenceSaleId: value.referenceSaleId || null,
             note:            value.note,
             moneyAccountId:  value.moneyAccountId || null,
+            disabledFeatures: req.disabledFeatures,
             idempotencyKey:  getIdempotencyKey(req),
         });
 

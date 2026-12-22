@@ -3,6 +3,7 @@ import Expense, { EXPENSE_CATEGORIES } from "../Schemas/expense.js";
 import { createExpenseSchema, updateExpenseSchema, deleteExpenseSchema } from "../validation/expense.js";
 import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { assertFeature } from "../utils/features.js";
 import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
 import { todayLocal } from "../utils/period.js";
 import { checkDayLock, dayOf, logLateChange } from "../services/dayLockService.js";
@@ -77,6 +78,8 @@ export const createExpense = async (req, res) => {
             if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
             branchId = req.allowedBranchId.toString();
         }
+
+        if (value.moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
 
         const reason = value.closedDayReason ?? null;
         const day = dayOf(value.date);
@@ -225,6 +228,10 @@ export const updateExpense = async (req, res) => {
             // Money account: undefined = unchanged; null/"" = the drawer.
             const oldAccountId = expense.moneyAccountId ?? null;
             let newAccountId = oldAccountId;
+            // Sending the stored account again, or moving to the drawer, is fine.
+            if (newAccount && String(newAccount) !== String(oldAccountId ?? "")) {
+                assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
+            }
             if (newAccount !== undefined) {
                 ({ moneyAccountId: newAccountId } = await resolveMoneyAccount({
                     organizationId, branchId: expense.branchId, accountId: newAccount || null, session,

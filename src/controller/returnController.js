@@ -43,6 +43,7 @@ export const createSaleReturn = async (req, res) => {
             restock: value.restock,
             reasonCode: value.reasonCode,
             refundAccountId: value.refundAccountId || null,
+            disabledFeatures: req.disabledFeatures,
             idempotencyKey: getIdempotencyKey(req),
             allowedBranchId: ownBranch(req),
         });

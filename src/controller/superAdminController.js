@@ -3,7 +3,8 @@ import Organization from "../Schemas/organization.js";
 import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Sale from "../Schemas/sale.js";
-import { createClientSchema, updatePlanSchema, renewSchema } from "../validation/superAdmin.js";
+import { createClientSchema, updatePlanSchema, renewSchema, updateFeaturesSchema } from "../validation/superAdmin.js";
+import { enabledFeaturesOf, featuresToStore } from "../utils/features.js";
 import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
@@ -304,6 +305,7 @@ export const getOrganizationDetail = async (req, res) => {
                 isActive:           org.isActive,
                 subscriptionPlan:   org.subscriptionPlan,
                 maxBranches:        org.maxBranches,
+                enabledFeatures:    enabledFeaturesOf(org),
                 ...subscriptionFields(org),
                 renewals: renewals.map((r) => ({
                     at:     r.at,
@@ -548,6 +550,38 @@ export const renewOrganization = async (req, res) => {
     }
 };
 
+// ── 5c. updateOrganizationFeatures ─────────────────────────────────────────
+// PUT /admin/organizations/:id/features { features: string[] | null }
+// null (or every key) removes the field: everything, future features included.
+// Data of a hidden feature is kept. The write hook clears the org cache.
+export const updateOrganizationFeatures = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.isValidObjectId(id)) {
+            return fail(res, 400, "Invalid organization ID");
+        }
+
+        const { error, value } = validateInput(updateFeaturesSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+
+        const features = featuresToStore(value.features);
+        const org = await Organization.findByIdAndUpdate(
+            id,
+            features ? { $set: { enabledFeatures: features } } : { $unset: { enabledFeatures: 1 } },
+            { returnDocument: "after", projection: { name: 1, enabledFeatures: 1 } }
+        ).lean();
+        if (!org) return fail(res, 404, "Organization not found");
+
+        return res.status(200).json({
+            success: true,
+            message: "Features updated",
+            data: { _id: org._id, name: org.name, enabledFeatures: enabledFeaturesOf(org) },
+        });
+    } catch (err) {
+        return sendError(res, err, "updateOrganizationFeatures");
+    }
+};
+
 // ── 6. getSignupTrend ──────────────────────────────────────────────────────
 // GET /admin/signup-trend — superAdmin only
 export const getSignupTrend = async (req, res) => {
@@ -755,6 +789,7 @@ export const createClient = async (req, res) => {
         const problem = checkSubscriptionDates({ type, startDay, paidDay, today, isCreate: true });
         if (problem) throw dateRuleError(problem);
 
+        const features = featuresToStore(value.features); // null = all
         const temporaryPassword = generateTemporaryPassword();
 
         // One transaction: if the owner can't be created (the email is taken),
@@ -771,6 +806,7 @@ export const createClient = async (req, res) => {
                 subscriptionStart:  localMidnight(startDay),
                 paidUntil:          paidDay ? endOfKarachiDay(paidDay) : null,
                 graceDays:          value.graceDays,
+                ...(features ? { enabledFeatures: features } : {}),
             }], { session });
 
             const [owner] = await User.create([{
@@ -799,6 +835,7 @@ export const createClient = async (req, res) => {
                     isActive:           org.isActive,
                     subscriptionPlan:   org.subscriptionPlan,
                     maxBranches:        org.maxBranches,
+                    enabledFeatures:    enabledFeaturesOf(org.toObject()),
                     ...subscriptionFields(org.toObject()),
                     currency:           org.currency,
                     createdAt:          org.createdAt,

@@ -8,6 +8,7 @@ import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { customerPaymentDraft } from "./ledger/rules.js";
+import { assertFeature } from "../utils/features.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
@@ -35,6 +36,7 @@ export async function recordPayment(input) {
         const existing = await replay();
         if (existing) return existing;
     }
+    if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
 
     try {
         const result = await runInTransaction((session) => recordPaymentInSession(input, session));

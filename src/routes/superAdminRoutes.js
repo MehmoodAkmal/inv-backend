@@ -11,6 +11,7 @@ import {
     createClient,
     resetOwnerPassword,
     renewOrganization,
+    updateOrganizationFeatures,
 } from "../controller/superAdminController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -43,6 +44,8 @@ superAdminRouter.patch("/admin/organizations/:id/toggle-status", ...guard, toggl
 superAdminRouter.patch("/admin/organizations/:id/plan",          ...guard, updateOrganizationPlan);
 
 // Renew by 1/3/6/12 months (compare-and-set; a trial becomes paid)
+superAdminRouter.put("/admin/organizations/:id/features",        ...guard, updateOrganizationFeatures);
+
 superAdminRouter.post("/admin/organizations/:id/renew",          ...guard, renewOrganization);
 
 // New temporary password for the owner; ends their open sessions

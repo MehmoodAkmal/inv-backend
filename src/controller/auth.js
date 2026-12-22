@@ -9,6 +9,7 @@ import { failValidation } from "../utils/controllerHelpers.js";
 import { endOfKarachiDay, TRIAL_DAYS } from "../utils/subscription.js";
 import { addDays, localMidnight, todayLocal } from "../utils/period.js";
 import { expiredBody, subscriptionSummary, suspendedBody } from "../utils/subscriptionAccess.js";
+import { disabledFeatures } from "../utils/features.js";
 
 export const login = async (req, res) => {
     try {
@@ -88,6 +89,7 @@ export const login = async (req, res) => {
                 mustChangePassword: user.mustChangePassword === true,
                 // { type, status, ..., accessEndsAt, blocked }; null for superAdmin
                 subscription,
+                disabledFeatures: disabledFeatures(org),
             },
             token: token
         })
@@ -173,6 +175,7 @@ export const signUp = async (req, res) => {
                 currency: newOrg.currency,
                 mustChangePassword: false,
                 subscription: subscriptionSummary(newOrg.toObject()),
+                disabledFeatures: [],
             },
         });
 

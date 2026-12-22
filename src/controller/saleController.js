@@ -95,6 +95,7 @@ export const createSale = async (req, res) => {
             offline:        value.offline,
             soldAt:         value.soldAt || null,
             moneyAccountId: value.moneyAccountId || null,
+            disabledFeatures: req.disabledFeatures,
             role,
             // Only the owner and people with sales.editPrice may charge a
             // price other than the product's price (discounts are separate).

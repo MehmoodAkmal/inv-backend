@@ -13,6 +13,7 @@ import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../ser
 import { todayTill } from "../services/dayCloseService.js";
 import { canSeeCost } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
+import { trimReport } from "../utils/features.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -213,7 +214,7 @@ export const getProfitLoss = async (req, res) => {
                 totalReturns:         pnl.returns.amount,
                 returns:              pnl.returns,
                 // Snapshot — not period-filtered
-                totalOutstandingCredit,
+                ...(req.disabledFeatures?.includes("udhaar") ? {} : { totalOutstandingCredit }),
             },
         });
     } catch (err) {
@@ -324,6 +325,13 @@ export const getBranchComparison = async (req, res) => {
 
         // Sort by netProfit descending
         rows.sort((a, b) => b.netProfit - a.netProfit);
+        if (req.disabledFeatures?.includes("profitReports")) {
+            rows.sort((a, b) => b.totalRevenue - a.totalRevenue);
+            for (const row of rows) {
+                delete row.netProfit;
+                delete row.grossProfit;
+            }
+        }
 
         return res.status(200).json({
             success: true,
@@ -597,7 +605,9 @@ export const getDashboardSummary = async (req, res) => {
                 },
                 trend7Days:            trend,
                 lowStockItemCount:      lowStockCount[0]?.total  ?? 0,
-                outstandingCreditTotal: r2(outstandingTotal[0]?.total ?? 0),
+                ...(req.disabledFeatures?.includes("udhaar")
+                    ? {}
+                    : { outstandingCreditTotal: r2(outstandingTotal[0]?.total ?? 0) }),
             },
         });
     } catch (err) {
@@ -1123,7 +1133,7 @@ export const getComprehensiveReport = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Comprehensive executive report generated successfully",
-            data: {
+            data: trimReport({
                 meta: {
                     interval,
                     periodLabel,
@@ -1166,7 +1176,7 @@ export const getComprehensiveReport = async (req, res) => {
                 expenseBreakdown,
                 timelineTrend,
                 branchBreakdown,
-            },
+            }, req.disabledFeatures),
         });
     } catch (err) {
         console.error("getComprehensiveReport error:", err);

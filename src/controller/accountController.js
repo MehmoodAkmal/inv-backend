@@ -25,7 +25,7 @@ export const getAccountSubscription = (req, res) => {
   // superAdmin has no org: the middleware skips them, so fall back here
   const data = req.subscription ?? subscriptionSummary(null);
   res.set("Cache-Control", "no-store");
-  return res.status(200).json({ success: true, data });
+  return res.status(200).json({ success: true, data: { ...data, disabledFeatures: req.disabledFeatures ?? [] } });
 };
 
 /**

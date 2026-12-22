@@ -6,8 +6,11 @@ import { orgStatusCache, userTokenCache } from "../utils/ttlCache.js";
 import {
     ORG_ACCESS_FIELDS, expiredBody, subscriptionSummary, suspendedBody,
 } from "../utils/subscriptionAccess.js";
+import {
+    FEATURE_NOT_AVAILABLE, disabledFeatures, featureMessage, routeFeature,
+} from "../utils/features.js";
 
-// The raw access fields of the organization (isActive + subscription dates),
+// The raw access fields of the organization (isActive, subscription dates, features),
 // cached per instance (TTL, cleared by the Organization write hooks). The
 // status is computed from them on every request, so a cached entry never
 // keeps a stale "active" past midnight. null = the org no longer exists
@@ -123,6 +126,8 @@ export const authentication = async (req, res, next) => {
                 return res.status(403).json(suspendedBody());
             }
 
+            req.disabledFeatures = disabledFeatures(org);
+
             // Subscription: computed on every request from the cached fields.
             // Only blocks when SUBSCRIPTION_ENFORCE=true (see subscriptionAccess).
             req.subscription = subscriptionSummary(org);
@@ -131,6 +136,15 @@ export const authentication = async (req, res, next) => {
                     isPreExpiryOfflineSale(req, req.subscription.accessEndsAt) ||
                     (req.user.role === "admin" && EXPIRED_OWNER_ROUTES.has(`${req.method} ${routePath(req)}`));
                 if (!allowed) return res.status(403).json(expiredBody(req.subscription));
+            }
+
+            // Features: matched on the declared route pattern, never the URL
+            // (Express ignores case and trailing slashes).
+            const feature = routeFeature(req.route?.path);
+            if (feature && req.disabledFeatures.includes(feature)) {
+                return res.status(403).json({
+                    success: false, code: FEATURE_NOT_AVAILABLE, message: featureMessage(feature), errors: {},
+                });
             }
         }
 
