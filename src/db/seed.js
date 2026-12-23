@@ -25,25 +25,49 @@ import LedgerEntry   from "../Schemas/ledgerEntry.js";
 import Expense       from "../Schemas/expense.js";
 import Employee      from "../Schemas/employee.js";
 import SalaryPayment from "../Schemas/salaryPayment.js";
+import Supplier      from "../Schemas/supplier.js";
+import SupplierLedger from "../Schemas/supplierLedger.js";
+import DayClose      from "../Schemas/dayClose.js";
+import DayCloseChange from "../Schemas/dayCloseChange.js";
 import { categoryNameKey } from "../utils/categoryName.js";
+import { closeDay, expectedCash } from "../services/dayCloseService.js";
+import { addDays, addMonthsToFirst, localMidnight, todayLocal } from "../utils/period.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 const r2   = (n) => Math.round(n * 100) / 100;
-const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const HOUR = 3_600_000;
 
-/** Returns a Date that is `daysAgo` days before now, with a random time */
-function daysBack(daysAgo) {
-    const d = new Date();
-    d.setDate(d.getDate() - daysAgo);
-    d.setHours(Math.floor(Math.random() * 10) + 8, Math.floor(Math.random() * 60), 0, 0);
-    return d;
+// Fixed-seed generator, so two runs on the same day give the same figures.
+let rngState = 20260701;
+function random() {
+    rngState = (rngState * 48271) % 2147483647;
+    return rngState / 2147483647;
+}
+const randInt = (min, max) => min + Math.floor(random() * (max - min + 1));
+const pick    = (arr) => arr[Math.floor(random() * arr.length)];
+
+// All dates below are business (Pakistan) calendar days, "YYYY-MM-DD".
+const NOW   = new Date();
+const TODAY = todayLocal(NOW);
+/** Two whole months of history before the current month. */
+const HISTORY_START = addMonthsToFirst(TODAY, -2);
+
+/** An instant `hour` hours into the business day `date`, never in the future. */
+function at(date, hour) {
+    const t = localMidnight(date).getTime() + hour * HOUR;
+    return new Date(Math.min(t, NOW.getTime()));
 }
 
-/** Month string "YYYY-MM" */
-function monthStr(monthsBack = 0) {
-    const d = new Date();
-    d.setMonth(d.getMonth() - monthsBack);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+/** A random time in shop hours; early in the morning, today's sales fall before now. */
+function shopTime(date) {
+    const midnight = localMidnight(date).getTime();
+    let from = midnight + 9 * HOUR;
+    let to = midnight + 20 * HOUR;
+    if (date === TODAY) {
+        to = Math.min(to, NOW.getTime());
+        if (to <= from) from = midnight;
+    }
+    return new Date(from + Math.floor(random() * (to - from)));
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────
@@ -71,7 +95,7 @@ function resolveTarget() {
 
     console.log(`\n🎯  Target: ${host} / ${dbName}`);
     console.log("⚠️   This deletes ALL organizations, users (except superAdmin), branches, items, stock,");
-    console.log("    sales, customers, ledgers, expenses and payroll in that database.\n");
+    console.log("    sales, customers, ledgers, suppliers, expenses, payroll and day closes in that database.\n");
 
     if (!process.argv.includes("--yes")) {
         console.error("❌  Not run. Re-run with --yes if this is the right database:  npm run seed -- --yes");
@@ -100,6 +124,10 @@ async function seed() {
     // Lots and the Phase 3 stock records go too, or they would point at deleted items
     for (const name of ["stockbatches", "stocktransfers", "stockadjustments", "stockcounts", "salereturns"]) {
         await mongoose.connection.collection(name).deleteMany({});
+    }
+    // Immutable models as well: clear through the raw collection
+    for (const model of [DayClose, DayCloseChange, SupplierLedger, Supplier]) {
+        await model.collection.deleteMany({});
     }
 
     await Sale.deleteMany({});
@@ -188,76 +216,14 @@ async function seed() {
         itemDefs.map((d) => ({ ...d, organizationId: orgId }))
     );
 
-    // ── 8. Stock + purchase StockMovements ────────────────────────────────
-    // Initial quantities per branch. A few are intentionally below reorderLevel.
-    // stockMap[branchId][itemId] = current quantity (tracked in memory as sales deduct)
-    const stockMap = {};   // stockMap[branchId.str][itemId.str] = qty
-    const stockDocMap = {}; // stockDocMap[branchId.str][itemId.str] = Stock doc _id
-
-    // qty[branchIndex][itemIndex]
-    const initialQty = [
-        // Lahore
-        [45, 25, 30, 18, 20, 35, 22, 18, 14],
-        // Multan — a few low-stock scenarios
-        [8,   5, 12, 3,  22, 14,  9,  4,  2],  // items 0,1,3,7,8 below reorderLevel
-        // Faisalabad
-        [30, 20, 18, 12, 15, 28, 16, 12, 10],
-    ];
-
-    const stockDocs  = [];
-    const stockMoves = [];
-
-    for (let bi = 0; bi < branches.length; bi++) {
-        const branch = branches[bi];
-        stockMap[branch._id.toString()]    = {};
-        stockDocMap[branch._id.toString()] = {};
-
-        for (let ii = 0; ii < items.length; ii++) {
-            const item = items[ii];
-            const qty  = initialQty[bi][ii];
-
-            const stockDoc = await Stock.create({
-                organizationId: orgId,
-                branchId:       branch._id,
-                itemId:         item._id,
-                quantity:       qty,
-            });
-
-            stockMap[branch._id.toString()][item._id.toString()]    = qty;
-            stockDocMap[branch._id.toString()][item._id.toString()] = stockDoc._id;
-
-            stockMoves.push({
-                organizationId:   orgId,
-                branchId:         branch._id,
-                itemId:           item._id,
-                type:             "purchase",
-                quantity:         qty,
-                previousQuantity: 0,
-                newQuantity:      qty,
-                refId:            null,
-                note:             "Opening stock — seed",
-                createdBy:        adminId,
-            });
-        }
-    }
-
-    // Insert stock movements — bypass Mongoose middleware to avoid immutability
-    // pre-hook on future update calls (insertMany on create is fine)
-    await mongoose.connection.collection("stockmovements").insertMany(
-        stockMoves.map((m) => ({
-            ...m,
-            createdAt: daysBack(35),
-            updatedAt: daysBack(35),
-        }))
-    );
-
-    // ── 9. Customers ───────────────────────────────────────────────────────
+    // ── 8. Customers ───────────────────────────────────────────────────────
     const customerDefs = [
         { branchId: lahore._id,     name: "Tariq Farms",        phone: "0300-1111111", openingBalance: 15000 },
         { branchId: lahore._id,     name: "Iqbal Brothers",     phone: "0301-2222222", openingBalance: 0 },
-        { branchId: multan._id,     name: "Ghulam Agriculture", phone: "0302-3333333", openingBalance: 8500  },
+        { branchId: multan._id,     name: "Ghulam Agriculture", phone: "0302-3333333", openingBalance: 8500 },
         { branchId: multan._id,     name: "Nawaz Seed Store",   phone: "0303-4444444", openingBalance: 0 },
-        { branchId: faisalabad._id, name: "Chaudhry Farms",     phone: "0304-5555555", openingBalance: 5000  },
+        { branchId: faisalabad._id, name: "Chaudhry Farms",     phone: "0304-5555555", openingBalance: 5000 },
+        { branchId: faisalabad._id, name: "Rehman Zamindar",    phone: "0305-6666666", openingBalance: 0 },
     ];
 
     const customers = await Customer.insertMany(
@@ -268,177 +234,170 @@ async function seed() {
         }))
     );
 
-    // Track customer running balances in memory
-    const customerBalance = {};
-    customers.forEach((c) => { customerBalance[c._id.toString()] = c.currentBalance; });
+    // ── 9. Plan the sales (every branch, every day up to today) ────────────
+    // Sized so each branch earns well over its rent, bills and salaries, in the
+    // current month (from its first days on) and over the whole history.
+    const salesPerDay = [7, 5, 6];          // Lahore, Multan, Faisalabad
+    const cashierOf   = [cashierLahore._id, cashierMultan._id, adminId];
 
-    // ── 10. Sales + StockMovements + LedgerEntries ─────────────────────────
-    // 18 sales spread across 30 days, 3 branches, mix cash/credit
-    const saleDefs = [
-        // Lahore — cash sales
-        { branch: lahore, daysAgo: 28, type: "cash",   customer: null,       lines: [{item:0,qty:5},{item:4,qty:2}] },
-        { branch: lahore, daysAgo: 25, type: "cash",   customer: null,       lines: [{item:1,qty:3}] },
-        { branch: lahore, daysAgo: 22, type: "credit", customer: customers[0], lines: [{item:4,qty:3},{item:5,qty:4}], paid: 0 },
-        { branch: lahore, daysAgo: 18, type: "cash",   customer: null,       lines: [{item:7,qty:4},{item:8,qty:3}] },
-        { branch: lahore, daysAgo: 14, type: "credit", customer: customers[1], lines: [{item:0,qty:8},{item:2,qty:5}], paid: 5000 },
-        { branch: lahore, daysAgo:  9, type: "cash",   customer: null,       lines: [{item:5,qty:5}] },
-        { branch: lahore, daysAgo:  3, type: "credit", customer: customers[0], lines: [{item:6,qty:4}], paid: 0 },
-        // Multan — cash + credit
-        { branch: multan, daysAgo: 27, type: "cash",   customer: null,       lines: [{item:1,qty:2},{item:3,qty:2}] },
-        { branch: multan, daysAgo: 20, type: "credit", customer: customers[2], lines: [{item:5,qty:3},{item:6,qty:2}], paid: 10000 },
-        { branch: multan, daysAgo: 16, type: "cash",   customer: null,       lines: [{item:0,qty:3}] },
-        { branch: multan, daysAgo: 11, type: "credit", customer: customers[3], lines: [{item:4,qty:2}], paid: 0 },
-        { branch: multan, daysAgo:  5, type: "cash",   customer: null,       lines: [{item:7,qty:2},{item:8,qty:2}] },
-        // Faisalabad
-        { branch: faisalabad, daysAgo: 26, type: "cash",   customer: null,       lines: [{item:2,qty:4},{item:5,qty:3}] },
-        { branch: faisalabad, daysAgo: 21, type: "credit", customer: customers[4], lines: [{item:4,qty:3},{item:1,qty:2}], paid: 8000 },
-        { branch: faisalabad, daysAgo: 15, type: "cash",   customer: null,       lines: [{item:6,qty:3}] },
-        { branch: faisalabad, daysAgo: 10, type: "credit", customer: customers[4], lines: [{item:0,qty:5},{item:3,qty:2}], paid: 0 },
-        { branch: faisalabad, daysAgo:  6, type: "cash",   customer: null,       lines: [{item:7,qty:3},{item:5,qty:4}] },
-        { branch: faisalabad, daysAgo:  1, type: "cash",   customer: null,       lines: [{item:8,qty:3}] },
+    const days = [];
+    for (let d = HISTORY_START; d <= TODAY; d = addDays(d, 1)) days.push(d);
+
+    const plannedSales = [];
+    const sold = branches.map(() => items.map(() => 0));
+    days.forEach((date) => {
+        branches.forEach((branch, bi) => {
+            const own = customers.filter((c) => String(c.branchId) === String(branch._id));
+            for (let n = 0; n < salesPerDay[bi]; n++) {
+                const chosen = new Set();
+                const lineCount = randInt(1, 3);
+                while (chosen.size < lineCount) chosen.add(randInt(0, items.length - 1));
+                const lines = [...chosen].map((ii) => ({ ii, qty: randInt(1, 5) }));
+                lines.forEach((l) => { sold[bi][l.ii] += l.qty; });
+                // One sale in every seven or so is on udhaar
+                const customer = random() < 0.15 ? pick(own) : null;
+                plannedSales.push({ bi, branch, date, at: shopTime(date), lines, customer });
+            }
+        });
+    });
+    plannedSales.sort((a, b) => a.at - b.at);
+
+    // ── 10. Stock + opening StockMovements ─────────────────────────────────
+    // What is on the shelf today. Values at or below the reorder level show as low stock.
+    const stockNow = [
+        //  0   1   2   3   4   5   6   7   8
+        [45, 25, 30, 18,  9, 35, 22, 18,  6],   // Lahore: items 4, 8 low
+        [28,  5, 24,  3, 22, 26, 19,  4, 17],   // Multan: items 1, 3, 7 low
+        [30, 20, 11, 12, 27, 28,  7, 22, 16],   // Faisalabad: items 2, 6 low
     ];
+    const initialQty = stockNow.map((row, bi) => row.map((qty, ii) => qty + sold[bi][ii]));
+    const openingAt = at(addDays(HISTORY_START, -1), 10);
 
-    const createdSales = [];
-    const saleMovements = [];
-    const ledgerEntries = [];
-
-    for (const def of saleDefs) {
-        const branchIdStr = def.branch._id.toString();
-        const saleDate    = daysBack(def.daysAgo);
-
-        // Build line items from in-memory stock (ensure we don't oversell)
-        const saleItems = [];
-        let canCreate = true;
-
-        for (const line of def.lines) {
-            const item       = items[line.item];
-            const itemIdStr  = item._id.toString();
-            const available  = stockMap[branchIdStr]?.[itemIdStr] ?? 0;
-
-            // Cap qty to available so we never go negative
-            const qty = Math.min(line.qty, available);
-            if (qty < 1) { canCreate = false; break; }
-
-            const lineTotal = r2(qty * item.sellingPrice);
-            saleItems.push({
-                itemId:          item._id,
-                itemName:        item.name,
-                quantity:        qty,
-                sellingPrice:    item.sellingPrice,
-                costPriceAtSale: item.costPrice,
-                lineTotal,
+    const stockMap = initialQty.map((row) => [...row]);   // running quantity
+    const stockMoves = [];
+    for (let bi = 0; bi < branches.length; bi++) {
+        for (let ii = 0; ii < items.length; ii++) {
+            stockMoves.push({
+                organizationId:   orgId,
+                branchId:         branches[bi]._id,
+                itemId:           items[ii]._id,
+                type:             "purchase",
+                quantity:         initialQty[bi][ii],
+                previousQuantity: 0,
+                newQuantity:      initialQty[bi][ii],
+                refId:            null,
+                note:             "Opening stock — seed",
+                createdBy:        adminId,
+                createdAt:        openingAt,
+                updatedAt:        openingAt,
             });
         }
+    }
 
-        if (!canCreate || saleItems.length === 0) continue;
+    // ── 11. Sales + StockMovements + LedgerEntries ─────────────────────────
+    const saleDocs = [];
+    const ledgerEntries = [];
+    const customerBalance = {};
+    customers.forEach((c) => { customerBalance[c._id.toString()] = c.currentBalance; });
+    const lastPaid = {};
 
-        const subtotal    = r2(saleItems.reduce((s, l) => s + l.lineTotal, 0));
-        const totalAmount = subtotal;  // no discount in seed data
-        const amountPaid  = def.type === "cash" ? totalAmount : r2(def.paid ?? 0);
-        const balanceDue  = r2(totalAmount - amountPaid);
-
-        // Insert sale via native driver (bypass Mongoose model) to control createdAt
-        const saleDoc = {
+    const ledger = (customer, branchId, type, amount, when, extra = {}) => {
+        const id = customer._id.toString();
+        customerBalance[id] = r2(customerBalance[id] + (type === "sale" ? amount : -amount));
+        ledgerEntries.push({
             organizationId: orgId,
-            branchId:       def.branch._id,
-            customerId:     def.customer?._id ?? null,
-            paymentType:    def.type,
-            items:          saleItems.map((si) => ({ ...si, _id: new mongoose.Types.ObjectId() })),
-            subtotal,
+            branchId,
+            customerId:     customer._id,
+            type,
+            amount,
+            balanceAfter:   customerBalance[id],
+            referenceSaleId: null,
+            note:           null,
+            createdBy:      adminId,
+            createdAt:      when,
+            updatedAt:      when,
+            ...extra,
+        });
+    };
+
+    for (const plan of plannedSales) {
+        const { bi, branch, customer } = plan;
+        const saleId = new mongoose.Types.ObjectId();
+        const saleItems = plan.lines.map(({ ii, qty }) => ({
+            _id:             new mongoose.Types.ObjectId(),
+            itemId:          items[ii]._id,
+            itemName:        items[ii].name,
+            quantity:        qty,
+            sellingPrice:    items[ii].sellingPrice,
+            costPriceAtSale: items[ii].costPrice,
+            lineTotal:       r2(qty * items[ii].sellingPrice),
+        }));
+        const totalAmount = r2(saleItems.reduce((s, l) => s + l.lineTotal, 0));  // no discount
+        // Udhaar: some pay part now, rounded to 500
+        const amountPaid = !customer ? totalAmount
+            : random() < 0.4 ? Math.floor(totalAmount / 1000) * 500 : 0;
+
+        // A customer who owes money clears most of it about once a week
+        if (customer) {
+            const id = customer._id.toString();
+            const owed = customerBalance[id];
+            if (owed > 5000 && plan.at - (lastPaid[id] ?? 0) > 6 * 24 * HOUR) {
+                ledger(customer, branch._id, "payment", Math.floor(owed * 0.85 / 500) * 500,
+                    new Date(plan.at.getTime() - 60_000));
+                lastPaid[id] = plan.at;
+            }
+        }
+
+        saleDocs.push({
+            _id:            saleId,
+            organizationId: orgId,
+            branchId:       branch._id,
+            customerId:     customer?._id ?? null,
+            paymentType:    customer ? "credit" : "cash",
+            items:          saleItems,
+            subtotal:       totalAmount,
             discount:       0,
             totalAmount,
             amountPaid,
-            balanceDue,
-            createdBy:      adminId,
+            balanceDue:     r2(totalAmount - amountPaid),
+            createdBy:      cashierOf[bi],
             note:           null,
-            createdAt:      saleDate,
-            updatedAt:      saleDate,
-        };
+            createdAt:      plan.at,
+            updatedAt:      plan.at,
+        });
 
-        const insertResult = await mongoose.connection.collection("sales").insertOne(saleDoc);
-        const saleId = insertResult.insertedId;
-        createdSales.push(saleId);
-
-        // ── Deduct stock + queue StockMovements ──
-        for (const si of saleItems) {
-            const itemIdStr      = si.itemId.toString();
-            const previousQty    = stockMap[branchIdStr][itemIdStr];
-            const newQty         = previousQty - si.quantity;
-            stockMap[branchIdStr][itemIdStr] = newQty;
-
-            // Update Stock document
-            await Stock.updateOne(
-                { organizationId: orgId, branchId: def.branch._id, itemId: si.itemId },
-                { $set: { quantity: newQty } }
-            );
-
-            saleMovements.push({
+        for (const { ii, qty } of plan.lines) {
+            const previousQty = stockMap[bi][ii];
+            stockMap[bi][ii] = previousQty - qty;
+            stockMoves.push({
                 organizationId:   orgId,
-                branchId:         def.branch._id,
-                itemId:           si.itemId,
+                branchId:         branch._id,
+                itemId:           items[ii]._id,
                 type:             "sale",
-                quantity:         si.quantity,
+                quantity:         qty,
                 previousQuantity: previousQty,
-                newQuantity:      newQty,
+                newQuantity:      previousQty - qty,
                 refId:            saleId,
                 note:             null,
-                createdBy:        adminId,
-                createdAt:        saleDate,
-                updatedAt:        saleDate,
+                createdBy:        cashierOf[bi],
+                createdAt:        plan.at,
+                updatedAt:        plan.at,
             });
         }
 
-        // ── Credit ledger entries ──
-        if (def.type === "credit" && def.customer) {
-            const custIdStr = def.customer._id.toString();
-
-            // Entry 1: sale increases balance
-            const balAfterSale = r2(customerBalance[custIdStr] + totalAmount);
-            customerBalance[custIdStr] = balAfterSale;
-
-            ledgerEntries.push({
-                organizationId:  orgId,
-                branchId:        def.branch._id,
-                customerId:      def.customer._id,
-                type:            "sale",
-                amount:          totalAmount,
-                balanceAfter:    balAfterSale,
-                referenceSaleId: saleId,
-                note:            null,
-                createdBy:       adminId,
-                createdAt:       saleDate,
-                updatedAt:       saleDate,
-            });
-
-            // Entry 2: partial payment at time of sale (if any)
+        if (customer) {
+            ledger(customer, branch._id, "sale", totalAmount, plan.at, { referenceSaleId: saleId });
             if (amountPaid > 0) {
-                const balAfterPay = r2(balAfterSale - amountPaid);
-                customerBalance[custIdStr] = balAfterPay;
-
-                ledgerEntries.push({
-                    organizationId:  orgId,
-                    branchId:        def.branch._id,
-                    customerId:      def.customer._id,
-                    type:            "payment",
-                    amount:          amountPaid,
-                    balanceAfter:    balAfterPay,
-                    referenceSaleId: saleId,
-                    note:            "Partial payment at time of sale",
-                    createdBy:       adminId,
-                    createdAt:       new Date(saleDate.getTime() + 60_000),
-                    updatedAt:       new Date(saleDate.getTime() + 60_000),
-                });
+                ledger(customer, branch._id, "payment", amountPaid, plan.at,
+                    { referenceSaleId: saleId, note: "Partial payment at time of sale", atSale: true });
             }
         }
     }
 
-    // Bulk-insert movements and ledger entries via native driver
-    if (saleMovements.length > 0) {
-        await mongoose.connection.collection("stockmovements").insertMany(saleMovements);
-    }
-    if (ledgerEntries.length > 0) {
-        await mongoose.connection.collection("ledgerentries").insertMany(ledgerEntries);
-    }
+    // Native driver: keeps our createdAt and skips the immutability hooks
+    await mongoose.connection.collection("sales").insertMany(saleDocs);
+    await mongoose.connection.collection("stockmovements").insertMany(stockMoves);
+    await mongoose.connection.collection("ledgerentries").insertMany(ledgerEntries);
 
     // Sync Customer.currentBalance with in-memory final balances
     for (const cust of customers) {
@@ -446,63 +405,61 @@ async function seed() {
         await Customer.updateOne({ _id: cust._id }, { $set: { currentBalance: finalBalance } });
     }
 
-    // ── 10b. Opening lots ──────────────────────────────────────────────────
+    // ── 11b. Stock documents and opening lots ──────────────────────────────
     // One lot per item per branch holding what is left after the seeded sales,
     // at the item's cost, so the stock screens show lots and sales/transfers
     // take cost from a real lot instead of creating an opening lot on the fly.
+    const stockDocs = [];
     const lotDocs = [];
     for (let bi = 0; bi < branches.length; bi++) {
-        const branch = branches[bi];
         for (let ii = 0; ii < items.length; ii++) {
-            const item = items[ii];
-            const left = stockMap[branch._id.toString()][item._id.toString()];
-            const initial = initialQty[bi][ii];
-            if (initial < 1) continue;
+            const base = { organizationId: orgId, branchId: branches[bi]._id, itemId: items[ii]._id };
+            stockDocs.push({ ...base, quantity: stockMap[bi][ii] });
             lotDocs.push({
-                organizationId:    orgId,
-                branchId:          branch._id,
-                itemId:            item._id,
+                ...base,
                 batchNumber:       `OPENING-SEED-${bi + 1}-${ii + 1}`,
-                costPrice:         item.costPrice,
-                initialQuantity:   initial,
-                remainingQuantity: Math.max(0, left),
-                status:            left > 0 ? "active" : "depleted",
+                costPrice:         items[ii].costPrice,
+                initialQuantity:   initialQty[bi][ii],
+                remainingQuantity: stockMap[bi][ii],
+                status:            stockMap[bi][ii] > 0 ? "active" : "depleted",
                 note:              "Opening stock — seed",
                 createdBy:         adminId,
-                createdAt:         daysBack(60),
-                updatedAt:         daysBack(60),
+                createdAt:         openingAt,
+                updatedAt:         openingAt,
             });
         }
     }
+    await Stock.insertMany(stockDocs);
     await mongoose.connection.collection("stockbatches").insertMany(lotDocs);
     console.log(`✅  ${lotDocs.length} opening lots created.\n`);
 
-    // ── 11. Expenses ───────────────────────────────────────────────────────
-    const expenseDefs = [
-        { branch: lahore,     daysAgo: 29, category: "rent",      amount: 35000, description: "Monthly shop rent — Lahore" },
-        { branch: lahore,     daysAgo: 15, category: "utilities", amount: 4500,  description: "Electricity bill" },
-        { branch: lahore,     daysAgo:  8, category: "transport", amount: 2200,  description: "Delivery van fuel" },
-        { branch: multan,     daysAgo: 28, category: "rent",      amount: 28000, description: "Monthly shop rent — Multan" },
-        { branch: multan,     daysAgo: 12, category: "supplies",  amount: 1800,  description: "Packing material" },
-        { branch: multan,     daysAgo:  4, category: "transport", amount: 3100,  description: "Goods delivery charges" },
-        { branch: faisalabad, daysAgo: 27, category: "rent",      amount: 22000, description: "Monthly shop rent — Faisalabad" },
-        { branch: faisalabad, daysAgo: 20, category: "utilities", amount: 3800,  description: "Electricity + water" },
-        { branch: faisalabad, daysAgo:  7, category: "misc",      amount: 1500,  description: "Miscellaneous office expenses" },
+    // ── 12. Expenses ───────────────────────────────────────────────────────
+    // Every month of the history; dates still to come are left out.
+    const months = [0, 1, 2].map((n) => addMonthsToFirst(HISTORY_START, n));
+    const dayOfMonth = (first, day) => addDays(first, day - 1);
+    const rents = [35000, 28000, 22000];
+    const monthlyExpenses = (bi, name) => [
+        { day: 5,  category: "rent",      amount: rents[bi], description: `Monthly shop rent — ${name}` },
+        { day: 6,  category: "transport", amount: 2200 + bi * 450, description: "Delivery van fuel" },
+        { day: 9,  category: "supplies",  amount: 1800,      description: "Packing material" },
+        { day: 12, category: "utilities", amount: 4500 - bi * 350, description: "Electricity + water" },
+        { day: 18, category: "transport", amount: 3100,      description: "Goods delivery charges" },
+        { day: 21, category: "misc",      amount: 1500,      description: "Miscellaneous shop expenses" },
     ];
 
-    const expenseInserts = expenseDefs.map((d) => ({
-        organizationId: orgId,
-        branchId:       d.branch._id,
-        category:       d.category,
-        amount:         d.amount,
-        description:    d.description,
-        date:           daysBack(d.daysAgo),
-        createdBy:      adminId,
-    }));
+    const expenseDocs = [];
+    for (const first of months) {
+        branches.forEach((branch, bi) => {
+            for (const { day, ...e } of monthlyExpenses(bi, branch.name.replace(" Branch", ""))) {
+                const date = dayOfMonth(first, day);
+                if (date > TODAY) continue;
+                expenseDocs.push({ ...e, organizationId: orgId, branchId: branch._id, date: at(date, 11), createdBy: adminId });
+            }
+        });
+    }
+    await Expense.insertMany(expenseDocs);
 
-    await Expense.insertMany(expenseInserts);
-
-    // ── 12. Employees ──────────────────────────────────────────────────────
+    // ── 13. Employees ──────────────────────────────────────────────────────
     const employeeDefs = [
         { branch: lahore,     name: "Rashid Ali",      designation: "Sales Staff",  phone: "0311-1000001", monthlySalary: 25000 },
         { branch: lahore,     name: "Asif Raza",       designation: "Helper",       phone: "0311-1000002", monthlySalary: 18000 },
@@ -523,39 +480,85 @@ async function seed() {
         }))
     );
 
-    // ── 13. Salary Payments (current + previous month) ─────────────────────
-    const thisMonth = monthStr(0);
-    const lastMonth = monthStr(1);
-
-    const salaryPaymentDocs = [];
+    // ── 14. Salary Payments (paid on the 20th of each month) ───────────────
     // One payout per record, from the employee's branch, so the day close
-    // demo subtracts it on the day it was paid.
-    const salaryDoc = (emp, month, paidOn) => ({
-        organizationId: orgId,
-        branchId:       emp.branchId,
-        employeeId:     emp._id,
-        month,
-        amount:         emp.monthlySalary,
-        paidOn,
-        status:         "paid",
-        note:           null,
-        createdBy:      adminId,
-        payments: [{
-            amount:    emp.monthlySalary,
-            paidAt:    paidOn,
-            branchId:  emp.branchId,
-            createdBy: adminId,
-            note:      null,
-        }],
-    });
-    for (const emp of employees) {
-        // Last month — all paid
-        salaryPaymentDocs.push(salaryDoc(emp, lastMonth, daysBack(15 + Math.floor(Math.random() * 5))));
-        // This month — paid
-        salaryPaymentDocs.push(salaryDoc(emp, thisMonth, daysBack(Math.floor(Math.random() * 5) + 1)));
+    // subtracts it on the day it was paid.
+    const salaryPaymentDocs = [];
+    for (const first of months) {
+        const payDay = dayOfMonth(first, 20);
+        if (payDay > TODAY) continue;
+        const paidOn = at(payDay, 17);
+        for (const emp of employees) {
+            salaryPaymentDocs.push({
+                organizationId: orgId,
+                branchId:       emp.branchId,
+                employeeId:     emp._id,
+                month:          first.slice(0, 7),
+                amount:         emp.monthlySalary,
+                paidOn,
+                status:         "paid",
+                note:           null,
+                createdBy:      adminId,
+                payments: [{
+                    amount:    emp.monthlySalary,
+                    paidAt:    paidOn,
+                    branchId:  emp.branchId,
+                    createdBy: adminId,
+                    note:      null,
+                }],
+            });
+        }
+    }
+    await SalaryPayment.insertMany(salaryPaymentDocs);
+
+    // ── 15. Suppliers (money to pay) ───────────────────────────────────────
+    const supplierDefs = [
+        { name: "Punjab Seed Corporation", phone: "0300-7000001", address: "Lahore",     opening: 185000, paid: 40000, branch: lahore },
+        { name: "Fauji Fertilizer Dealer", phone: "0300-7000002", address: "Multan",     opening: 320000, paid: 45000, branch: multan },
+        { name: "Green Crop Chemicals",    phone: "0300-7000003", address: "Faisalabad", opening: 96000,  paid: 30000, branch: faisalabad },
+    ];
+    const paidAt = at(addDays(TODAY, -8), 15);
+    for (const d of supplierDefs) {
+        const balance = d.opening - d.paid;
+        const supplier = await Supplier.create({
+            organizationId: orgId, name: d.name, phone: d.phone, address: d.address,
+            openingBalance: d.opening, currentBalance: balance,
+        });
+        const base = { organizationId: orgId, supplierId: supplier._id, createdBy: adminId };
+        await SupplierLedger.collection.insertMany([
+            { ...base, branchId: null, type: "opening", amount: d.opening, balanceAfter: d.opening,
+                note: "Opening balance", createdAt: openingAt, updatedAt: openingAt },
+            { ...base, branchId: d.branch._id, type: "payment", amount: d.paid, balanceAfter: balance,
+                note: "Cash payment", createdAt: paidAt, updatedAt: paidAt },
+        ]);
     }
 
-    await SalaryPayment.insertMany(salaryPaymentDocs);
+    // ── 16. Day closes ─────────────────────────────────────────────────────
+    // Every past day is closed except two, so "not closed yet" has something
+    // to show. Today stays open. Uses the real Close the day service.
+    const notClosed = new Set([
+        `${multan._id}|${addDays(TODAY, -1)}`,
+        `${faisalabad._id}|${addDays(TODAY, -3)}`,
+    ]);
+    const float = 50000;   // left in the drawer every night; covers rent and salary days
+    console.log("🧾  Closing past days …");
+    for (const branch of branches) {
+        for (const date of days) {
+            if (date === TODAY || notClosed.has(`${branch._id}|${date}`)) continue;
+            const { expectedCash: net } = await expectedCash({ organizationId: orgId, branchId: branch._id, date });
+            const counted = r2(float + net);
+            const close = await closeDay({
+                organizationId: orgId, branchId: branch._id, date,
+                openingCash: float, countedCash: counted, leftInDrawer: Math.min(float, counted),
+                userId: adminId, role: "admin",
+            });
+            const closedAt = at(date, 21);
+            await DayClose.collection.updateOne(
+                { _id: new mongoose.Types.ObjectId(close.id) },
+                { $set: { closedAt, decidedAt: closedAt, createdAt: closedAt, updatedAt: closedAt } },
+            );
+        }
+    }
 
     // ── Summary ────────────────────────────────────────────────────────────
     const [
