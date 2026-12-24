@@ -3,7 +3,6 @@ import Organization from "../Schemas/organization.js";
 import Branch from "../Schemas/branch.js";
 import Category from "../Schemas/category.js";
 import Item from "../Schemas/item.js";
-import Stock from "../Schemas/stock.js";
 import User from "../Schemas/auth.js";
 import Sale from "../Schemas/sale.js";
 import { AppError } from "../utils/transaction.js";
@@ -25,25 +24,38 @@ export async function getSetupStatus(organizationId) {
     const org = await Organization.findById(orgId).lean();
     if (!org) throw new AppError(404, "Organization not found");
 
-    const activeBranchIds = await Branch.find({ organizationId: orgId, isActive: true }).distinct("_id");
-
-    const [categories, items, stockedBranchIds, staff, sales] = await Promise.all([
+    // Asked on every Home load, so nothing here may grow with the shop:
+    // products, stock and sales stop at the first match.
+    const [categories, anyItem, branches, staff, anySale] = await Promise.all([
         Category.countDocuments({ organizationId: orgId, isActive: true }),
-        Item.countDocuments({ organizationId: orgId, isActive: true }),
-        activeBranchIds.length
-            ? Stock.distinct("branchId", { organizationId: orgId, branchId: { $in: activeBranchIds }, quantity: { $gt: 0 } })
-            : [],
+        Item.exists({ organizationId: orgId, isActive: true }),
+        Branch.aggregate([
+            { $match: { organizationId: orgId, isActive: true } },
+            { $lookup: {
+                from: "stocks",
+                let: { branchId: "$_id" },
+                pipeline: [
+                    { $match: { organizationId: orgId, quantity: { $gt: 0 }, $expr: { $eq: ["$branchId", "$$branchId"] } } },
+                    { $limit: 1 },
+                    { $project: { _id: 1 } },
+                ],
+                as: "stock",
+            } },
+            { $project: { hasStock: { $gt: [{ $size: "$stock" }, 0] } } },
+        ]),
         User.countDocuments({ organizationId: orgId, role: { $in: ["manager", "cashier"] }, isActive: true }),
-        Sale.countDocuments({ organizationId: orgId }),
+        Sale.exists({ organizationId: orgId }),
     ]);
 
+    // `items` and `sales` are 1 when there is at least one and 0 when there is
+    // none (not totals). They stay numbers because older apps may read them.
     const counts = {
-        branches: activeBranchIds.length,
+        branches: branches.length,
         categories,
-        items,
-        branchesWithStock: stockedBranchIds.length,
+        items: anyItem ? 1 : 0,
+        branchesWithStock: branches.filter((b) => b.hasStock).length,
         staff,
-        sales,
+        sales: anySale ? 1 : 0,
     };
 
     const name = (org.name || "").trim();

@@ -1,6 +1,7 @@
 import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import Branch from "../Schemas/branch.js";
+import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, round2 } from "../utils/transaction.js";
 import { roundQty, QTY_EPS } from "../utils/quantity.js";
 
@@ -14,8 +15,8 @@ import { roundQty, QTY_EPS } from "../utils/quantity.js";
  * - Batches are consumed oldest first (FIFO).
  * - Stock is only ever increased with $inc (upsert for a new item/branch).
  *
- * Callers write the StockMovement themselves: they know the type, reference
- * and note.
+ * Callers make the StockMovement rows themselves: they know the type, reference
+ * and note. A document with several lines saves them with saveMovements.
  */
 
 /** Unique-enough batch code, e.g. "TRF-LX3K9A-01". */
@@ -23,6 +24,25 @@ export function makeBatchCode(prefix, index = 0) {
     const stamp = Date.now().toString(36).toUpperCase();
     const rand = Math.floor(Math.random() * 900 + 100);
     return `${prefix}-${stamp}${rand}-${String(index + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Save the movement rows of one document (sale, return, transfer) with a
+ * single insert. Every row is validated first, as with create().
+ *
+ * History is read newest first by createdAt. One insert would give all rows
+ * the same millisecond, and a product sold on two lines would list its lines
+ * the wrong way round, so each row is 1 ms after the one before it. Rows that
+ * already have a time (offline sales) keep it.
+ */
+export async function saveMovements(rows, session) {
+    if (!rows.length) return;
+    const now = Date.now();
+    await StockMovement.insertMany(
+        rows.map((row, i) => (row.createdAt ? row
+            : { ...row, createdAt: new Date(now + i), updatedAt: new Date(now + i) })),
+        { session, ordered: true }
+    );
 }
 
 /** Load an active branch of the organization or throw 400. */
