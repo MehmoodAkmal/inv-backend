@@ -3,6 +3,7 @@ import { createEmployee, getEmployees, updateEmployee, deactivateEmployee } from
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
+import { checkPermission } from "../middleware/checkPermission.js";
 
 const employeeRouter = express.Router();
 
@@ -11,7 +12,15 @@ employeeRouter.post(  "/employees",     authentication, authorization("admin"), 
 employeeRouter.put(   "/employees/:id", authentication, authorization("admin"), updateEmployee);
 employeeRouter.delete("/employees/:id", authentication, authorization("admin"), deactivateEmployee);
 
-// GET — admin + manager (manager needs employee list to record salary payments for their branch)
-employeeRouter.get("/employees", authentication, authorization("admin", "manager"), branchScope, getEmployees);
+// GET — admin + manager with "salary: view" (the rows carry salaries; a manager
+// sees only their own branch, to record its salary payments)
+employeeRouter.get(
+    "/employees",
+    authentication,
+    authorization("admin", "manager"),
+    checkPermission("salary", "view"),
+    branchScope,
+    getEmployees
+);
 
 export default employeeRouter;

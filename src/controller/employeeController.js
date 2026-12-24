@@ -5,6 +5,7 @@ import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
 import { AppError, sendError } from "../utils/transaction.js";
+import { escapeRegex } from "../utils/escapeRegex.js";
 
 
 // POST /employees — admin only
@@ -39,17 +40,24 @@ export const createEmployee = async (req, res) => {
     }
 };
 
-// GET /employees — admin only
+// GET /employees — admin, and managers with "salary: view" (own branch only)
 export const getEmployees = async (req, res) => {
     try {
-        const { organizationId } = req.user;
+        const { organizationId, role } = req.user;
         const filter = { organizationId };
 
-        if (req.query.branchId)             filter.branchId = req.query.branchId;
+        // Everyone but the owner is locked to their own branch (a branchId in
+        // the query is ignored for them).
+        if (role !== "admin") {
+            if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
+            filter.branchId = req.allowedBranchId;
+        } else if (req.query.branchId) {
+            filter.branchId = req.query.branchId;
+        }
         if (req.query.includeInactive !== "true") filter.isActive = true;
 
         if (req.query.search) {
-            filter.name = { $regex: `^${req.query.search}`, $options: "i" };
+            filter.name = { $regex: `^${escapeRegex(req.query.search)}`, $options: "i" };
         }
 
         const employees = await Employee.find(filter)

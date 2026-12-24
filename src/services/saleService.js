@@ -107,6 +107,29 @@ async function offlineTiming(organizationId, soldAt, now = new Date()) {
     return timing;
 }
 
+const paisa = (n) => Math.round((Number(n) || 0) * 100);
+
+/**
+ * The amount recorded as paid. The Counter adds up weighed lines with plain
+ * maths, the server with lineAmount(), so the Counter's total can be 1 paisa
+ * per line below the server's (0.235 x 145: 34.07 and 34.08). Such a sale is
+ * paid in full: the server's total is recorded, so nothing is left owing.
+ *  - cash: any gap of up to 1 paisa per line;
+ *  - credit: only when the amount paid is exactly the Counter's own total
+ *    (the customer paid everything); every other part payment stays as sent.
+ * Online, paying nothing is never "in full" (that would be a free sale).
+ * Compared in whole paisa. Anything else is returned unchanged.
+ */
+function settledPaid({ paymentType, items, discount, totalAmount, paid, offline }) {
+    const gap = paisa(totalAmount) - paisa(paid);
+    if (gap <= 0 || gap > items.length) return paid;
+    if (paid <= 0 && !offline) return paid;
+    if (paymentType === "cash") return totalAmount;
+
+    const counterSubtotal = items.reduce((s, l) => s + paisa(l.quantity * l.sellingPrice), 0);
+    return paisa(paid) === counterSubtotal - paisa(discount) ? totalAmount : paid;
+}
+
 async function createSaleInSession(input, session) {
     const {
         organizationId, userId, branchId, paymentType, customerId,
@@ -169,7 +192,9 @@ async function createSaleInSession(input, session) {
     // ── Totals (checked before any write) ─────────────────────────────────
     const subtotal = round2(items.reduce((s, l, i) => s + lineAmount(lineQty[i], l.sellingPrice), 0));
     const totalAmount = round2(subtotal - discount);
-    const paid = round2(amountPaid);
+    const paid = settledPaid({
+        paymentType, items, discount, totalAmount, paid: round2(amountPaid), offline,
+    });
 
     if (totalAmount < 0) {
         throw new AppError(400, "Discount cannot be more than the subtotal", { code: "BUSINESS_RULE", field: "discount" });

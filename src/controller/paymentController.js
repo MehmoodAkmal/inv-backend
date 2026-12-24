@@ -71,6 +71,11 @@ export const recordPayment = async (req, res) => {
 };
 
 // ── 2. getCustomerLedger ───────────────────────────────────────────────────
+// Entries oldest first (createdAt, then _id). With `page`: that page, counted
+// from the oldest entry. With `limit` but no `page` (the statement screen of
+// older installed apps): the NEWEST `limit` entries, still oldest first, so a
+// long statement ends with today's entries. `pagination.total` is always the
+// count of all matching entries.
 export const getCustomerLedger = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
@@ -80,6 +85,7 @@ export const getCustomerLedger = async (req, res) => {
         if (error) return fail(res, 400, error.message);
         const { startDate, endDate, page, limit } = value;
         const skip = (page - 1) * limit;
+        const newestOnly = req.query.limit !== undefined && req.query.page === undefined;
 
         const customer = await Customer.findOne({ _id: customerId, organizationId })
             .populate("branchId", "name")
@@ -105,12 +111,13 @@ export const getCustomerLedger = async (req, res) => {
             LedgerEntry.find(filter)
                 .populate("createdBy",       "firstName lastName")
                 .populate("referenceSaleId", "_id totalAmount")
-                .sort({ createdAt: 1 })
+                .sort(newestOnly ? { createdAt: -1, _id: -1 } : { createdAt: 1, _id: 1 })
                 .skip(skip)
                 .limit(limit)
                 .lean(),
             LedgerEntry.countDocuments(filter),
         ]);
+        if (newestOnly) entries.reverse();
 
         return res.status(200).json({
             success: true,
@@ -123,8 +130,8 @@ export const getCustomerLedger = async (req, res) => {
                     address:        customer.address,
                     branchId:       customer.branchId?._id || customer.branchId,
                     branch:         customer.branchId?.name || null,
-                    currentBalance: customer.currentBalance,
-                    openingBalance: customer.openingBalance,
+                    currentBalance: customer.currentBalance ?? 0,
+                    openingBalance: customer.openingBalance ?? 0,
                     createdAt:      customer.createdAt,
                     updatedAt:      customer.updatedAt,
                 },
