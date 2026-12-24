@@ -328,7 +328,7 @@ describe("phase 2: migrated body validation", () => {
         const ctx = await seedOrg();
         const res = await ctx.api.post(`/sales/${new mongoose.Types.ObjectId()}/review`, { resolution: "nope" });
         assert.equal(res.status, 400);
-        assert.equal(res.body.message, '"resolution" must be one of [stock_corrected, accepted]');
+        assert.equal(res.body.message, '"resolution" must be one of [stock_corrected, accepted, stock_put_back]');
         assert.equal(res.body.code, "VALIDATION_ERROR");
         assert.deepEqual(Object.keys(res.body.errors), ["resolution"]);
     });

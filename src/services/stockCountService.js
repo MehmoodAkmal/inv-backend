@@ -4,18 +4,19 @@ import StockCount from "../Schemas/stockCount.js";
 import StockAdjustment from "../Schemas/stockAdjustment.js";
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
-import Stock from "../Schemas/stock.js";
 import { AppError, runInTransaction } from "../utils/transaction.js";
-import { requireActiveBranch, currentQuantity } from "./inventoryCore.js";
+import { requireActiveBranch } from "./inventoryCore.js";
 import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { applyAdjustmentStock } from "./adjustmentService.js";
+import { workOutLines, isCounted } from "./countMovements.js";
 
 /**
  * Stock counts (stock-taking):
  *   draft     — one line per active item; counted quantities are filled in
- *   submitted — each line's expected quantity is snapshotted from stock
- *   approved  — owner approved: a count_correction adjustment is applied for
- *               every counted line where counted ≠ expected
+ *   submitted — each line is worked out: expected quantity and difference
+ *   approved  — owner approved: the lines are worked out again and a
+ *               count_correction adjustment is applied for every counted line
+ *               where counted ≠ expected
  *   rejected  — owner rejected; no stock changes
  * Lines left uncounted (countedQuantity null) are ignored.
  */
@@ -56,8 +57,32 @@ export async function createCount(input) {
     });
 }
 
-/** Save counted quantities while the count is a draft. lines: [{ itemId, countedQuantity }] */
+/**
+ * When a line was counted, from the seconds the app sends (its own clock is
+ * not trusted): never before the count was started, never after now. Without
+ * them both times stay empty and the line is taken as counted at Submit.
+ * Saving again moves the last edit and keeps the earliest first edit, unless
+ * the person counted it afresh (`recount`).
+ */
+function setCountTimes(line, { secondsSinceFirstEdit, secondsSinceLastEdit, recount }, { startedAt, now }) {
+    if (!isCounted(line) || secondsSinceLastEdit === undefined) {
+        line.countedAt = null;
+        line.firstCountedAt = null;
+        return;
+    }
+    const at = (seconds) => new Date(Math.min(now, Math.max(startedAt.getTime(), now - seconds * 1000)));
+    const first = at(secondsSinceFirstEdit);
+    const keep = !recount && line.firstCountedAt && line.firstCountedAt < first;
+    line.countedAt = at(secondsSinceLastEdit);
+    if (!keep) line.firstCountedAt = first;
+}
+
+/**
+ * Save counted quantities while the count is a draft.
+ * lines: [{ itemId, countedQuantity, secondsSinceFirstEdit?, secondsSinceLastEdit?, recount? }]
+ */
 export async function saveLines({ organizationId, countId, lines, allowedBranchId }) {
+    const now = Date.now(); // the seconds are counted back from the request, not from a retry of the transaction
     return runInTransaction(async (session) => {
         const count = await loadCount(organizationId, countId, session, allowedBranchId);
         if (count.status !== "draft") throw new AppError(409, `Stock count is already ${count.status}`);
@@ -75,45 +100,44 @@ export async function saveLines({ organizationId, countId, lines, allowedBranchI
             }
             line.countedQuantity = l.countedQuantity === null || l.countedQuantity === undefined
                 ? l.countedQuantity : roundQty(l.countedQuantity);
+            setCountTimes(line, l, { startedAt: count.createdAt, now });
         }
         await count.save({ session });
         return count;
     });
 }
 
-/** Snapshot each line's expected quantity from current stock. */
+/** Work out each line against the stock now. */
 export async function submitCount({ organizationId, userId, countId, allowedBranchId }) {
     return runInTransaction(async (session) => {
+        // Before the first read: a sale saved while this runs is then either in
+        // the stock read below or after this time, never lost between the two.
+        const now = new Date();
         const count = await loadCount(organizationId, countId, session, allowedBranchId);
         if (count.status !== "draft") throw new AppError(409, `Stock count is already ${count.status}`);
-        if (!count.lines.some((l) => l.countedQuantity !== null && l.countedQuantity !== undefined)) {
+        if (!count.lines.some(isCounted)) {
             throw new AppError(400, "Enter at least one counted quantity before submitting");
         }
 
-        const stocks = await Stock.find({
-            organizationId, branchId: count.branchId, itemId: { $in: count.lines.map((l) => l.itemId) },
-        }).session(session).lean();
-        const qtyByItem = new Map(stocks.map((s) => [s.itemId.toString(), s.quantity]));
-
-        for (const line of count.lines) {
-            line.expectedQuantity = roundQty(qtyByItem.get(line.itemId.toString()) ?? 0);
-            line.difference = line.countedQuantity === null || line.countedQuantity === undefined
-                ? null
-                : roundQty(line.countedQuantity - line.expectedQuantity);
-        }
+        await workOutLines(count, { defaultCountedAt: now, session });
         count.status = "submitted";
         count.submittedBy = userId;
-        count.submittedAt = new Date();
+        count.submittedAt = now;
         await count.save({ session });
         return count;
     });
 }
 
 /**
- * Owner approves: for every counted line where counted ≠ expected, apply
- * delta = counted − expected to the current stock as a count_correction
- * adjustment. A removal larger than what is in stock now is clamped to zero
- * and noted on the line.
+ * Owner approves: the lines are worked out again (goods may have moved, or a
+ * late offline sale may have arrived, since Submit), then for every counted
+ * line where counted ≠ expected, delta = counted − expected is applied to the
+ * current stock as a count_correction adjustment. So stock becomes the counted
+ * quantity plus what moved after counting. When more left after counting than
+ * was counted, stock stops at zero and the line says so.
+ *
+ * Returns { count, changedSinceSubmit }: how many lines have another
+ * difference than the owner saw.
  */
 export async function approveCount({ organizationId, userId, countId }) {
     return runInTransaction(async (session) => {
@@ -130,6 +154,11 @@ export async function approveCount({ organizationId, userId, countId }) {
                 : `Stock count is already ${exists.status}`);
         }
         await requireActiveBranch(organizationId, count.branchId, session);
+
+        const seen = count.lines.map((l) => l.difference);
+        // Submitted before count times existed: counted at Submit.
+        const stockNow = await workOutLines(count, { defaultCountedAt: count.submittedAt ?? count.createdAt, session });
+        const changedSinceSubmit = count.lines.filter((l, i) => (l.difference ?? null) !== (seen[i] ?? null)).length;
 
         const toCorrect = count.lines.filter((l) => l.difference !== null && l.difference !== undefined && l.difference !== 0);
         const items = await Item.find({ _id: { $in: toCorrect.map((l) => l.itemId) }, organizationId })
@@ -159,10 +188,10 @@ export async function approveCount({ organizationId, userId, countId }) {
             let change = line.difference;
             let clampNote = null;
             if (change < 0) {
-                const available = await currentQuantity(organizationId, count.branchId, item._id, session);
+                const available = Math.max(0, stockNow.get(line.itemId.toString()) ?? 0);
                 if (roundQty(-change) > available) {
                     clampNote = `Removal of ${roundQty(-change)} clamped to ${available} (only ${available} in stock at approval)`;
-                    change = -available;
+                    change = roundQty(-available);
                 }
             }
             if (change === 0) {
@@ -202,7 +231,7 @@ export async function approveCount({ organizationId, userId, countId }) {
         if (ledger && applied.length) {
             await post(session, organizationId, () => stockCountDraft({ count, adjustments: applied, ledger, userId }), { ledger });
         }
-        return count;
+        return { count, changedSinceSubmit };
     });
 }
 

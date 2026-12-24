@@ -17,6 +17,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
+import { SOLD_BEFORE_COUNT, countedAfter, countedItemsOf, stillToPutBack, putStockBack } from "./soldBeforeCount.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
 export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
@@ -90,10 +91,10 @@ function assertSaleFeatures({ disabledFeatures, discount, paymentType, customerI
  *  - it becomes createdAt of the sale and of its movements and ledger
  *    entries, unless its business-local month is closed (MonthClose): then the
  *    sale is recorded at server time and soldAt is kept in soldAtOriginal.
- * Returns { createdAt (Date|null = server time), soldAtOriginal, offlineNote, syncedAt, lateSync }.
+ * Returns { createdAt (Date|null = server time), soldAtOriginal, offlineNote, lateSync }.
  */
 async function offlineTiming(organizationId, soldAt, now = new Date()) {
-    const timing = { createdAt: null, soldAtOriginal: null, offlineNote: null, syncedAt: now, lateSync: false };
+    const timing = { createdAt: null, soldAtOriginal: null, offlineNote: null, lateSync: false };
     if (!soldAt) return timing;
 
     const when = new Date(soldAt);
@@ -185,6 +186,9 @@ async function createSaleInSession(input, session) {
         offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
         role = "cashier",
     } = input;
+    // Taken before the first read, so any stock count approved after this time
+    // has seen this sale (see stillToPutBack).
+    const syncedAt = new Date();
     // Offline: the effective time of every record (null = now, set by Mongoose).
     const at = timing?.createdAt ? { createdAt: timing.createdAt } : {};
 
@@ -348,6 +352,13 @@ async function createSaleInSession(input, session) {
     // Below cost (FIFO cost of what was taken): refused online for non-owners
     // (the transaction rolls the stock back), flagged offline.
     const belowCost = assertNotBelowCost({ role, totalAmount, totalCost, offline });
+    // Made before a stock count that is already approved: these goods are now
+    // taken off twice. Offline sales with a time only (one query); a sale that
+    // arrives before the approval is handled there instead.
+    const soldAt = offline ? timing?.soldAtOriginal ?? timing?.createdAt : null;
+    const countedAt = soldAt
+        ? await countedAfter({ organizationId, branchId, itemIds: [...itemMap.keys()], soldAt, session })
+        : new Map();
     const reviewReasons = [
         ...(anyShort ? ["short_stock"] : []),
         ...(anyPriceChanged ? ["price_changed"] : []),
@@ -356,6 +367,7 @@ async function createSaleInSession(input, session) {
         ...(belowCost ? ["below_cost"] : []),
         ...(timing?.lateSync ? ["late_sync"] : []),
         ...place.reasons,
+        ...(countedAt.size ? [SOLD_BEFORE_COUNT] : []),
     ];
     const offlineNote = [timing?.offlineNote, place.note].filter(Boolean).join(". ") || null;
 
@@ -378,7 +390,7 @@ async function createSaleInSession(input, session) {
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
         ...(offline ? {
             offline: true,
-            syncedAt: timing?.syncedAt ?? new Date(),
+            syncedAt,
             soldAtOriginal: timing?.soldAtOriginal ?? null,
             offlineNote,
         } : {}),
@@ -387,6 +399,7 @@ async function createSaleInSession(input, session) {
             reviewStatus: "pending",
             reviewReasons,
         } : {}),
+        ...(countedAt.size ? { countedItems: countedItemsOf(saleItems, countedAt) } : {}),
         ...(afterDayClose ? { afterDayClose: true } : {}),
         ...at,
     }], { session });
@@ -459,16 +472,21 @@ export async function incrementBalance(customerId, organizationId, delta, sessio
 
 // ── Review of flagged offline sales ────────────────────────────────────────
 
-export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted"];
+export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted", "stock_put_back"];
 
 /** Only the owner decides a sale with one of these reasons. */
-export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch"];
+export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch", SOLD_BEFORE_COUNT];
 
 /**
  * Record the review decision on a sale flagged needsReview. Only a pending
- * sale can be reviewed (atomic: two reviewers can't both decide). Nothing is
- * adjusted automatically: "stock_corrected" says someone fixed the stock
- * (e.g. a stock adjustment or count), "accepted" says the shortage is accepted.
+ * sale can be reviewed (atomic: two reviewers can't both decide).
+ *  - "stock_corrected" says someone fixed the stock (e.g. a stock adjustment
+ *    or count), "accepted" says the sale is fine as it is. Neither changes
+ *    stock. For a sold_before_count sale both need leaveStock: true, else 409
+ *    APP_UPDATE_NEEDED: an old app does not know the stock is wrong.
+ *  - "stock_put_back" (sold_before_count only) puts the counted goods back in
+ *    the same transaction, see services/soldBeforeCount.js. Returns or a
+ *    second decision can't repeat it.
  *
  * Anyone but the owner (role "admin") gets 403 for a sale with an
  * OWNER_ONLY_REASONS reason (REVIEW_OWNER_ONLY) and for a sale they made
@@ -483,36 +501,68 @@ export const STOCK_CORRECTED_NEEDS_SHORT =
  */
 const HAS_SHORT_STOCK = { $or: [{ reviewReasons: "short_stock" }, { reviewReasons: { $exists: false } }] };
 
-export async function reviewSale({ organizationId, saleId, allowedBranchId, userId, role, resolution, note }) {
+export async function reviewSale(input) {
+    if (input.resolution !== "stock_put_back") return decide(input, null);
+
+    return runInTransaction(async (session) => {
+        const sale = await decide(input, session); // first: a second put-back stops here
+        const items = (await stillToPutBack([sale], session)).get(String(sale._id));
+        if (!items.length) {
+            throw new AppError(400, "There is no stock to put back for this sale. Leave the stock as it is instead.",
+                { code: "BUSINESS_RULE", field: "resolution" });
+        }
+        await putStockBack({ sale, items, userId: input.userId, session });
+        sale.countedItems = items; // what was really put back
+        await sale.save({ session });
+        return sale;
+    });
+}
+
+/** Claim the pending sale with the decision, or throw why it can't be decided like this. */
+async function decide({ organizationId, saleId, allowedBranchId, userId, role, resolution, note, leaveStock = false }, session) {
     const isOwner = role === "admin";
     const filter = { _id: saleId, organizationId, needsReview: true };
     if (allowedBranchId) filter.branchId = allowedBranchId;
+    const putBack = resolution === "stock_put_back";
 
     const updated = await Sale.findOneAndUpdate(
         {
             ...filter,
             reviewStatus: "pending",
-            ...(isOwner ? {} : { createdBy: { $ne: userId }, reviewReasons: { $nin: OWNER_ONLY_REASONS } }),
-            ...(resolution === "stock_corrected" ? HAS_SHORT_STOCK : {}),
+            $and: [
+                {},
+                ...(isOwner ? [] : [{ createdBy: { $ne: userId }, reviewReasons: { $nin: OWNER_ONLY_REASONS } }]),
+                ...(resolution === "stock_corrected" ? [HAS_SHORT_STOCK] : []),
+                ...(putBack ? [{ reviewReasons: SOLD_BEFORE_COUNT }] : []),
+                ...(!putBack && !leaveStock ? [{ reviewReasons: { $ne: SOLD_BEFORE_COUNT } }] : []),
+            ],
         },
         { $set: { reviewStatus: resolution, reviewedBy: userId, reviewedAt: new Date(), reviewNote: note || null } },
-        { returnDocument: "after" }
+        { returnDocument: "after", session }
     );
     if (updated) return updated;
 
-    const existing = await Sale.findOne(filter).select("reviewStatus reviewReasons createdBy").lean();
+    const existing = await Sale.findOne(filter).select("reviewStatus reviewReasons createdBy").session(session).lean();
     if (!existing) throw new AppError(404, "Sale not found or does not need review");
     if (existing.reviewStatus !== "pending") {
         throw new AppError(409, `This sale was already reviewed (${existing.reviewStatus})`);
     }
+    const reasons = existing.reviewReasons;
     if (!isOwner) {
-        if (existing.reviewReasons?.some((r) => OWNER_ONLY_REASONS.includes(r))) {
+        if (reasons?.some((r) => OWNER_ONLY_REASONS.includes(r))) {
             throw new AppError(403, "Only the owner can decide this sale.", { code: "REVIEW_OWNER_ONLY" });
         }
         if (String(existing.createdBy) === String(userId)) {
             throw new AppError(403, "You made this sale, so someone else must check it.", { code: "REVIEW_OWN_SALE" });
         }
     }
-    // Still pending and allowed, so the short_stock condition is what failed.
-    throw new AppError(400, STOCK_CORRECTED_NEEDS_SHORT, { code: "BUSINESS_RULE", field: "resolution" });
+    if (putBack) {
+        throw new AppError(400, "Only a sale made before a stock count can have its stock put back.",
+            { code: "BUSINESS_RULE", field: "resolution" });
+    }
+    if (resolution === "stock_corrected" && reasons && !reasons.includes("short_stock")) {
+        throw new AppError(400, STOCK_CORRECTED_NEEDS_SHORT, { code: "BUSINESS_RULE", field: "resolution" });
+    }
+    // Still pending and allowed, so leaveStock is what is missing.
+    throw new AppError(409, "Please update the app to decide this sale", { code: "APP_UPDATE_NEEDED" });
 }

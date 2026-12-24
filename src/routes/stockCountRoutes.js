@@ -20,13 +20,15 @@ stockCountRouter.get("/stock-counts", authentication, staff, checkPermission("st
 // GET /api/v1/stock-counts/:id
 stockCountRouter.get("/stock-counts/:id", authentication, staff, checkPermission("stockCounts", "view"), branchScope, getStockCountById);
 
-// PUT /api/v1/stock-counts/:id/lines — save counted quantities while draft
+// PUT /api/v1/stock-counts/:id/lines — save counted quantities while draft:
+// { itemId, countedQuantity, secondsSinceFirstEdit?, secondsSinceLastEdit?, recount? }
 stockCountRouter.put("/stock-counts/:id/lines", authentication, staff, checkPermission("stockCounts", "create"), branchScope, saveStockCountLines);
 
-// POST /api/v1/stock-counts/:id/submit — snapshot expected quantities
+// POST /api/v1/stock-counts/:id/submit — works out expected quantities (stock now − moved after counting)
 stockCountRouter.post("/stock-counts/:id/submit", authentication, staff, checkPermission("stockCounts", "create"), branchScope, submitStockCount);
 
-// POST /api/v1/stock-counts/:id/approve — owner only; applies count_correction adjustments
+// POST /api/v1/stock-counts/:id/approve — owner only; works the lines out again, applies count_correction
+// adjustments; data.changedSinceSubmit = lines whose difference changed since submit
 stockCountRouter.post("/stock-counts/:id/approve", authentication, authorization("admin"), checkPermission("stockCounts", "approve"), branchScope, approveStockCount);
 
 // POST /api/v1/stock-counts/:id/reject — owner only

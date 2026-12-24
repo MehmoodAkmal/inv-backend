@@ -1,23 +1,28 @@
 import joi from "joi";
 import StockCount from "../Schemas/stockCount.js";
 import * as stockCountService from "../services/stockCountService.js";
+import { isCounted } from "../services/countMovements.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { sendError, AppError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
 import { qtyOrZero } from "../utils/quantity.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
 
+/** Counts saved before these line fields existed answer with the same keys. */
+const lineDefaults = { countedAt: null, firstCountedAt: null, movedAfterCount: 0, countAgain: false };
+const withLineDefaults = (count) => count && { ...count, lines: count.lines.map((l) => ({ ...lineDefaults, ...l })) };
+
 /** Re-read a count with branch, category and people as names, like GET /stock-counts/:id. */
 async function withNames(count) {
     if (!count?._id) return count;
-    return StockCount.findById(count._id)
+    return withLineDefaults(await StockCount.findById(count._id)
         .populate("branchId", "name")
         .populate("categoryId", "name")
         .populate("createdBy", "firstName lastName")
         .populate("submittedBy", "firstName lastName")
         .populate("approvedBy", "firstName lastName")
         .populate("rejectedBy", "firstName lastName")
-        .lean();
+        .lean());
 }
 
 
@@ -30,7 +35,13 @@ const createSchema = joi.object({
 const linesArray = joi.array().items(joi.object({
     itemId:          objectId().required(),
     countedQuantity: qtyOrZero().allow(null).required(),
-})).min(1).unique("itemId").required();
+    // How long ago the number was first and last edited, always together.
+    secondsSinceFirstEdit: joi.number().integer().min(0).optional(),
+    secondsSinceLastEdit:  joi.number().integer().min(0)
+        .when("secondsSinceFirstEdit", { is: joi.exist(), then: joi.number().max(joi.ref("secondsSinceFirstEdit")) })
+        .messages({ "number.max": "secondsSinceLastEdit cannot be more than secondsSinceFirstEdit" }),
+    recount: joi.boolean().optional(),
+}).and("secondsSinceFirstEdit", "secondsSinceLastEdit").with("recount", "secondsSinceLastEdit")).min(1).unique("itemId").required();
 
 const rejectSchema = joi.object({
     reason: joi.string().max(500).optional().allow("", null),
@@ -63,7 +74,7 @@ export const createStockCount = async (req, res) => {
     }
 };
 
-// PUT /stock-counts/:id/lines — body: [{ itemId, countedQuantity }] or { lines: [...] }
+// PUT /stock-counts/:id/lines — body: { lines: [...] } or the array itself
 export const saveStockCountLines = async (req, res) => {
     try {
         assertId(req.params.id, "Stock count");
@@ -104,12 +115,13 @@ export const submitStockCount = async (req, res) => {
 export const approveStockCount = async (req, res) => {
     try {
         assertId(req.params.id, "Stock count");
-        const count = await stockCountService.approveCount({
+        const { count, changedSinceSubmit } = await stockCountService.approveCount({
             organizationId: req.user.organizationId,
             userId: req.user.id,
             countId: req.params.id,
         });
-        return res.status(200).json({ success: true, message: "Stock count approved; stock corrected", data: await withNames(count) });
+        return res.status(200).json({ success: true, message: "Stock count approved; stock corrected",
+            data: { ...(await withNames(count)), changedSinceSubmit } });
     } catch (err) {
         return sendError(res, err, "approveStockCount");
     }
@@ -164,7 +176,7 @@ export const getStockCounts = async (req, res) => {
         const data = docs.map(({ lines = [], ...rest }) => ({
             ...rest,
             lineCount: lines.length,
-            countedCount: lines.filter((l) => l.countedQuantity !== null && l.countedQuantity !== undefined).length,
+            countedCount: lines.filter(isCounted).length,
             differenceCount: lines.filter((l) => l.difference !== null && l.difference !== undefined && l.difference !== 0).length,
         }));
 
@@ -194,7 +206,7 @@ export const getStockCountById = async (req, res) => {
             .populate("rejectedBy", "firstName lastName")
             .lean();
         if (!count) throw new AppError(404, "Stock count not found");
-        return res.status(200).json({ success: true, message: "Stock count fetched successfully", data: count });
+        return res.status(200).json({ success: true, message: "Stock count fetched successfully", data: withLineDefaults(count) });
     } catch (err) {
         return sendError(res, err, "getStockCountById");
     }

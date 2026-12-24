@@ -33,8 +33,10 @@ function movementNote(adj) {
  * transaction: change stock, write the movement and fill the applied fields
  * on `adj` (not saved here). Throws AppError 400 when a removal is larger
  * than the stock now in the branch.
+ * lots: [{ quantity, costPrice }] for an addition whose goods had several
+ * costs (they add up to quantityChange); default is one lot at adj.unitCost.
  */
-export async function applyAdjustmentStock(adj, item, userId, session, { skipPost = false } = {}) {
+export async function applyAdjustmentStock(adj, item, userId, session, { skipPost = false, lots = null } = {}) {
     const qty = roundQty(Math.abs(adj.quantityChange));
     let result;
     let batchId = null;
@@ -50,14 +52,14 @@ export async function applyAdjustmentStock(adj, item, userId, session, { skipPos
             organizationId: adj.organizationId,
             branchId: adj.branchId,
             itemId: item._id,
-            lots: [{ quantity: qty, costPrice: adj.unitCost }],
+            lots: lots ?? [{ quantity: qty, costPrice: adj.unitCost }],
             batchPrefix: "ADJ",
             note: movementNote(adj),
             userId,
             session,
         });
         result = added;
-        batchId = added.batches[0]._id;
+        batchId = added.batches.length === 1 ? added.batches[0]._id : null;
         adj.batchAllocations = added.batches.map((b) => ({
             batchId: b._id, batchNumber: b.batchNumber, quantity: b.initialQuantity, costPrice: b.costPrice,
         }));

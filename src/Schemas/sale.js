@@ -191,15 +191,29 @@ const saleSchema = new mongoose.Schema({
     // day that was already closed (day_closed, see afterDayClose), broke a
     // discount rule (discount_high, below_cost), arrived more than 7 days
     // late (late_sync), was sold in a branch that is not the seller's own
-    // (other_branch) or in a branch that is closed now (branch_closed).
+    // (other_branch) or in a branch that is closed now (branch_closed), or
+    // was made before a stock count that was already approved when it arrived
+    // (sold_before_count, see countedItems).
     needsReview:  { type: Boolean, default: false },
     reviewReasons: {
         type: [{
             type: String,
             enum: [
                 "short_stock", "price_changed", "day_closed", "discount_high", "below_cost",
-                "late_sync", "other_branch", "branch_closed",
+                "late_sync", "other_branch", "branch_closed", "sold_before_count",
             ],
+        }],
+        default: undefined,
+    },
+    // Only with "sold_before_count": what the sale took from stock (never the
+    // short part) of products counted after it was made. Can be empty.
+    countedItems: {
+        type: [{
+            _id: false,
+            itemId:    { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
+            itemName:  { type: String, required: true, trim: true },
+            quantity:  { type: Number, required: true },
+            countedAt: { type: Date, required: true },
         }],
         default: undefined,
     },
@@ -208,7 +222,7 @@ const saleSchema = new mongoose.Schema({
     afterDayClose: { type: Boolean },
     reviewStatus: {
         type: String,
-        enum: ["pending", "stock_corrected", "accepted", null],
+        enum: ["pending", "stock_corrected", "accepted", "stock_put_back", null],
         default: null,
     },
     reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
