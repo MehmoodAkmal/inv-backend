@@ -1,5 +1,5 @@
 export const authorization = (...allowedRoles) => {
-    return (req , res , next) => {
+    const guard = (req , res , next) => {
         if(!allowedRoles.includes(req.user.role)){
             return res.status(403).json({
                 success: false,
@@ -9,4 +9,6 @@ export const authorization = (...allowedRoles) => {
         next();
 
     }
+    // Read by utils/unusedPermissions.js
+    return Object.assign(guard, { allowedRoles });
 };

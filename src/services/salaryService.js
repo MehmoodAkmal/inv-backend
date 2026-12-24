@@ -39,6 +39,16 @@ export function assertNotOverpaid({ monthlySalary, existingTotal, amount, isBonu
 }
 
 /**
+ * Nobody but the owner records or reverses their own salary: 403
+ * SALARY_OWN_RECORD. Matched on the login linked to the employee record.
+ */
+export function assertNotOwnSalary({ isOwner, userId, employee, message }) {
+    if (!isOwner && employee?.userId && String(employee.userId) === String(userId)) {
+        throw new AppError(403, message, { code: "SALARY_OWN_RECORD" });
+    }
+}
+
+/**
  * Reverse one payout of a month's salary record (correction). Runs inside the
  * caller's transaction `session`. The payout keeps its place (marked
  * reversedAt/By/Reason) and a NEGATIVE entry of the same amount, branch and
@@ -52,9 +62,13 @@ export function assertNotOverpaid({ monthlySalary, existingTotal, amount, isBonu
  */
 export async function reversePayout({ organizationId, salaryId, paymentIndex, reason, userId, branchLock = null, session }) {
     const record = await SalaryPayment.findOne({ _id: salaryId, organizationId }, null, { session }).populate({
-        path: "employeeId", select: "monthlySalary", options: { session },
+        path: "employeeId", select: "monthlySalary userId", options: { session },
     });
     if (!record) throw new AppError(404, "Salary record not found");
+    assertNotOwnSalary({
+        isOwner: !branchLock, userId, employee: record.employeeId,
+        message: "You can't reverse your own salary payment. Ask the owner to do it.",
+    });
     if (branchLock && String(record.branchId) !== String(branchLock)) {
         throw new AppError(403, "You can only correct salary payments of your branch");
     }

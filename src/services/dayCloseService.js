@@ -340,6 +340,8 @@ function shape(doc) {
         // Step B fields; absent (undefined) on closes saved before Step B.
         openingCash: doc.openingCash,
         openingFrom: doc.openingFrom,
+        // null on closes saved before it was kept, and when there was nothing to suggest.
+        openingSuggested: doc.openingSuggested ?? null,
         leftInDrawer: doc.leftInDrawer,
         handedOver: doc.handedOver,
         // General ledger 2c: the account the handed-over cash went to; null = "Cash with owner".
@@ -379,7 +381,7 @@ function closedConflict(existing, date) {
 function attemptSnapshot(doc) {
     const keys = [
         "expectedCash", "countedCash", "difference", "breakdown", "detail", "expensesIncluded",
-        "openingCash", "openingFrom", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
+        "openingCash", "openingFrom", "openingSuggested", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
         "closedBy", "closedAt", "status", "decidedBy", "decidedAt", "decisionNote",
     ];
     const snap = {};
@@ -394,6 +396,9 @@ function attemptSnapshot(doc) {
  * document: its old figures and decision are pushed into attempts[].
  * 409 when the day is pending (PENDING_MESSAGE) or already closed.
  * openingCash missing (old app) → the suggested opening, or 0.
+ * openingCash more than DIFF_REASON_THRESHOLD away from the suggested opening
+ * (worked out here, never sent by the app) needs a note: 400
+ * OPENING_NOTE_REQUIRED. openingSuggested is stored with the close.
  * leftInDrawer optional; when given 0 ≤ left ≤ counted, handedOver = counted − left.
  * |difference| > DIFF_REASON_THRESHOLD needs a note.
  * handedToAccountId (General ledger 2c): where the handed-over cash went.
@@ -435,6 +440,13 @@ export async function closeDay({
     const expected = round2(opening + exp.expectedCash);
     const difference = round2(counted - expected);
     const reason = typeof note === "string" ? note.trim() : "";
+    // A lower opening would hide cash missing overnight: the difference stays 0.
+    if (exp.openingSuggested !== null && !reason
+        && Math.abs(round2(opening - exp.openingSuggested)) > DIFF_REASON_THRESHOLD) {
+        throw new AppError(400,
+            `Please write a note: the opening cash is Rs ${opening}, but Rs ${exp.openingSuggested} was left in the drawer at the last close`,
+            { code: "OPENING_NOTE_REQUIRED", field: "note" });
+    }
     if (Math.abs(difference) > DIFF_REASON_THRESHOLD && !reason) {
         throw new AppError(400, `Please write a reason: the cash is more than Rs ${DIFF_REASON_THRESHOLD} off`,
             { code: "BUSINESS_RULE", field: "note" });
@@ -452,6 +464,7 @@ export async function closeDay({
         expensesIncluded: exp.expensesIncluded,
         openingCash: opening,
         openingFrom: exp.openingFrom,
+        openingSuggested: exp.openingSuggested,
         leftInDrawer: left,
         handedOver,
         detail: exp.detail,

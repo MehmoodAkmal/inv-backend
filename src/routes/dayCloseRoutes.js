@@ -48,6 +48,8 @@ dayCloseRouter.get("/day-close/expected", ...staff("dayClose", "view"), getExpec
 //   Day already closed → 409 ("<date> is already closed for this branch", or
 //   "This day is waiting for the owner's OK" when pending). A sent-back (rejected)
 //   day can be closed again: the old figures move to attempts[].
+//   openingCash more than Rs 500 away from openingSuggested without a note → 400
+//   OPENING_NOTE_REQUIRED, errors { note }. The record keeps openingSuggested (or null).
 //   201 data { id, branchId, branchName, date, expectedCash, countedCash, difference (counted − expected),
 //              breakdown, expensesIncluded, detail, note, closedBy, closedAt,
 //              status, decidedBy, decidedAt, decisionNote, attempts }

@@ -4,6 +4,7 @@ import Category from "../Schemas/category.js";
 import { AppError, sendError } from "../utils/transaction.js";
 import { objectId } from "../utils/controllerHelpers.js";
 import { trimReport } from "../utils/features.js";
+import { canSeeCost } from "../utils/costVisibility.js";
 import {
     PERIOD_TYPES, PeriodError, resolvePeriod, previousPeriod, sameLastYear, periodJSON, todayLocal,
 } from "../utils/period.js";
@@ -94,17 +95,23 @@ export function canSeeProfit(req) {
     return req.user?.role === "admin" || Boolean(req.permissions?.reports?.profitLoss);
 }
 
-export function withoutProfit(value) {
-    if (Array.isArray(value)) return value.map(withoutProfit);
+/** `value` without `keys`, at any depth. */
+function withoutKeys(value, keys) {
+    if (Array.isArray(value)) return value.map((v) => withoutKeys(v, keys));
     if (value && typeof value === "object" && !(value instanceof Date)) {
         const out = {};
         for (const [k, v] of Object.entries(value)) {
-            if (!PROFIT_KEYS.has(k)) out[k] = withoutProfit(v);
+            if (!keys.has(k)) out[k] = withoutKeys(v, keys);
         }
         return out;
     }
     return value;
 }
+
+export const withoutProfit = (value) => withoutKeys(value, PROFIT_KEYS);
+
+/** Stock report figures that give away the purchase cost (value / units = cost). */
+const STOCK_VALUE_KEYS = new Set(["stockValue", "value", "valueAdded", "valueRemoved"]);
 
 const forViewer = (req, result) => (canSeeProfit(req)
     ? result
@@ -145,6 +152,11 @@ export const getPeriodProfitLoss = handle("getPeriodProfitLoss", async (req, res
 export const getStockReport = handle("getStockReport", async (req, res) => {
     const q = await readQuery(req);
     const result = await reports.stockReport(q);
+    if (!(await canSeeCost(req))) {
+        // Slow movers come ranked by value; without it, rank them by quantity
+        result.data.onHand.slowMovers.sort((a, b) => b.quantity - a.quantity);
+        for (const side of ["data", "compare"]) result[side] = withoutKeys(result[side], STOCK_VALUE_KEYS);
+    }
     return respond(res, "Stock report generated", q, result);
 });
 

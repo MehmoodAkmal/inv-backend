@@ -16,6 +16,10 @@ import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { subscriptionSummary } from "../utils/subscriptionAccess.js";
 
+const STAFF_ROLES = ["manager", "cashier"];
+const tidyName = (name) => String(name ?? "").trim().replace(/\s+/g, " ");
+const sameName = (a, b) => tidyName(a) === tidyName(b);
+
 /**
  * GET /account/subscription
  * The caller's subscription summary, already computed by the authentication
@@ -33,6 +37,7 @@ export const getAccountSubscription = (req, res) => {
  * GET /account/profile
  * Retrieves full profile details for the authenticated user,
  * including linked branch, organization, and employee metadata if applicable.
+ * `employee` is absent when no employee record is linked to this login.
  */
 export const getAccountProfile = async (req, res) => {
   try {
@@ -44,12 +49,8 @@ export const getAccountProfile = async (req, res) => {
     const [branch, organization, employee] = await Promise.all([
       user.branchId ? Branch.findById(user.branchId).lean() : null,
       user.organizationId ? Organization.findById(user.organizationId).lean() : null,
-      Employee.findOne({
-        $or: [
-          { userId: user._id },
-          ...(user.organizationId ? [{ organizationId: user.organizationId, name: `${user.firstName} ${user.lastName}`.trim() }] : [])
-        ]
-      }).lean(),
+      // The linked login only, never the name: a namesake's salary must not show
+      Employee.findOne({ userId: user._id }).lean(),
     ]);
 
     return res.status(200).json({
@@ -89,14 +90,16 @@ export const getAccountProfile = async (req, res) => {
               discountLimitCashier: organization.discountLimitCashier ?? 5,
             }
           : null,
-        employee: employee
+        ...(employee
           ? {
-              id: employee._id,
-              designation: employee.designation,
-              phone: employee.phone,
-              monthlySalary: employee.monthlySalary,
+              employee: {
+                id: employee._id,
+                designation: employee.designation,
+                phone: employee.phone,
+                monthlySalary: employee.monthlySalary,
+              },
             }
-          : null,
+          : {}),
       },
     });
   } catch (error) {
@@ -109,6 +112,8 @@ export const getAccountProfile = async (req, res) => {
  * PUT /account/profile
  * Updates the user's first name, last name, email, and phone.
  * Synchronizes linked employee records and returns the updated user context.
+ * Staff cannot change their own name (403 NAME_OWNER_ONLY, nothing is saved):
+ * it is on every sale and day close they made. The same name again is fine.
  */
 export const updateAccountProfile = async (req, res) => {
   try {
@@ -132,20 +137,28 @@ export const updateAccountProfile = async (req, res) => {
       return res.status(404).json({ success: false, message: "User account not found" });
     }
 
-    user.firstName = firstName;
-    user.lastName = lastName;
+    const isStaff = STAFF_ROLES.includes(user.role);
+    if (isStaff && (!sameName(user.firstName, firstName) || !sameName(user.lastName, lastName))) {
+      return fail(res, 403, "Only the owner can change your name. Ask the owner to change it on the Team page.",
+        { code: "NAME_OWNER_ONLY" });
+    }
+    if (!isStaff) {
+      user.firstName = firstName;
+      user.lastName = lastName;
+    }
     user.email = email.toLowerCase();
     // Checked only when the phone changed (an old bad number never blocks other edits).
     const newPhone = resolvePhoneUpdate(user.phone, phone);
     if (newPhone !== undefined) user.phone = newPhone;
     await user.save();
 
-    // Synchronize linked employee name and phone if one exists
+    // Synchronize linked employee name and phone if one exists (the name on
+    // the payroll is the owner's too, so a staff save only carries the phone)
     try {
       await Employee.updateMany(
         { userId: user._id },
         {
-          name: `${firstName} ${lastName}`.trim(),
+          ...(isStaff ? {} : { name: `${firstName} ${lastName}`.trim() }),
           ...(newPhone ? { phone: newPhone } : {}),
         }
       );

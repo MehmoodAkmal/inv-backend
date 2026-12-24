@@ -9,7 +9,7 @@ import { closedToday, logNowChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
 import { post } from "../services/ledger/postingService.js";
 import { salaryDraft } from "../services/ledger/rules.js";
-import { assertNotOverpaid, reversePayout, salaryStatus } from "../services/salaryService.js";
+import { assertNotOverpaid, assertNotOwnSalary, reversePayout, salaryStatus } from "../services/salaryService.js";
 
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
@@ -31,6 +31,11 @@ export const recordSalaryPayment = async (req, res) => {
             const msg = "Employee not found or does not belong to your organization";
             return fail(res, 400, msg, { code: "BUSINESS_RULE", errors: { employeeId: msg } });
         }
+
+        assertNotOwnSalary({
+            isOwner: role === "admin", userId, employee,
+            message: "You can't record your own salary. Ask the owner to record it.",
+        });
 
         // Manager and cashier can only pay employees from their own branch
         if (role !== "admin") {

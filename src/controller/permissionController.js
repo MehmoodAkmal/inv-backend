@@ -8,6 +8,7 @@ import mongoose from "mongoose";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
 import { fail } from "../utils/controllerHelpers.js";
 import { keepHiddenPermissions, visibleCatalog, visiblePermissions } from "../utils/features.js";
+import { unusedPermissions } from "../utils/unusedPermissions.js";
 
 const STAFF_ROLES = ["manager", "cashier"];
 
@@ -86,6 +87,7 @@ export const getRolePermissions = async (req, res) => {
             permissions: resolvePermissions(role, roleDefault, null),
             hasCustomDefault: Boolean(roleDefault),
             catalog: visibleCatalog(req.disabledFeatures),
+            notUsed: unusedPermissions(req.app, role, req.disabledFeatures),
         }});
     } catch (error) {
         console.error("getRolePermissions error:", error);
@@ -132,6 +134,7 @@ export const getUserPermissions = async (req, res) => {
             overrides: sanitizePermissions(userOverride?.permissions),
             hasCustomPermissions: Boolean(userOverride),
             catalog: visibleCatalog(req.disabledFeatures),
+            notUsed: unusedPermissions(req.app, user.role, req.disabledFeatures),
         }});
     } catch (error) {
         console.error("getUserPermissions error:", error);

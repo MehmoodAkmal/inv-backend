@@ -132,6 +132,7 @@ export const getCustomerLedger = async (req, res) => {
                     branch:         customer.branchId?.name || null,
                     currentBalance: customer.currentBalance ?? 0,
                     openingBalance: customer.openingBalance ?? 0,
+                    isActive:       customer.isActive !== false,
                     createdAt:      customer.createdAt,
                     updatedAt:      customer.updatedAt,
                 },
@@ -146,10 +147,12 @@ export const getCustomerLedger = async (req, res) => {
 };
 
 // ── 3. getCustomersWithBalance ─────────────────────────────────────────────
+// Switched-off customers who still owe are included (isActive: false on the
+// row), so a debt can never disappear from the list or the total.
 export const getCustomersWithBalance = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
-        const filter = { organizationId, currentBalance: { $gt: 0 }, isActive: true };
+        const filter = { organizationId, currentBalance: { $gt: 0 } };
 
         if (role === "manager" || role === "cashier") {
             const locked = req.allowedBranchId;
