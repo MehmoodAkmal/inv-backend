@@ -5,6 +5,7 @@ import { AppError, runInTransaction } from "../utils/transaction.js";
 import { requireActiveBranch } from "./inventoryCore.js";
 import { addStockInSession } from "./stockService.js";
 import { assertQtyForUnit } from "../utils/quantity.js";
+import { byKey } from "../utils/requestKey.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -129,7 +130,7 @@ export async function createItem(input) {
 }
 
 async function replay(organizationId, idempotencyKey) {
-    const item = await Item.findOne({ organizationId, clientRequestId: idempotencyKey });
+    const item = await Item.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) });
     if (!item) return null;
 
     // The opening stock was the first stock in of each branch, saved in the

@@ -490,7 +490,7 @@ describe("idempotency", () => {
         const k = key();
         const bc = await sysAcct(s.ctx, "bank_charges");
         const dep = await sysAcct(s.ctx, "depreciation");
-        ok(await charge(s, 50, { reason: "first reason", reference: "r1" }, k), 201);
+        const first = ok(await charge(s, 50, { reason: "first reason", reference: "r1" }, k), 201);
         const base = { reason: "first reason", reference: "r1" };
         const variants = [
             { lines: lines([[bc._id, "debit", 51], [s.hbl, "credit", 51]]) },
@@ -504,6 +504,7 @@ describe("idempotency", () => {
             const res = await charge(s, 50, { ...base, ...v }, k);
             assert.equal(res.status, 409, JSON.stringify(v));
             assert.equal(body(res).code, "IDEMPOTENCY_KEY_REUSED");
+            assert.deepEqual(res.body.data, { saved: { _id: first._id, amount: 50, createdAt: first.createdAt } });
         }
         assert.equal(await count(s.ctx), 1);
     });

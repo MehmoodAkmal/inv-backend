@@ -17,6 +17,7 @@ const send = (api, path, body, key) => api.post(path, body, key ? { "Idempotency
 const customer = (ctx) => M("Customer").create({
     organizationId: ctx.org._id, branchId: ctx.branch._id, name: "Rafiq", openingBalance: 5000, currentBalance: 5000,
 });
+const stockOf = async (item, branch) => (await M("Stock").findOne({ itemId: item._id, branchId: branch._id }).lean()).quantity;
 
 /**
  * Each form: setup(ctx) gives { path, body, changed (another amount), amounts
@@ -97,6 +98,49 @@ const FORMS = {
             };
         },
     },
+    "stock in": {
+        view: ["stock", "view"], right: ["stock", "addPurchase"], recordId: (d) => d.batch._id,
+        hidden: (_id) => ({ batch: { _id }, replayed: true }),
+        async setup(ctx) {
+            const item = await createItem(ctx);
+            const body = { branchId: id(ctx.branch), itemId: item._id, quantity: 10, costPrice: 100 };
+            return {
+                path: "/stock/add", body, changed: { ...body, quantity: 11 }, amount: 10,
+                count: () => M("StockBatch").countDocuments({ itemId: item._id }),
+                effect: () => stockOf(item, ctx.branch), once: 10, twice: 20,
+            };
+        },
+    },
+    "sale return": {
+        view: ["sales", "view"], right: ["returns", "create"], recordId: (d) => d._id,
+        async setup(ctx) {
+            const item = await createItem(ctx);
+            await stockIn(ctx, item._id, 50, 100);
+            const sale = (await ctx.api.post("/sales", cashSale(ctx, item._id, 10))).body.data;
+            const body = { items: [{ itemId: item._id, quantity: 2 }] };
+            return {
+                path: `/sales/${sale._id}/returns`, body, changed: { items: [{ itemId: item._id, quantity: 3 }] }, amount: 300,
+                all: { items: [{ itemId: item._id, quantity: 10 }] },
+                count: () => M("SaleReturn").countDocuments({ saleId: sale._id }),
+                effect: () => stockOf(item, ctx.branch), once: 42, twice: 44,
+            };
+        },
+    },
+    "stock transfer": {
+        view: ["transfers", "view"], right: ["transfers", "send"], recordId: (d) => d._id,
+        async setup(ctx) {
+            const item = await createItem(ctx);
+            await stockIn(ctx, item._id, 50, 100);
+            const to = await addBranch(ctx, `Branch ${++n}`);
+            const body = { fromBranchId: id(ctx.branch), toBranchId: id(to), items: [{ itemId: item._id, quantity: 3 }] };
+            return {
+                path: "/transfers", body, changed: { ...body, items: [{ itemId: item._id, quantity: 4 }] }, amount: null, to,
+                all: { ...body, items: [{ itemId: item._id, quantity: 50 }] },
+                count: () => M("StockTransfer").countDocuments({ organizationId: ctx.org._id }),
+                effect: () => stockOf(item, ctx.branch), once: 47, twice: 44,
+            };
+        },
+    },
 };
 
 const setRights = (ctx, who, role, permissions) =>
@@ -120,7 +164,7 @@ for (const [name, form] of Object.entries(FORMS)) {
             const key = newKey();
             const a = await send(ctx.api, f.path, f.body, key);
             assert.equal(a.status, 201, a.body.message);
-            assert.equal("replayed" in a.body, false, "a first save answers as before");
+            assert.ok(!a.body.replayed, "a first save is not a replay");
             const b = await send(ctx.api, f.path, f.body, key);
             assert.equal(b.status, 200, b.body.message);
             assert.equal(b.body.success, true);
@@ -181,7 +225,7 @@ for (const [name, form] of Object.entries(FORMS)) {
             for (let i = 0; i < 2; i += 1) {
                 const r = await send(ctx.api, f.path, f.body);
                 assert.ok([200, 201].includes(r.status), r.body.message);
-                assert.equal("replayed" in r.body, false);
+                assert.ok(!r.body.replayed);
                 assert.equal(JSON.stringify(r.body).includes("clientRequest"), false);
             }
             assert.equal(await f.count(), 2);
@@ -205,7 +249,7 @@ for (const [name, form] of Object.entries(FORMS)) {
             const f = await form.setup(ctx);
             const key = newKey();
             await send(ctx.api, f.path, f.body, key);
-            const models = ["Sale", "LedgerEntry", "SupplierLedger", "Expense", "StockAdjustment"];
+            const models = ["Sale", "LedgerEntry", "SupplierLedger", "Expense", "StockAdjustment", "StockBatch", "SaleReturn", "StockTransfer"];
             for (const m of models) await M(m).collection.updateMany({ organizationId: ctx.org._id }, { $unset: { clientRequestHash: "" } });
             await M("SalaryPayment").collection.updateMany({ organizationId: ctx.org._id }, { $unset: { "payments.$[].clientRequestHash": "" } });
             const again = await send(ctx.api, f.path, f.changed, key);
@@ -228,7 +272,10 @@ for (const [name, form] of Object.entries(FORMS)) {
             const key = newKey();
             const a = await send(ctx.api, f.path, f.body, key);
             const recordId = form.recordId(a.body.data);
-            const rights = (view) => ({ [form.right[0]]: { [form.right[1]]: true, [form.view[1]]: view } });
+            const rights = (view) => ({
+                [form.right[0]]: { [form.right[1]]: true },
+                [form.view[0]]: { [form.view[1]]: view, ...(form.right[0] === form.view[0] ? { [form.right[1]]: true } : {}) },
+            });
 
             const seer = await staffUser(ctx, "manager", ctx.branch._id);
             await setRights(ctx, seer, "manager", rights(true));
@@ -242,7 +289,7 @@ for (const [name, form] of Object.entries(FORMS)) {
             await setRights(ctx, blind, "manager", rights(false));
             const bare = await send(blind.api, f.path, f.body, key);
             assert.equal(bare.status, 200, bare.body.message);
-            assert.deepEqual(bare.body.data, a.body.data.entry ? { entry: { _id: recordId } } : { _id: recordId });
+            assert.deepEqual(bare.body.data, form.hidden ? form.hidden(recordId) : a.body.data.entry ? { entry: { _id: recordId } } : { _id: recordId });
             const refused = await send(blind.api, f.path, f.changed, key);
             assertReused(refused, null);
             assert.equal(refused.body.data.saved.createdAt, null);
@@ -387,6 +434,49 @@ describe("expense and stock correction before the owner builds the index", () =>
 });
 
 describe("details of one form", () => {
+    for (const name of ["sale return", "stock transfer"]) {
+        test(`${name}: everything there is, sent four times at once: one record, never "not enough"`, async () => {
+            const ctx = await seedOrg();
+            const f = await FORMS[name].setup(ctx);
+            const key = newKey();
+            const all = await Promise.all(Array.from({ length: 4 }, () => send(ctx.api, f.path, f.all, key)));
+            assert.deepEqual(all.map((r) => r.status).sort(), [200, 200, 200, 201], all.map((r) => r.body.message).join(" | "));
+            assert.equal(await f.count(), 1);
+        });
+    }
+
+    test("sale return: another reason, restock or account is another detail; the order of the lines is not", async () => {
+        const ctx = await seedOrg();
+        const [a, b] = [await createItem(ctx), await createItem(ctx)];
+        for (const i of [a, b]) await stockIn(ctx, i._id, 20, 100);
+        const sale = (await ctx.api.post("/sales", {
+            ...cashSale(ctx, a._id, 2), amountPaid: 600,
+            items: [a, b].map((i) => ({ itemId: i._id, quantity: 2, sellingPrice: 150 })),
+        })).body.data;
+        const path = `/sales/${sale._id}/returns`;
+        const body = { items: [a, b].map((i) => ({ itemId: i._id, quantity: 1 })), reasonCode: "notNeeded" };
+        const key = newKey();
+        assert.equal((await send(ctx.api, path, body, key)).status, 201);
+        assert.equal((await send(ctx.api, path, { ...body, items: [...body.items].reverse() }, key)).status, 200);
+        for (const extra of [{ reasonCode: "damaged" }, { restock: false }, { reason: "late" }, { refundAccountId: id(ctx.branch) }]) {
+            assertReused(await send(ctx.api, path, { ...body, ...extra }, key), 300);
+        }
+    });
+
+    test("stock transfer: the receiving branch may see it, a third branch may not", async () => {
+        const ctx = await seedOrg();
+        const f = await FORMS["stock transfer"].setup(ctx);
+        const key = newKey();
+        await send(ctx.api, f.path, f.body, key);
+        const third = await addBranch(ctx, "Third");
+        for (const [branch, sees] of [[f.to, true], [third, false]]) {
+            const manager = await staffUser(ctx, "manager", branch._id);
+            const res = await send(manager.api, f.path, { ...f.body, fromBranchId: id(branch), toBranchId: id(ctx.branch) }, key);
+            assertReused(res, null);
+            assert.equal(res.body.data.saved.createdAt !== null, sees);
+        }
+    });
+
     test("expense: another time on the same day, or no date twice, is the same; another day is not", async () => {
         const ctx = await seedOrg();
         const { date: _date, ...body } = (await FORMS.expense.setup(ctx)).body;

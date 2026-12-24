@@ -7,6 +7,7 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
 import { splitLots } from "./transferLots.js";
 import { assertQtyForUnit, roundQty, QTY_EPS } from "../utils/quantity.js";
+import { assertSameDetails, byKey, fingerprint, idKey, linesKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { post } from "./ledger/postingService.js";
 import { transferSendDraft, transferReceiveDraft, transferCancelDraft } from "./ledger/rules.js";
 
@@ -49,27 +50,34 @@ function makeTransferNumber() {
 
 /** Returns { transfer, replayed }. */
 export async function sendTransfer(input) {
-    const { organizationId, idempotencyKey } = input;
-
-    if (idempotencyKey) {
-        const existing = await StockTransfer.findOne({ organizationId, clientRequestId: idempotencyKey });
-        if (existing) return { transfer: existing, replayed: true };
-    }
-
-    try {
-        const transfer = await runInTransaction((session) => sendInSession(input, session));
-        return { transfer, replayed: false };
-    } catch (err) {
-        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
-            const existing = await StockTransfer.findOne({ organizationId, clientRequestId: idempotencyKey });
-            if (existing) return { transfer: existing, replayed: true };
-        }
-        throw err;
-    }
+    const { organizationId, idempotencyKey, viewer } = input;
+    const hash = fingerprint({
+        fromBranchId: idKey(input.fromBranchId), toBranchId: idKey(input.toBranchId),
+        items: linesKey(input.items), note: textKey(input.note),
+    });
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find: async (session) => {
+            const transfer = await StockTransfer.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
+                .select("+clientRequestHash").session(session);
+            if (!transfer) return null;
+            const { _id, createdAt, sentBy: createdBy, clientRequestHash } = transfer;
+            assertSameDetails({
+                hash, viewer, label: "transfer",
+                saved: {
+                    _id, amount: null, createdAt, createdBy,
+                    branchId: [transfer.fromBranchId, transfer.toBranchId], hash: clientRequestHash,
+                },
+            });
+            return { transfer, replayed: true };
+        },
+        run: async (session) => ({ transfer: await sendInSession({ ...input, requestHash: hash }, session) }),
+    });
 }
 
 async function sendInSession(input, session) {
-    const { organizationId, userId, fromBranchId, toBranchId, items, note, idempotencyKey } = input;
+    const { organizationId, userId, fromBranchId, toBranchId, items, note, idempotencyKey, requestHash } = input;
 
     if (fromBranchId.toString() === toBranchId.toString()) {
         throw new AppError(400, "Sending and receiving branch must be different", {
@@ -140,7 +148,7 @@ async function sendInSession(input, session) {
         note: note || null,
         sentBy: userId,
         sentAt: new Date(),
-        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
     }], { session });
 
     await StockMovement.create(movements, { session, ordered: true });

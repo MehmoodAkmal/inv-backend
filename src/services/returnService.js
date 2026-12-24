@@ -4,7 +4,7 @@ import SaleReturn from "../Schemas/saleReturn.js";
 import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import StockMovement from "../Schemas/stockMovement.js";
-import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { AppError, round2 } from "../utils/transaction.js";
 import Item from "../Schemas/item.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_EPS } from "../utils/quantity.js";
 import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
@@ -14,6 +14,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { returnDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
+import { assertSameDetails, byKey, fingerprint, idKey, linesKey, saveOnce, textKey } from "../utils/requestKey.js";
 
 /**
  * Customer returns against a sale. One transaction per return:
@@ -36,24 +37,29 @@ import { assertFeature } from "../utils/features.js";
  * Returns { saleReturn, replayed }.
  */
 export async function createReturn(input) {
-    const { organizationId, idempotencyKey } = input;
-
-    if (idempotencyKey) {
-        const existing = await SaleReturn.findOne({ organizationId, clientRequestId: idempotencyKey });
-        if (existing) return { saleReturn: existing, replayed: true };
-    }
-    if (input.refundAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "refundAccountId");
-
-    try {
-        const saleReturn = await runInTransaction((session) => createReturnInSession(input, session));
-        return { saleReturn, replayed: false };
-    } catch (err) {
-        if (idempotencyKey && err?.code === 11000 && err.keyPattern?.clientRequestId) {
-            const existing = await SaleReturn.findOne({ organizationId, clientRequestId: idempotencyKey });
-            if (existing) return { saleReturn: existing, replayed: true };
-        }
-        throw err;
-    }
+    const { organizationId, idempotencyKey, viewer } = input;
+    const hash = fingerprint({
+        saleId: idKey(input.saleId), items: linesKey(input.items), reason: textKey(input.reason), note: textKey(input.note),
+        restock: input.restock ?? null, reasonCode: input.reasonCode ?? null, refundAccountId: idKey(input.refundAccountId),
+    });
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find: async (session) => {
+            const saleReturn = await SaleReturn.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
+                .select("+clientRequestHash").session(session);
+            if (!saleReturn) return null;
+            const { _id, totalRefund: amount, createdAt, createdBy, branchId, clientRequestHash } = saleReturn;
+            assertSameDetails({
+                hash, viewer, label: "return", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+            });
+            return { saleReturn, replayed: true };
+        },
+        before: () => {
+            if (input.refundAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "refundAccountId");
+        },
+        run: async (session) => ({ saleReturn: await createReturnInSession({ ...input, requestHash: hash }, session) }),
+    });
 }
 
 /**
@@ -92,7 +98,7 @@ function returnLots(line, alreadyReturned, qty) {
 
 async function createReturnInSession(input, session) {
     const {
-        organizationId, userId, saleId, items, reason, note, idempotencyKey, allowedBranchId,
+        organizationId, userId, saleId, items, reason, note, idempotencyKey, requestHash, allowedBranchId,
         refundAccountId = null, reasonCode = null,
     } = input;
     // Goods back on the shelf? Explicit choice wins; otherwise damaged / expired are written off.
@@ -316,7 +322,7 @@ async function createReturnInSession(input, session) {
         ...(reasonCode ? { reasonCode } : {}),
         ...(restock ? {} : { restocked: false, writtenOffCost: totalCost }),
         ...(refundFrom ? { refundAccountId: refundFrom } : {}),
-        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 

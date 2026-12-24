@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { AppError, runInTransaction } from "./transaction.js";
+import { roundQty } from "./quantity.js";
 
 /**
  * One Idempotency-Key = one record, for the forms that send a key per open
@@ -21,6 +22,8 @@ export const fingerprint = (details) => crypto.createHash("sha256").update(JSON.
 /** Ids and texts written the same way every time: absent, null and "" are the same. */
 export const idKey = (id) => (id ? String(id).toLowerCase() : null);
 export const textKey = (text) => String(text ?? "").trim() || null;
+/** Lines of { itemId, quantity }, each item once, in any order. */
+export const linesKey = (lines) => lines.map((l) => [idKey(l.itemId), roundQty(l.quantity)]).sort();
 
 /**
  * The clientRequestId filter. $type looks redundant but is needed: the index is
@@ -75,10 +78,16 @@ export function viewerOf(req, module, action, { anyBranch = false } = {}) {
     };
 }
 
-/** May this person see the saved record? The one who made it always may. */
+/** The viewer of a route only the owner can call. */
+export const OWNER_VIEWER = Object.freeze({ anyBranch: true, canView: true });
+
+/**
+ * May this person see the saved record? The one who made it always may.
+ * branchId can be a list: a transfer belongs to two branches.
+ */
 export function maySee(viewer, { createdBy, branchId }) {
     if (createdBy && String(createdBy) === viewer.userId) return true;
-    return viewer.canView && (viewer.anyBranch || idKey(branchId) === viewer.branchId);
+    return viewer.canView && (viewer.anyBranch || [].concat(branchId).some((b) => idKey(b) === viewer.branchId));
 }
 
 /**
@@ -90,7 +99,7 @@ export function assertSameDetails({ hash, saved, label, viewer }) {
     if (!saved.hash || saved.hash === hash) return;
     const visible = maySee(viewer, saved);
     const amount = visible ? saved.amount : null;
-    const shown = visible ? ` (${Number(amount).toLocaleString("en-PK", { maximumFractionDigits: 3 })})` : "";
+    const shown = amount !== null ? ` (${Number(amount).toLocaleString("en-PK", { maximumFractionDigits: 3 })})` : "";
     throw new AppError(409, `This ${label} was already saved${shown}, with other details. Nothing was changed.`, {
         code: "IDEMPOTENCY_KEY_REUSED",
         details: { data: { saved: { _id: saved._id, amount, createdAt: visible ? saved.createdAt : null } } },

@@ -7,6 +7,7 @@ import { objectId, assertId, resolveBranch, failValidation } from "../utils/cont
 import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
 import { canSeeCost, stripReturnCost, stripWhen } from "../utils/costVisibility.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 
 const createSchema = joi.object({
     items: joi.array().items(joi.object({
@@ -33,6 +34,7 @@ export const createSaleReturn = async (req, res) => {
         const { error, value } = validateInput(createSchema, req.body);
         if (error) return failValidation(res, error);
 
+        const viewer = viewerOf(req, "sales", "view");
         const { saleReturn, replayed } = await returnService.createReturn({
             organizationId: req.user.organizationId,
             userId: req.user.id,
@@ -45,13 +47,17 @@ export const createSaleReturn = async (req, res) => {
             refundAccountId: value.refundAccountId || null,
             disabledFeatures: req.disabledFeatures,
             idempotencyKey: getIdempotencyKey(req),
+            viewer,
             allowedBranchId: ownBranch(req),
         });
 
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Return already recorded" : "Return recorded",
-            data: stripWhen(!(await canSeeCost(req)), stripReturnCost, saleReturn),
+            data: replayed && !maySee(viewer, saleReturn)
+                ? { _id: saleReturn._id }
+                : stripWhen(!(await canSeeCost(req)), stripReturnCost, saleReturn),
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "createSaleReturn");

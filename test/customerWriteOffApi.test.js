@@ -172,10 +172,21 @@ describe("idempotency", () => {
         const clash = await wo(s, { amount: 101 }, headers);
         assert.equal(clash.status, 409);
         assert.equal(clash.body.code, "IDEMPOTENCY_KEY_REUSED");
+        assert.deepEqual(clash.body.data, { saved: { _id: first.writeOff._id, amount: 100, createdAt: first.writeOff.createdAt } });
         const clash2 = await wo(s, { amount: 100, reason: "Different reason" }, headers);
         assert.equal(clash2.status, 409);
         assert.equal(await balance(s.cust), 900);
         assert.equal(await entriesOf(s).then((e) => e.length), 1);
+    });
+
+    test("two amounts at once with one key: one is written off, the other gets 409 with it", async () => {
+        const s = await shop();
+        const headers = key();
+        const race = await Promise.all([10, 11].map((amount) => wo(s, { amount }, headers)));
+        assert.deepEqual(race.map((r) => r.status).sort(), [201, 409]);
+        const won = race.find((r) => r.status === 201).body.data.writeOff;
+        const { saved } = race.find((r) => r.status === 409).body.data;
+        assert.deepEqual([saved._id, saved.amount], [won._id, won.amount]);
     });
 
     test("parallel identical requests write off once", async () => {

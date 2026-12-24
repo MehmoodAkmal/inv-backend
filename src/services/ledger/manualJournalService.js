@@ -8,6 +8,7 @@ import MonthClose from "../../Schemas/monthClose.js";
 import User from "../../Schemas/auth.js";
 import { AppError, runInTransaction } from "../../utils/transaction.js";
 import { financialYearOf, todayLocal } from "../../utils/period.js";
+import { assertSameDetails, OWNER_VIEWER } from "../../utils/requestKey.js";
 import { ensureManualAccounts } from "./chart.js";
 import { LedgerRuleError } from "./errors.js";
 import {
@@ -195,9 +196,8 @@ export async function listPostableAccounts({ organizationId }) {
 async function replayOf(organizationId, idempotencyKey, fingerprint, session = null) {
     const existing = await ManualJournal.findOne({ organizationId, idempotencyKey }).session(session).lean();
     if (!existing) return null;
-    if (existing.fingerprint !== fingerprint) {
-        throw new AppError(409, "This Idempotency-Key was already used for a different manual entry", { code: "IDEMPOTENCY_KEY_REUSED" });
-    }
+    const { _id, totalAmount: amount, createdAt, fingerprint: hash } = existing;
+    assertSameDetails({ hash: fingerprint, viewer: OWNER_VIEWER, label: "manual entry", saved: { _id, amount, createdAt, hash } });
     return existing;
 }
 

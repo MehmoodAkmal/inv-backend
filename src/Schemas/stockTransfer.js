@@ -63,6 +63,8 @@ const stockTransferSchema = new mongoose.Schema({
         trim: true,
         // From the Idempotency-Key header: a retried send returns the original transfer.
     },
+    // Fingerprint of the details sent with the key (utils/requestKey.js). Older records have none.
+    clientRequestHash: { type: String, select: false },
 }, { timestamps: true });
 
 stockTransferSchema.index(

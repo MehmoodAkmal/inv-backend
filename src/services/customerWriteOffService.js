@@ -7,6 +7,7 @@ import LedgerEntry from "../Schemas/ledgerEntry.js";
 import User from "../Schemas/auth.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localMidnight, addDays } from "../utils/period.js";
+import { assertSameDetails, OWNER_VIEWER } from "../utils/requestKey.js";
 import { incrementBalance } from "./saleService.js";
 import { ensureAccount } from "./ledger/chart.js";
 import { getLedger, ledgerEnabled, post, reverseBySource } from "./ledger/postingService.js";
@@ -81,9 +82,8 @@ const balanceOf = async (customerId, organizationId) => {
 async function replayOf(organizationId, idempotencyKey, fingerprint, session = null) {
     const existing = await CustomerWriteOff.findOne({ organizationId, idempotencyKey }).session(session).lean();
     if (!existing) return null;
-    if (existing.fingerprint !== fingerprint) {
-        throw new AppError(409, "This Idempotency-Key was already used for a different write-off", { code: "IDEMPOTENCY_KEY_REUSED" });
-    }
+    const { _id, amount, createdAt, fingerprint: hash } = existing;
+    assertSameDetails({ hash: fingerprint, viewer: OWNER_VIEWER, label: "write-off", saved: { _id, amount, createdAt, hash } });
     return existing;
 }
 

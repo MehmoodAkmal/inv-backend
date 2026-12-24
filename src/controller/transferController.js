@@ -7,6 +7,7 @@ import { validateInput } from "../utils/validation.js";
 import { qty, qtyOrZero } from "../utils/quantity.js";
 import { canSeeCost, stripTransferCost, stripWhen } from "../utils/costVisibility.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 
 const sendSchema = joi.object({
     fromBranchId: objectId().optional(),
@@ -45,6 +46,7 @@ export const sendTransfer = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const fromBranchId = resolveBranch(req, value.fromBranchId, "send stock from");
+        const viewer = viewerOf(req, "transfers", "view");
         const { transfer, replayed } = await transferService.sendTransfer({
             organizationId: req.user.organizationId,
             userId: req.user.id,
@@ -53,12 +55,16 @@ export const sendTransfer = async (req, res) => {
             items: value.items,
             note: value.note,
             idempotencyKey: getIdempotencyKey(req),
+            viewer,
         });
 
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Transfer already recorded" : "Stock sent",
-            data: stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer),
+            data: replayed && !maySee(viewer, { createdBy: transfer.sentBy, branchId: [transfer.fromBranchId, transfer.toBranchId] })
+                ? { _id: transfer._id }
+                : stripWhen(!(await canSeeCost(req)), stripTransferCost, transfer),
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "sendTransfer");

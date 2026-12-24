@@ -12,6 +12,7 @@ import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
 import { failValidation } from "../utils/controllerHelpers.js";
 import { canSeeCost, stripStockRowCost, stripBatchCost, stripMovementCost, stripWhen } from "../utils/costVisibility.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 
 export const SELLING_PRICE_RIGHT_MESSAGE = "You need the Items: Edit right to change the selling price";
 
@@ -76,13 +77,15 @@ export const addStock = async (req, res) => {
             }
         }
 
+        const viewer = viewerOf(req, "stock", "view");
         const data = await stockService.addStock({
             ...value, supplierId: value.supplierId || null, paidFromAccountId: value.paidFromAccountId || null,
             disabledFeatures: req.disabledFeatures,
-            organizationId, userId, idempotencyKey: getIdempotencyKey(req),
+            organizationId, userId, idempotencyKey: getIdempotencyKey(req), viewer,
         });
 
-        const { replayed, ...rest } = data;
+        const { replayed, ...all } = data;
+        const rest = replayed && !maySee(viewer, all.batch) ? { batch: { _id: all.batch._id } } : all;
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "This stock in was already saved" : "Stock added successfully with batch tracking",

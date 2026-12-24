@@ -4,7 +4,7 @@ import StockBatch from "../Schemas/stockBatch.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import Supplier from "../Schemas/supplier.js";
-import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { AppError, round2 } from "../utils/transaction.js";
 import { settleStockQuantity } from "./inventoryCore.js";
 import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { recordPurchase } from "./supplierService.js";
@@ -12,7 +12,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { stockInDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
-import { byKey, fingerprint } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, saveOnce } from "../utils/requestKey.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -27,28 +27,14 @@ import { byKey, fingerprint } from "../utils/requestKey.js";
  */
 export async function addStock(input) {
     const { organizationId, idempotencyKey } = input;
-    if (!idempotencyKey) {
-        assertStockInFeatures(input);
-        return { ...(await runInTransaction((session) => addStockInSession(input, session))), replayed: false };
-    }
-
     const hash = requestHash(input);
-    const first = await replayOf(organizationId, idempotencyKey, hash);
-    if (first) return first;
-    assertStockInFeatures(input);
-
-    try {
-        const result = await runInTransaction((session) => addStockInSession({ ...input, requestHash: hash }, session));
-        return { ...result, replayed: false };
-    } catch (err) {
-        // Two identical requests at the same moment: the second loses on the
-        // unique key index. Return the first one's result.
-        if (err?.code === 11000 && err.keyPattern?.clientRequestId) {
-            const existing = await replayOf(organizationId, idempotencyKey, hash);
-            if (existing) return existing;
-        }
-        throw err;
-    }
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find: () => replayOf(organizationId, idempotencyKey, hash, input.viewer),
+        before: () => assertStockInFeatures(input),
+        run: (session) => addStockInSession({ ...input, requestHash: hash }, session),
+    });
 }
 
 /** Body fields of a feature the client does not have. Run after the replay lookup. */
@@ -77,12 +63,13 @@ function requestHash(input) {
  * another body: 409 IDEMPOTENCY_KEY_REUSED. Shape is as the first answer, with
  * the current stock total and supplier balance.
  */
-async function replayOf(organizationId, idempotencyKey, hash) {
+async function replayOf(organizationId, idempotencyKey, hash, viewer) {
     const batch = await StockBatch.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) });
     if (!batch) return null;
-    if (batch.clientRequestHash && batch.clientRequestHash !== hash) {
-        throw new AppError(409, "This Idempotency-Key was already used for a different stock in", { code: "IDEMPOTENCY_KEY_REUSED" });
-    }
+    const { _id, initialQuantity: amount, createdAt, createdBy, branchId, clientRequestHash } = batch;
+    assertSameDetails({
+        hash, viewer, label: "stock in", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+    });
     const [stock, movement, supplier] = await Promise.all([
         Stock.findOne({ organizationId, branchId: batch.branchId, itemId: batch.itemId }),
         StockMovement.findOne({ organizationId, batchId: batch._id, type: "purchase" }),

@@ -85,9 +85,9 @@ describe("migrate:indexes", () => {
 
     test("the key lookup uses the key index, not every record of the shop", async () => {
         const organizationId = oid();
-        for (const name of ["Expense", "StockAdjustment", "Sale", "LedgerEntry", "SupplierLedger", "StockBatch"]) {
+        for (const name of ["Expense", "StockAdjustment", "Sale", "LedgerEntry", "SupplierLedger", "StockBatch", "SaleReturn", "StockTransfer", "Item"]) {
             await M(name).collection.insertMany(Array.from({ length: 200 }, (_, i) => ({
-                organizationId, branchId: oid(), itemId: oid(), customerId: oid(), createdAt: new Date(),
+                organizationId, branchId: oid(), itemId: oid(), customerId: oid(), sku: `s${i}`, createdAt: new Date(),
                 batchNumber: `b${i}`, ...(i ? {} : { clientRequestId: "k" }),
             })));
             for (const [key, docs] of [["k", 1], ["never used", 0]]) {

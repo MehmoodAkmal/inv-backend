@@ -177,12 +177,13 @@ describe("idempotency", () => {
     test("same key, different body: 409 IDEMPOTENCY_KEY_REUSED (amount, account, kind, day and note all count)", async () => {
         const s = await shop();
         const k = key();
-        ok(await post(s.ctx, cap(s, { note: "a" }), k), 201);
+        const first = ok(await post(s.ctx, cap(s, { note: "a" }), k), 201);
         const variants = [{ amount: 101 }, { toAccountId: id(s.d1) }, { kind: "drawings", toAccountId: undefined, fromAccountId: id(s.hbl) }, { day: addDays(today(), -1) }, { note: "b" }];
         for (const v of variants) {
             const res = await post(s.ctx, cap(s, { note: "a", ...v }), k);
             assert.equal(res.status, 409, JSON.stringify(v));
             assert.equal(body(res).code, "IDEMPOTENCY_KEY_REUSED");
+            assert.deepEqual(res.body.data, { saved: { _id: first._id, amount: 100, createdAt: first.createdAt } });
         }
         assert.equal(await count(s.ctx), 1);
     });

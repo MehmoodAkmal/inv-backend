@@ -7,6 +7,7 @@ import MoneyMovement from "../../Schemas/moneyMovement.js";
 import User from "../../Schemas/auth.js";
 import { AppError, runInTransaction } from "../../utils/transaction.js";
 import { fmtDay, localMidnight, todayLocal } from "../../utils/period.js";
+import { assertSameDetails, OWNER_VIEWER } from "../../utils/requestKey.js";
 import { closedDay } from "../dayLockService.js";
 import { resolveMoveAccount } from "../moneyAccountService.js";
 import { LedgerRuleError } from "./errors.js";
@@ -134,9 +135,8 @@ const shapeOne = async (organizationId, doc) => (await shapeMoves(organizationId
 async function replayOf(organizationId, idempotencyKey, fingerprint, session = null) {
     const existing = await MoneyMovement.findOne({ organizationId, idempotencyKey }).session(session).lean();
     if (!existing) return null;
-    if (existing.fingerprint !== fingerprint) {
-        throw new AppError(409, "This Idempotency-Key was already used for a different money move", { code: "IDEMPOTENCY_KEY_REUSED" });
-    }
+    const { _id, amount, createdAt, fingerprint: hash } = existing;
+    assertSameDetails({ hash: fingerprint, viewer: OWNER_VIEWER, label: "money move", saved: { _id, amount, createdAt, hash } });
     return existing;
 }
 
