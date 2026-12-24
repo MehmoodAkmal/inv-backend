@@ -9,6 +9,7 @@ import * as paymentService from "../services/paymentService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -47,6 +48,7 @@ export const recordPayment = async (req, res) => {
             branchId = req.allowedBranchId.toString();
         }
 
+        const viewer = viewerOf(req, "payments", "viewLedger");
         const { entry, currentBalance, replayed } = await paymentService.recordPayment({
             organizationId,
             userId,
@@ -58,12 +60,14 @@ export const recordPayment = async (req, res) => {
             moneyAccountId:  value.moneyAccountId || null,
             disabledFeatures: req.disabledFeatures,
             idempotencyKey:  getIdempotencyKey(req),
+            viewer,
         });
 
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Payment already recorded" : "Payment recorded successfully",
-            data:    { entry, currentBalance },
+            data:    replayed && !maySee(viewer, entry) ? { entry: { _id: entry._id } } : { entry, currentBalance },
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "recordPayment");

@@ -12,6 +12,7 @@ import { checkPermission } from "../middleware/checkPermission.js";
 const paymentRouter = express.Router();
 
 // POST /api/v1/payments — admin, manager, cashier
+// Idempotency-Key optional: replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED
 paymentRouter.post(
     "/payments",
     authentication,

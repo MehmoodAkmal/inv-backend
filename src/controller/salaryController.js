@@ -4,16 +4,19 @@ import { recordSalaryPaymentSchema, getSalaryPaymentsSchema, reverseSalaryPaymen
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { assertFeature } from "../utils/features.js";
-import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
+import { AppError, getIdempotencyKey, round2, runInTransaction, sendError } from "../utils/transaction.js";
+import { assertSameDetails, fingerprint, idKey, maySee, saveOnce, textKey, viewerOf } from "../utils/requestKey.js";
 import { closedToday, logNowChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
 import { post } from "../services/ledger/postingService.js";
 import { salaryDraft } from "../services/ledger/rules.js";
 import { assertNotOverpaid, reversePayout, salaryStatus } from "../services/salaryService.js";
 
+const employeeNotFound = () => new AppError(400, "Employee not found or does not belong to your organization",
+    { code: "BUSINESS_RULE", field: "employeeId" });
 
 // ── 1. recordSalaryPayment ─────────────────────────────────────────────────
-// POST /salary — admin, manager
+// POST /salary — admin, manager. Idempotency-Key optional: one payout per key.
 export const recordSalaryPayment = async (req, res) => {
     try {
         const { error, value } = validateInput(recordSalaryPaymentSchema, req.body);
@@ -23,14 +26,9 @@ export const recordSalaryPayment = async (req, res) => {
         // `status` from an old client is ignored: the server computes it.
         const { employeeId, month, amount, note, moneyAccountId, isBonus } = value;
 
-        if (moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
-
         // Verify employee belongs to this org
-        const employee = await Employee.findOne({ _id: employeeId, organizationId, isActive: true });
-        if (!employee) {
-            const msg = "Employee not found or does not belong to your organization";
-            return fail(res, 400, msg, { code: "BUSINESS_RULE", errors: { employeeId: msg } });
-        }
+        const employee = await Employee.findOne({ _id: employeeId, organizationId });
+        if (!employee) throw employeeNotFound();
 
         // Manager and cashier can only pay employees from their own branch
         if (role !== "admin") {
@@ -51,93 +49,129 @@ export const recordSalaryPayment = async (req, res) => {
         // Paid after today's close of the employee's branch (pending or
         // approved): still saved, the payout entry gets afterDayClose: true
         // and a DayCloseChange row (kind "salary", cashEffect −amount).
-        const { salaryPayment, created } = await runInTransaction(async (session) => {
-            const existing = await SalaryPayment.findOne({ organizationId, employeeId, month }, null, { session });
-            // Over the agreed salary needs the Bonus tick; the status is computed here.
-            assertNotOverpaid({ monthlySalary: employee.monthlySalary, existingTotal: existing?.amount ?? 0, amount, isBonus });
-            const status = salaryStatus(employee.monthlySalary, round2((existing?.amount ?? 0) + amount));
-
-            const now = new Date();
-            // Absent = the employee's branch drawer; an invalid account is a 400.
-            const money = await resolveMoneyAccount({
-                organizationId, branchId, accountId: moneyAccountId || null, session,
+        // Idempotency-Key: payouts live inside the month's document, so the key
+        // is looked up in every month of the shop, inside the transaction. Two
+        // requests for the same month write the same document: the second one
+        // is run again by the driver and then finds the first payout.
+        const key = getIdempotencyKey(req);
+        const viewer = viewerOf(req, "salary", "view");
+        const hash = fingerprint({
+            employeeId: idKey(employeeId), month, amount: round2(amount), note: textKey(note),
+            isBonus: Boolean(isBonus), moneyAccountId: idKey(moneyAccountId),
+        });
+        const find = async (session) => {
+            const doc = await SalaryPayment.findOne({ organizationId, "payments.clientRequestId": key })
+                .select("+payments.clientRequestHash").session(session);
+            if (!doc) return null;
+            const payout = doc.payments.find((p) => p.clientRequestId === key);
+            const made = { createdBy: payout.createdBy, branchId: payout.branchId };
+            assertSameDetails({
+                hash, viewer, label: "salary payment",
+                saved: { _id: doc._id, amount: payout.amount, createdAt: payout.paidAt, ...made, hash: payout.clientRequestHash },
             });
-            const closed = await closedToday({ organizationId, branchId, session, now });
-            // One payout entry per request: when, from which branch, by whom.
-            // The day close subtracts these from that branch's drawer on that day.
-            const entry = {
-                amount, paidAt: now, branchId, createdBy: userId, note: note || null,
-                ...(isBonus ? { kind: "bonus" } : {}),
-                ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
-                ...(closed ? { afterDayClose: true } : {}),
-            };
+            return { salaryPayment: maySee(viewer, made) ? doc : { _id: doc._id }, replayed: true };
+        };
 
-            let doc;
-            if (existing) {
-                // Follow-up payment — accumulate the amount and update status/note.
-                // Legacy record (made before payments[] existed): first turn its
-                // total into one legacy entry, so payments[] still adds up to
-                // amount. Only the first writer matches $exists:false; on a record
-                // that already has payments[] this matches nothing.
-                await SalaryPayment.updateOne(
-                    { _id: existing._id, payments: { $exists: false } },
-                    { $set: { payments: [{ amount: existing.amount, paidAt: existing.paidOn, legacy: true }] } },
-                    { session }
-                );
+        const { salaryPayment, created, replayed } = await saveOnce({
+            key,
+            find,
+            before: () => {
+                if (moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
+                // After the replay lookup: a repeat still answers when the
+                // employee was switched off in between.
+                if (!employee.isActive) throw employeeNotFound();
+            },
+            run: async (session) => {
+                const existing = await SalaryPayment.findOne({ organizationId, employeeId, month }, null, { session });
+                // Over the agreed salary needs the Bonus tick; the status is computed here.
+                assertNotOverpaid({ monthlySalary: employee.monthlySalary, existingTotal: existing?.amount ?? 0, amount, isBonus });
+                const status = salaryStatus(employee.monthlySalary, round2((existing?.amount ?? 0) + amount));
 
-                // One atomic update: concurrent follow-ups can't lose each other's amount.
-                const set = { status, paidOn: now };
-                if (note) set.note = note; // same as before: note || existing note
-                doc = await SalaryPayment.findOneAndUpdate(
-                    { _id: existing._id },
-                    { $inc: { amount }, $push: { payments: entry }, $set: set },
-                    { returnDocument: "after", session }
-                );
-                if (!doc) throw new Error("Salary record disappeared during update");
+                const now = new Date();
+                // Absent = the employee's branch drawer; an invalid account is a 400.
+                const money = await resolveMoneyAccount({
+                    organizationId, branchId, accountId: moneyAccountId || null, session,
+                });
+                const closed = await closedToday({ organizationId, branchId, session, now });
+                // One payout entry per request: when, from which branch, by whom.
+                // The day close subtracts these from that branch's drawer on that day.
+                const entry = {
+                    amount, paidAt: now, branchId, createdBy: userId, note: note || null,
+                    ...(isBonus ? { kind: "bonus" } : {}),
+                    ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
+                    ...(key ? { clientRequestId: key, clientRequestHash: hash } : {}),
+                    ...(closed ? { afterDayClose: true } : {}),
+                };
 
-                // Keep amount rounded to 2 decimals like before (float sums such as
-                // 0.1 + 0.2). Compare-and-set: skipped if another payment got in first.
-                const rounded = Math.round(doc.amount * 100) / 100;
-                if (rounded !== doc.amount) {
-                    const fixed = await SalaryPayment.findOneAndUpdate(
-                        { _id: existing._id, amount: doc.amount },
-                        { $set: { amount: rounded } },
+                let doc;
+                if (existing) {
+                    // Follow-up payment — accumulate the amount and update status/note.
+                    // Legacy record (made before payments[] existed): first turn its
+                    // total into one legacy entry, so payments[] still adds up to
+                    // amount. Only the first writer matches $exists:false; on a record
+                    // that already has payments[] this matches nothing.
+                    await SalaryPayment.updateOne(
+                        { _id: existing._id, payments: { $exists: false } },
+                        { $set: { payments: [{ amount: existing.amount, paidAt: existing.paidOn, legacy: true }] } },
+                        { session }
+                    );
+
+                    // One atomic update: concurrent follow-ups can't lose each other's amount.
+                    const set = { status, paidOn: now };
+                    if (note) set.note = note; // same as before: note || existing note
+                    doc = await SalaryPayment.findOneAndUpdate(
+                        { _id: existing._id },
+                        { $inc: { amount }, $push: { payments: entry }, $set: set },
                         { returnDocument: "after", session }
                     );
-                    if (fixed) doc = fixed;
-                }
-            } else {
-                // First payment for this employee this month — create a new record
-                [doc] = await SalaryPayment.create([{
-                    organizationId,
-                    branchId,
-                    employeeId,
-                    month,
-                    amount,
-                    paidOn:    now,
-                    status,
-                    note:      note || null,
-                    createdBy: userId,
-                    payments:  [entry],
-                }], { session });
-            }
+                    if (!doc) throw new Error("Salary record disappeared during update");
 
-            if (closed) {
-                await logNowChange(closed, {
-                    organizationId, branchId, kind: "salary", refId: doc._id,
-                    amount, cashEffect: money.moneyAccountId ? 0 : round2(-amount), userId,
-                }, session);
-            }
-            // General ledger #15: this payout is the last entry of payments[]
-            // (append-only, so its index is a stable key). Legacy entries never post.
-            await post(session, organizationId, () => salaryDraft({ doc, index: doc.payments.length - 1, money }));
-            return { salaryPayment: doc, created: !existing };
+                    // Keep amount rounded to 2 decimals like before (float sums such as
+                    // 0.1 + 0.2). Compare-and-set: skipped if another payment got in first.
+                    const rounded = Math.round(doc.amount * 100) / 100;
+                    if (rounded !== doc.amount) {
+                        const fixed = await SalaryPayment.findOneAndUpdate(
+                            { _id: existing._id, amount: doc.amount },
+                            { $set: { amount: rounded } },
+                            { returnDocument: "after", session }
+                        );
+                        if (fixed) doc = fixed;
+                    }
+                } else {
+                    // First payment for this employee this month — create a new record
+                    [doc] = await SalaryPayment.create([{
+                        organizationId,
+                        branchId,
+                        employeeId,
+                        month,
+                        amount,
+                        paidOn:    now,
+                        status,
+                        note:      note || null,
+                        createdBy: userId,
+                        payments:  [entry],
+                    }], { session });
+                }
+
+                if (closed) {
+                    await logNowChange(closed, {
+                        organizationId, branchId, kind: "salary", refId: doc._id,
+                        amount, cashEffect: money.moneyAccountId ? 0 : round2(-amount), userId,
+                    }, session);
+                }
+                // General ledger #15: this payout is the last entry of payments[]
+                // (append-only, so its index is a stable key). Legacy entries never post.
+                await post(session, organizationId, () => salaryDraft({ doc, index: doc.payments.length - 1, money }));
+                return { salaryPayment: doc, created: !existing };
+            },
         });
 
         return res.status(created ? 201 : 200).json({
             success: true,
-            message: created ? "Salary payment recorded successfully" : "Salary payment updated successfully",
+            message: replayed ? "Salary payment already recorded"
+                : created ? "Salary payment recorded successfully" : "Salary payment updated successfully",
             data:    salaryPayment,
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         // Handle duplicate key race condition (two concurrent inserts for same employee+month)

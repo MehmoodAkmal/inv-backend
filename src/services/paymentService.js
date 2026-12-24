@@ -2,13 +2,14 @@ import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Sale from "../Schemas/sale.js";
 import Branch from "../Schemas/branch.js";
-import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { AppError, round2 } from "../utils/transaction.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { customerPaymentDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
+import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
@@ -18,45 +19,44 @@ import { assertFeature } from "../utils/features.js";
  * Made after today's close of the branch (pending or approved): still
  * saved, the entry gets afterDayClose: true and a DayCloseChange row
  * (cashEffect +amount). A replay returns before any of that, so it is never
- * flagged or logged twice.
+ * flagged or logged twice. The same key with other details is a 409 (utils/requestKey.js).
  *
  * Returns { entry, currentBalance, replayed }.
  */
 export async function recordPayment(input) {
-    const { organizationId, idempotencyKey } = input;
+    const { organizationId, idempotencyKey, viewer } = input;
+    const hash = fingerprint({
+        customerId: idKey(input.customerId), branchId: idKey(input.branchId), amount: round2(input.amount),
+        referenceSaleId: idKey(input.referenceSaleId), note: textKey(input.note), moneyAccountId: idKey(input.moneyAccountId),
+    });
 
-    const replay = async () => {
-        const entry = await LedgerEntry.findOne({ organizationId, clientRequestId: idempotencyKey });
+    const find = async (session) => {
+        const entry = await LedgerEntry.findOne({ organizationId, clientRequestId: idempotencyKey })
+            .select("+clientRequestHash").session(session);
         if (!entry) return null;
-        const customer = await Customer.findById(entry.customerId).lean();
+        const { _id, amount, createdAt, createdBy, branchId, clientRequestHash } = entry;
+        assertSameDetails({
+            hash, viewer, label: "payment", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+        });
+        const customer = await Customer.findById(entry.customerId).session(session).lean();
         return { entry, currentBalance: round2(customer?.currentBalance ?? entry.balanceAfter), replayed: true };
     };
 
-    if (idempotencyKey) {
-        const existing = await replay();
-        if (existing) return existing;
-    }
-    if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
-
-    try {
-        const result = await runInTransaction((session) => recordPaymentInSession(input, session));
-        return { ...result, replayed: false };
-    } catch (err) {
-        // Whatever the failure, a request with a key may have lost a race to an
-        // identical one (the loser can fail the balance check before reaching
-        // the duplicate key), so answer with the original when it exists.
-        if (idempotencyKey) {
-            const existing = await replay();
-            if (existing) return existing;
-        }
-        throw err;
-    }
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find,
+        before: () => {
+            if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
+        },
+        run: (session) => recordPaymentInSession({ ...input, requestHash: hash }, session),
+    });
 }
 
 async function recordPaymentInSession(input, session) {
     const {
         organizationId, userId, branchId, customerId, amount, referenceSaleId, note, idempotencyKey,
-        moneyAccountId = null,
+        moneyAccountId = null, requestHash,
     } = input;
     const paymentAmount = round2(amount);
 
@@ -103,7 +103,7 @@ async function recordPaymentInSession(input, session) {
         note: note || null,
         createdBy: userId,
         ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
-        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 

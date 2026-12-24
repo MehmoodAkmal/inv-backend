@@ -6,6 +6,7 @@ import { objectId, assertId, resolveBranch, failValidation } from "../utils/cont
 import { validateInput } from "../utils/validation.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { phone, phoneOnUpdate } from "../utils/phone.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 import * as supplierService from "../services/supplierService.js";
 
 const createSchema = joi.object({
@@ -193,6 +194,7 @@ export const paySupplier = async (req, res) => {
         assertId(req.params.id, "Supplier");
         const branchId = resolveBranch(req, value.branchId, "pay suppliers from");
 
+        const viewer = viewerOf(req, "suppliers", "view", { anyBranch: true });
         const { entry, currentBalance, replayed } = await supplierService.paySupplier({
             organizationId: req.user.organizationId,
             userId: req.user.id,
@@ -204,11 +206,13 @@ export const paySupplier = async (req, res) => {
             moneyAccountId: value.moneyAccountId || null,
             disabledFeatures: req.disabledFeatures,
             idempotencyKey: getIdempotencyKey(req),
+            viewer,
         });
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Payment already recorded" : "Supplier payment recorded",
-            data: { entry, currentBalance },
+            data: replayed && !maySee(viewer, entry) ? { entry: { _id: entry._id } } : { entry, currentBalance },
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "paySupplier");

@@ -11,6 +11,7 @@ const adjustmentRouter = express.Router();
 const staff = authorization("admin", "manager", "cashier");
 
 // POST /api/v1/stock/adjustments — damaged / expired / theft / lost / found / count_correction / other
+// Idempotency-Key optional (utils/requestKey.js): replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED
 adjustmentRouter.post("/stock/adjustments", authentication, staff, checkPermission("adjustments", "create"), branchScope, createAdjustment);
 
 // GET /api/v1/stock/adjustments

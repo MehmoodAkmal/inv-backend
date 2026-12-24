@@ -3,6 +3,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import Organization from "../Schemas/organization.js";
 import Item from "../Schemas/item.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
+import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { assertQtyForUnit, roundQty, lineAmount, qtyGte } from "../utils/quantity.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch, currentQuantity } from "./inventoryCore.js";
 import { post } from "./ledger/postingService.js";
@@ -95,61 +96,87 @@ export async function applyAdjustmentStock(adj, item, userId, session, { skipPos
 }
 
 /**
- * input: { organizationId, userId, role, branchId, itemId, quantityChange, reason, note }
- * Returns the adjustment (status "applied" or "pending").
+ * input: { organizationId, userId, role, branchId, itemId, quantityChange, reason, note, idempotencyKey?, viewer }
+ * Returns { adjustment (status "applied" or "pending"), replayed }. One
+ * correction per Idempotency-Key, see utils/requestKey.js; a replay returns
+ * the correction as it is now (it may have been approved since).
  */
 export async function createAdjustment(input) {
-    return runInTransaction(async (session) => {
-        const { organizationId, userId, role, branchId, itemId, quantityChange, reason, note } = input;
-
-        await requireActiveBranch(organizationId, branchId, session);
-        const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session).lean();
-        if (!item) throw new AppError(400, "Item not found or inactive");
-
-        assertQtyForUnit(item.unit, quantityChange, { field: "quantityChange", itemName: item.name });
-        const unitCost = Number(item.costPrice) || 0;
-        const value = lineAmount(Math.abs(quantityChange), unitCost);
-
-        const org = await Organization.findById(organizationId).session(session).lean();
-        const limit = org?.adjustmentApprovalLimit ?? DEFAULT_APPROVAL_LIMIT;
-        const needsApproval = role !== "admin" && value > limit;
-
-        const [adj] = await StockAdjustment.create([{
-            organizationId, branchId, itemId: item._id, itemName: item.name,
-            quantityChange: roundQty(quantityChange), reason, note: note || null,
-            status: needsApproval ? "pending" : "applied",
-            unitCost, value,
-            createdBy: userId,
-        }], { session });
-
-        if (needsApproval) {
-            // Fail fast: a removal the branch cannot cover now would be refused anyway.
-            if (quantityChange < 0) {
-                const available = await currentQuantity(organizationId, branchId, item._id, session);
-                if (!qtyGte(available, Math.abs(quantityChange))) {
-                    throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`, {
-                        code: "BUSINESS_RULE", field: "quantityChange",
-                    });
-                }
-            }
-            return adj;
-        }
-
-        try {
-            await applyAdjustmentStock(adj, item, userId, session);
-        } catch (err) {
-            // Not enough stock to remove: point the form at the quantity
-            // (status and message unchanged; approve keeps the plain error).
-            if (err instanceof AppError && err.status === 400 && !err.field && quantityChange < 0
-                && err.message.startsWith("Insufficient stock")) {
-                err.code = "BUSINESS_RULE";
-                err.field = "quantityChange";
-            }
-            throw err;
-        }
-        await adj.save({ session });
-        return adj;
+    const { organizationId, idempotencyKey, viewer } = input;
+    const hash = fingerprint({
+        branchId: idKey(input.branchId), itemId: idKey(input.itemId), quantityChange: roundQty(input.quantityChange),
+        reason: input.reason, note: textKey(input.note),
     });
+    return saveOnce({
+        key: idempotencyKey,
+        find: async (session) => {
+            const adj = await StockAdjustment.findOne({ organizationId, clientRequestId: idempotencyKey })
+                .select("+clientRequestHash").session(session);
+            if (!adj) return null;
+            const { _id, quantityChange: amount, createdAt, createdBy, branchId, clientRequestHash } = adj;
+            assertSameDetails({
+                hash, viewer, label: "stock correction",
+                saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+            });
+            return { adjustment: adj, replayed: true };
+        },
+        run: async (session) => ({ adjustment: await createAdjustmentInSession({ ...input, requestHash: hash }, session) }),
+    });
+}
+
+async function createAdjustmentInSession(input, session) {
+    const {
+        organizationId, userId, role, branchId, itemId, quantityChange, reason, note, idempotencyKey, requestHash,
+    } = input;
+
+    await requireActiveBranch(organizationId, branchId, session);
+    const item = await Item.findOne({ _id: itemId, organizationId, isActive: true }).session(session).lean();
+    if (!item) throw new AppError(400, "Item not found or inactive");
+
+    assertQtyForUnit(item.unit, quantityChange, { field: "quantityChange", itemName: item.name });
+    const unitCost = Number(item.costPrice) || 0;
+    const value = lineAmount(Math.abs(quantityChange), unitCost);
+
+    const org = await Organization.findById(organizationId).session(session).lean();
+    const limit = org?.adjustmentApprovalLimit ?? DEFAULT_APPROVAL_LIMIT;
+    const needsApproval = role !== "admin" && value > limit;
+
+    const [adj] = await StockAdjustment.create([{
+        organizationId, branchId, itemId: item._id, itemName: item.name,
+        quantityChange: roundQty(quantityChange), reason, note: note || null,
+        status: needsApproval ? "pending" : "applied",
+        unitCost, value,
+        createdBy: userId,
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
+    }], { session });
+
+    if (needsApproval) {
+        // Fail fast: a removal the branch cannot cover now would be refused anyway.
+        if (quantityChange < 0) {
+            const available = await currentQuantity(organizationId, branchId, item._id, session);
+            if (!qtyGte(available, Math.abs(quantityChange))) {
+                throw new AppError(400, `Insufficient stock for "${item.name}" (available: ${available})`, {
+                    code: "BUSINESS_RULE", field: "quantityChange",
+                });
+            }
+        }
+        return adj;
+    }
+
+    try {
+        await applyAdjustmentStock(adj, item, userId, session);
+    } catch (err) {
+        // Not enough stock to remove: point the form at the quantity
+        // (status and message unchanged; approve keeps the plain error).
+        if (err instanceof AppError && err.status === 400 && !err.field && quantityChange < 0
+            && err.message.startsWith("Insufficient stock")) {
+            err.code = "BUSINESS_RULE";
+            err.field = "quantityChange";
+        }
+        throw err;
+    }
+    await adj.save({ session });
+    return adj;
 }
 
 /** Owner approves a pending adjustment; the stock is re-checked now. */

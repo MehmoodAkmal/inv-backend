@@ -84,28 +84,33 @@
  *      referenceWriteOffId field and the customer_writeoff sourceType are
  *      enum/field-only and need no index or backfill.)
  *     No backfill. Run --dry-run first; it should list only these.
+ *   - Nothing recorded twice (Phase 6, Dec 2026): two new indexes, nothing
+ *     dropped:
+ *       Expense         { organizationId, clientRequestId } unique,
+ *                       partial { clientRequestId: { $type: "string" } }
+ *       StockAdjustment { organizationId, clientRequestId } unique, same partial
+ *     No backfill: old records have no clientRequestId and stay outside.
+ *     Expense, Stock, Customer, Branch, Employee, Permission and User are new
+ *     to this list. Their existing indexes are unchanged, so apart from the
+ *     Expense one above they should show "nothing to do".
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that
- * nothing you still need is listed under "drop". Take a backup before
+ * nothing you still need is listed as DROP. Before it changes anything it
+ * looks for duplicates that would stop a unique index (BLOCKED); with one of
+ * those the real run changes nothing and ends with an error code. Take a backup before
  * running it on production.
  */
 import "dotenv/config";
 import mongoose from "mongoose";
-import { INDEX_MODELS, indexPlan } from "./indexModels.js";
+import { migrateIndexes } from "./indexModels.js";
 
 const dryRun = process.argv.includes("--dry-run");
 
 await mongoose.connect(process.env.MONGODB_URI);
-if (dryRun) {
-    for (const { model, toCreate, toDrop } of await indexPlan()) {
-        const create = toCreate.map((spec) => JSON.stringify(spec));
-        console.log(`${model}: create [${create.join(", ")}] drop [${toDrop.join(", ")}]`);
-    }
-} else {
-    for (const model of INDEX_MODELS) {
-        const dropped = await model.syncIndexes();
-        console.log(`${model.modelName}: indexes synced${dropped.length ? `, dropped ${dropped.join(", ")}` : ""}`);
-    }
+try {
+    const applied = await migrateIndexes({ dryRun });
+    if (!dryRun && !applied) process.exitCode = 1;
+} finally {
+    await mongoose.disconnect();
 }
-await mongoose.disconnect();

@@ -21,6 +21,8 @@ const supplierLedgerSchema = new mongoose.Schema({
     note:           { type: String, trim: true, default: null },
     createdBy:      { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     clientRequestId: { type: String, trim: true }, // Idempotency-Key of POST /suppliers/:id/payments
+    // Fingerprint of the details sent with the key (utils/requestKey.js). Older records have none.
+    clientRequestHash: { type: String, select: false },
     // true when written after the branch's day was already closed (see
     // DayCloseChange). No default: old and normal entries stay without it.
     afterDayClose:  { type: Boolean },

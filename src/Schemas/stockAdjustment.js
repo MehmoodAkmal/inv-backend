@@ -55,12 +55,23 @@ const stockAdjustmentSchema = new mongoose.Schema({
     rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     rejectedAt: { type: Date, default: null },
     rejectionReason: { type: String, trim: true, default: null },
+
+    // Idempotency-Key of POST /stock/adjustments and a fingerprint of what was asked for
+    // (utils/requestKey.js). Optional, no default, no backfill.
+    clientRequestId:   { type: String, trim: true },
+    clientRequestHash: { type: String, select: false },
 }, { timestamps: true });
 
 stockAdjustmentSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
 stockAdjustmentSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
 // Legacy P&L stock lost / found: applied adjustments of a branch by appliedAt.
 stockAdjustmentSchema.index({ organizationId: 1, branchId: 1, status: 1, appliedAt: 1 });
+
+// One correction per Idempotency-Key per organization (partial: most have none).
+stockAdjustmentSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
 
 const StockAdjustment = mongoose.model("StockAdjustment", stockAdjustmentSchema);
 export default StockAdjustment;

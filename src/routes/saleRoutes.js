@@ -9,6 +9,8 @@ import { checkPermission } from "../middleware/checkPermission.js";
 const saleRouter = express.Router();
 
 // POST /api/v1/sales — admin, manager, cashier
+// Idempotency-Key: replay → 200. An online sale repeated online with other details → 409
+// IDEMPOTENCY_KEY_REUSED; as soon as one of the two is offline it is always a replay.
 // Offline Counter sales add { offline: true, soldAt? } and must send an
 // Idempotency-Key header. soldAt: ≤ 5 min ahead, ≤ 30 days back (else 400
 // OFFLINE_SALE_TOO_OLD; more than 7 days back is flagged late_sync);

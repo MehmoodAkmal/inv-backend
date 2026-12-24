@@ -176,6 +176,10 @@ const saleSchema = new mongoose.Schema({
         // From the Idempotency-Key header. A retried or offline-synced request
         // with the same key returns the original sale instead of selling twice.
     },
+    // Fingerprint of the details of an ONLINE sale with a key: the same key
+    // with other details is refused (utils/requestKey.js). Offline and older
+    // sales have none.
+    clientRequestHash: { type: String, select: false },
 
     // ── Offline sales (Counter synced later) ──────────────────────────────
     // createdAt is when the sale really happened (body.soldAt), unless that

@@ -4,7 +4,8 @@ import { createExpenseSchema, updateExpenseSchema, deleteExpenseSchema } from ".
 import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { assertFeature } from "../utils/features.js";
-import { AppError, round2, runInTransaction, sendError } from "../utils/transaction.js";
+import { AppError, getIdempotencyKey, round2, runInTransaction, sendError } from "../utils/transaction.js";
+import { assertSameDetails, fingerprint, idKey, maySee, saveOnce, textKey, viewerOf } from "../utils/requestKey.js";
 import { todayLocal } from "../utils/period.js";
 import { checkDayLock, dayOf, logLateChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
@@ -64,7 +65,8 @@ const lockFlags = ({ override, reason, userId }) => (
 );
 
 // ── 1. createExpense ───────────────────────────────────────────────────────
-// POST /expenses — admin, manager (cashier with permission)
+// POST /expenses — admin, manager (cashier with permission). Idempotency-Key
+// optional: one expense per key (utils/requestKey.js).
 export const createExpense = async (req, res) => {
     try {
         const { error, value } = validateInput(createExpenseSchema, req.body);
@@ -79,48 +81,78 @@ export const createExpense = async (req, res) => {
             branchId = req.allowedBranchId.toString();
         }
 
-        if (value.moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
-
         const reason = value.closedDayReason ?? null;
         const day = dayOf(value.date);
         const mode = day === todayLocal() ? "now" : "backdate";
 
-        const expense = await runInTransaction(async (session) => {
-            const lock = await checkDayLock({
-                organizationId, branchId, dates: [day], role, reason, mode, session, requestDay: day,
-            });
-            const flags = lock.closed.length ? lockFlags({ override: lock.override, reason, userId }) : {};
-            const money = await resolveMoneyAccount({
-                organizationId, branchId, accountId: value.moneyAccountId || null, session,
-            });
-
-            const [doc] = await Expense.create([{
-                organizationId,
-                branchId,
-                category:    value.category,
-                amount:      value.amount,
-                description: value.description || null,
-                date:        value.date,
-                createdBy:   userId,
-                ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
-                ...flags,
-            }], { session });
-
-            await logLateChange(lock.closed.map((d) => ({
-                ...logRow({ expense: doc, day: d, userId, override: lock.override, reason }),
-                action:     "create",
-                amount:     doc.amount,
-                cashEffect: money.moneyAccountId ? 0 : round2(-doc.amount),
-            })), session);
-            // General ledger #14 (create): Dr category account, Cr money.
-            await postExpenseCreate(session, doc, userId);
-            return doc;
+        const key = getIdempotencyKey(req);
+        const viewer = viewerOf(req, "expenses", "view");
+        // The day, not the time, and "not sent" stays "not sent": the default
+        // date is another moment on every request. closedDayReason is not a
+        // detail of the expense.
+        const hash = fingerprint({
+            branchId: idKey(branchId), category: value.category, amount: round2(value.amount),
+            description: textKey(value.description), day: req.body.date === undefined ? null : day,
+            moneyAccountId: idKey(value.moneyAccountId),
         });
 
-        return res.status(201).json({
+        const { expense, replayed } = await saveOnce({
+            key,
+            find: async (session) => {
+                const doc = await Expense.findOne({ organizationId, clientRequestId: key })
+                    .select("+clientRequestHash").session(session);
+                if (!doc) return null;
+                assertSameDetails({
+                    hash, viewer, label: "expense",
+                    saved: {
+                        _id: doc._id, amount: doc.amount, createdAt: doc.createdAt,
+                        createdBy: doc.createdBy, branchId: doc.branchId, hash: doc.clientRequestHash,
+                    },
+                });
+                return { expense: doc, replayed: true };
+            },
+            before: () => {
+                if (value.moneyAccountId) assertFeature(req.disabledFeatures, "moneyAccounts", "moneyAccountId");
+            },
+            run: async (session) => {
+                const lock = await checkDayLock({
+                    organizationId, branchId, dates: [day], role, reason, mode, session, requestDay: day,
+                });
+                const flags = lock.closed.length ? lockFlags({ override: lock.override, reason, userId }) : {};
+                const money = await resolveMoneyAccount({
+                    organizationId, branchId, accountId: value.moneyAccountId || null, session,
+                });
+
+                const [doc] = await Expense.create([{
+                    organizationId,
+                    branchId,
+                    category:    value.category,
+                    amount:      value.amount,
+                    description: value.description || null,
+                    date:        value.date,
+                    createdBy:   userId,
+                    ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
+                    ...(key ? { clientRequestId: key, clientRequestHash: hash } : {}),
+                    ...flags,
+                }], { session });
+
+                await logLateChange(lock.closed.map((d) => ({
+                    ...logRow({ expense: doc, day: d, userId, override: lock.override, reason }),
+                    action:     "create",
+                    amount:     doc.amount,
+                    cashEffect: money.moneyAccountId ? 0 : round2(-doc.amount),
+                })), session);
+                // General ledger #14 (create): Dr category account, Cr money.
+                await postExpenseCreate(session, doc, userId);
+                return { expense: doc };
+            },
+        });
+
+        return res.status(replayed ? 200 : 201).json({
             success: true,
-            message: "Expense recorded successfully",
-            data:    expense,
+            message: replayed ? "Expense already recorded" : "Expense recorded successfully",
+            data:    replayed && !maySee(viewer, expense) ? { _id: expense._id } : expense,
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "createExpense");

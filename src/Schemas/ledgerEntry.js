@@ -77,6 +77,8 @@ const ledgerEntrySchema = new mongoose.Schema({
         // From the Idempotency-Key header on POST /payments, so a retried
         // payment is recorded once.
     },
+    // Fingerprint of the details sent with the key (utils/requestKey.js). Older records have none.
+    clientRequestHash: { type: String, select: false },
     atSale: {
         type: Boolean,
         default: undefined,

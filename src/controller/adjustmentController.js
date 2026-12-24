@@ -2,8 +2,9 @@ import joi from "joi";
 import StockAdjustment, { ADJUSTMENT_REASONS } from "../Schemas/stockAdjustment.js";
 import * as adjustmentService from "../services/adjustmentService.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
-import { sendError, AppError } from "../utils/transaction.js";
+import { sendError, AppError, getIdempotencyKey } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 import { qtySigned } from "../utils/quantity.js";
 import { canSeeCost, stripAdjustmentCost, stripWhen } from "../utils/costVisibility.js";
 import { objectId, fail, failValidation, assertId, resolveBranch, dateFilter, listQueryFields } from "../utils/controllerHelpers.js";
@@ -38,7 +39,8 @@ export const createAdjustment = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const branchId = resolveBranch(req, value.branchId, "adjust stock of");
-        const adjustment = await adjustmentService.createAdjustment({
+        const viewer = viewerOf(req, "adjustments", "view");
+        const { adjustment, replayed } = await adjustmentService.createAdjustment({
             organizationId: req.user.organizationId,
             userId: req.user.id,
             role: req.user.role,
@@ -47,7 +49,20 @@ export const createAdjustment = async (req, res) => {
             quantityChange: value.quantityChange,
             reason: value.reason,
             note: value.note,
+            idempotencyKey: getIdempotencyKey(req),
+            viewer,
         });
+
+        if (replayed) {
+            return res.status(200).json({
+                success: true,
+                message: "Adjustment already saved",
+                data: maySee(viewer, adjustment)
+                    ? stripWhen(!(await canSeeCost(req)), stripAdjustmentCost, adjustment)
+                    : { _id: adjustment._id },
+                replayed: true,
+            });
+        }
 
         const pending = adjustment.status === "pending";
         return res.status(201).json({

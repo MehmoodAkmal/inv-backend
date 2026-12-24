@@ -35,6 +35,12 @@ const salaryPayoutSchema = new mongoose.Schema({
     reversedAt: { type: Date },
     reversedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     reversalReason: { type: String, trim: true },
+    // Idempotency-Key of the POST /salary that made this payout and a
+    // fingerprint of what was asked for (utils/requestKey.js). No unique
+    // index: it can't stop a repeat inside one document, so the key is
+    // checked in the transaction.
+    clientRequestId:   { type: String, trim: true },
+    clientRequestHash: { type: String, select: false },
 }, { _id: false });
 
 const salaryPaymentSchema = new mongoose.Schema({

@@ -13,6 +13,7 @@ import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
+import { maySee, viewerOf } from "../utils/requestKey.js";
 import { canSeeCost, stripSaleCost, stripWhen } from "../utils/costVisibility.js";
 
 const objectId = () => joi.string().hex().length(24);
@@ -87,6 +88,7 @@ export const createSale = async (req, res) => {
         }
         if (!branchId && !isStaff) return fail(res, 400, "Branch is required to process sale");
 
+        const viewer = viewerOf(req, "sales", "view");
         const { sale, replayed } = await saleService.createSale({
             organizationId,
             userId,
@@ -99,6 +101,7 @@ export const createSale = async (req, res) => {
             discount:       value.discount || 0,
             note:           value.note,
             idempotencyKey: getIdempotencyKey(req),
+            viewer,
             offline:        value.offline,
             soldAt:         value.soldAt || null,
             moneyAccountId: value.moneyAccountId || null,
@@ -109,12 +112,16 @@ export const createSale = async (req, res) => {
             canEditPrice:   role === "admin" || Boolean(req.permissions?.sales?.editPrice),
         });
 
+        let data;
+        if (replayed && !maySee(viewer, sale)) data = { _id: sale._id };
+        else if (isStaff && String(sale.branchId) !== ownBranchId) data = otherBranchReceipt(sale);
+        else data = await withoutCostFor(req, sale);
+
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Sale already recorded" : "Sale recorded successfully",
-            data:    isStaff && String(sale.branchId) !== ownBranchId
-                ? otherBranchReceipt(sale, userId)
-                : await withoutCostFor(req, sale),
+            data,
+            ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
         return sendError(res, err, "createSale");
@@ -128,11 +135,10 @@ const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other
  * What staff get back for a sale saved in a branch that is not theirs (an
  * offline sale from before they moved, or a repeat of it). Only what the
  * seller sent and the totals: what was short, the cost lots, the day-close
- * flag, a stock count and the review would tell them about the other branch. Someone who did
- * not make the sale only gets its id.
+ * flag, a stock count and the review would tell them about the other branch. A repeat by
+ * someone who may not see the sale at all only gets its id (maySee, in createSale).
  */
-function otherBranchReceipt(sale, userId) {
-    if (String(sale.createdBy) !== String(userId)) return { _id: sale._id };
+function otherBranchReceipt(sale) {
     const s = typeof sale.toObject === "function" ? sale.toObject() : sale;
     const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj[k] !== undefined).map((k) => [k, obj[k]]));
     const reviewReasons = (s.reviewReasons ?? []).filter((r) => SHAREABLE_REASONS.includes(r));

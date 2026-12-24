@@ -9,6 +9,7 @@ import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
 import { assertFeature } from "../utils/features.js";
+import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -160,48 +161,48 @@ export async function recordPurchase({
 
 /**
  * Pay a supplier. Can't pay more than owed unless allowAdvance (the check and
- * the decrement are one atomic update). Idempotency-Key supported.
+ * the decrement are one atomic update). Idempotency-Key supported; the same
+ * key with other details is a 409 (utils/requestKey.js).
  * Made after today's close of the branch: the entry gets afterDayClose: true
  * and a DayCloseChange row (cashEffect −amount); a replay returns before
  * that and is never logged twice.
  * Returns { entry, currentBalance, replayed }.
  */
 export async function paySupplier(input) {
-    const { organizationId, idempotencyKey } = input;
+    const { organizationId, idempotencyKey, viewer } = input;
+    // allowAdvance is a permission to go below zero, not a detail of the payment.
+    const hash = fingerprint({
+        supplierId: idKey(input.supplierId), branchId: idKey(input.branchId), amount: round2(input.amount),
+        note: textKey(input.note), moneyAccountId: idKey(input.moneyAccountId),
+    });
 
-    const replay = async () => {
-        const entry = await SupplierLedger.findOne({ organizationId, clientRequestId: idempotencyKey });
+    const find = async (session) => {
+        const entry = await SupplierLedger.findOne({ organizationId, clientRequestId: idempotencyKey })
+            .select("+clientRequestHash").session(session);
         if (!entry) return null;
-        const supplier = await Supplier.findById(entry.supplierId).lean();
+        const { _id, amount, createdAt, createdBy, branchId, clientRequestHash } = entry;
+        assertSameDetails({
+            hash, viewer, label: "payment", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+        });
+        const supplier = await Supplier.findById(entry.supplierId).session(session).lean();
         return { entry, currentBalance: round2(supplier?.currentBalance ?? entry.balanceAfter), replayed: true };
     };
 
-    if (idempotencyKey) {
-        const existing = await replay();
-        if (existing) return existing;
-    }
-    if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
-
-    try {
-        const result = await runInTransaction((session) => paySupplierInSession(input, session));
-        return { ...result, replayed: false };
-    } catch (err) {
-        // A parallel request with the same key won the race. Our transaction
-        // then fails either on the unique key or, after the driver retried it,
-        // on the balance check (the winner already took the balance down):
-        // either way, return the winner's payment.
-        if (idempotencyKey) {
-            const existing = await replay();
-            if (existing) return existing;
-        }
-        throw err;
-    }
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find,
+        before: () => {
+            if (input.moneyAccountId) assertFeature(input.disabledFeatures, "moneyAccounts", "moneyAccountId");
+        },
+        run: (session) => paySupplierInSession({ ...input, requestHash: hash }, session),
+    });
 }
 
 async function paySupplierInSession(input, session) {
     const {
         organizationId, userId, supplierId, branchId, amount, note, allowAdvance = false, idempotencyKey,
-        moneyAccountId = null,
+        moneyAccountId = null, requestHash,
     } = input;
     const payment = round2(amount);
 
@@ -234,7 +235,7 @@ async function paySupplierInSession(input, session) {
         note: note || null,
         createdBy: userId,
         ...(money.moneyAccountId ? { moneyAccountId: money.moneyAccountId } : {}),
-        ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 

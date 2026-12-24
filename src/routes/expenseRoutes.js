@@ -8,6 +8,7 @@ import { checkPermission } from "../middleware/checkPermission.js";
 const expenseRouter = express.Router();
 
 // POST /api/v1/expenses — staff roles; permission middleware decides access
+// Idempotency-Key optional: replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED
 expenseRouter.post(
     "/expenses",
     authentication,

@@ -17,6 +17,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
+import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { SOLD_BEFORE_COUNT, countedAfter, countedItemsOf, stillToPutBack, putStockBack } from "./soldBeforeCount.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
@@ -31,7 +32,8 @@ export const LATE_SYNC_MS = 7 * 24 * 60 * 60 * 1000;
  * saved or none of it is.
  *
  * Returns { sale, replayed } — replayed is true when the Idempotency-Key was
- * already used and the original sale is returned instead of selling twice.
+ * already used and the original sale is returned instead of selling twice. An
+ * online sale with the key of another online sale is a 409 (utils/requestKey.js).
  *
  * `branchId` is where the sale is recorded. The caller locks it for online
  * sales. For an offline sale it is only the branch the app says it sold in,
@@ -40,7 +42,7 @@ export const LATE_SYNC_MS = 7 * 24 * 60 * 60 * 1000;
  * caller must not show it in full.
  */
 export async function createSale(input) {
-    const { organizationId, idempotencyKey, offline = false, soldAt = null } = input;
+    const { organizationId, idempotencyKey, offline = false, soldAt = null, viewer } = input;
 
     if (offline && !idempotencyKey) {
         throw new AppError(400, "Offline sales require an Idempotency-Key header");
@@ -49,32 +51,60 @@ export async function createSale(input) {
         throw new AppError(400, "soldAt is only accepted for offline sales (offline: true)");
     }
 
-    if (idempotencyKey) {
-        const existing = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey });
-        if (existing) return { sale: existing, replayed: true };
-    }
-
-    // Feature gates: after the replay lookup, and never for an offline sale
-    // (it already happened at the counter, so it is recorded).
-    if (!offline) assertSaleFeatures(input);
+    // Only an online sale is compared with the first one. An offline sale
+    // already happened at the counter, so its key always returns the first
+    // sale, also when that one was sent online and the reply was lost.
+    const hash = offline ? null : saleFingerprint(input);
+    const find = async (session) => {
+        const sale = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey })
+            .select("+clientRequestHash").session(session);
+        if (!sale) return null;
+        if (!offline && !sale.offline) {
+            const { _id, totalAmount: amount, createdAt, createdBy, branchId, clientRequestHash } = sale;
+            assertSameDetails({
+                hash, viewer, label: "sale", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
+            });
+        }
+        return { sale, replayed: true };
+    };
 
     // Checked after the replay lookup: a retry of an old offline sale must
     // still return the original even when its soldAt is now out of range.
-    const timing = offline ? await offlineTiming(organizationId, soldAt) : null;
-
-    try {
-        const sale = await runInTransaction((session) => createSaleInSession({ ...input, timing }, session));
-        return { sale, replayed: false };
-    } catch (err) {
-        // A parallel request with the same key won the race (our transaction
-        // failed on the unique key, or on stock after the driver retried it).
-        if (idempotencyKey) {
-            const existing = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey });
-            if (existing) return { sale: existing, replayed: true };
-        }
-        throw err;
-    }
+    let timing = null;
+    return saveOnce({
+        key: idempotencyKey,
+        indexed: true,
+        find,
+        before: async () => {
+            // Feature gates: never for an offline sale (it already happened
+            // at the counter, so it is recorded).
+            if (offline) timing = await offlineTiming(organizationId, soldAt);
+            else assertSaleFeatures(input);
+        },
+        run: async (session) => ({ sale: await createSaleInSession({ ...input, timing, requestHash: hash }, session) }),
+    });
 }
+
+/**
+ * Fingerprint of an online sale. The amount paid is the one that would be
+ * recorded (settledPaid), so 1 paisa of rounding between two versions of the
+ * app is never "other details".
+ */
+function saleFingerprint({ branchId, paymentType, customerId, items, amountPaid, discount = 0, note, moneyAccountId }) {
+    const { totalAmount } = saleTotals(items, items.map((l) => roundQty(l.quantity)), discount);
+    const paid = settledPaid({ paymentType, items, discount, totalAmount, paid: round2(amountPaid), offline: false });
+    return fingerprint({
+        branchId: idKey(branchId), paymentType, customerId: idKey(customerId),
+        items: items.map((l) => [idKey(l.itemId), roundQty(l.quantity), round2(l.sellingPrice)]),
+        paid, discount: round2(discount), note: textKey(note),
+        moneyAccountId: paid > 0 ? idKey(moneyAccountId) : null, // ignored when nothing is paid
+    });
+}
+
+const saleTotals = (items, quantities, discount) => {
+    const subtotal = round2(items.reduce((s, l, i) => s + lineAmount(quantities[i], l.sellingPrice), 0));
+    return { subtotal, totalAmount: round2(subtotal - discount) };
+};
 
 function assertSaleFeatures({ disabledFeatures, discount, paymentType, customerId, moneyAccountId }) {
     if (discount > 0) assertFeature(disabledFeatures, "discounts", "discount");
@@ -184,7 +214,7 @@ async function createSaleInSession(input, session) {
         organizationId, userId, paymentType, customerId, ownBranchId = null,
         items, amountPaid, discount = 0, note, idempotencyKey,
         offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
-        role = "cashier",
+        role = "cashier", requestHash = null,
     } = input;
     // Taken before the first read, so any stock count approved after this time
     // has seen this sale (see stillToPutBack).
@@ -245,8 +275,7 @@ async function createSaleInSession(input, session) {
     }
 
     // ── Totals (checked before any write) ─────────────────────────────────
-    const subtotal = round2(items.reduce((s, l, i) => s + lineAmount(lineQty[i], l.sellingPrice), 0));
-    const totalAmount = round2(subtotal - discount);
+    const { subtotal, totalAmount } = saleTotals(items, lineQty, discount);
     const paid = settledPaid({
         paymentType, items, discount, totalAmount, paid: round2(amountPaid), offline,
     });
@@ -388,6 +417,7 @@ async function createSaleInSession(input, session) {
         note: note || null,
         ...moneyFields,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
+        ...(idempotencyKey && requestHash ? { clientRequestHash: requestHash } : {}),
         ...(offline ? {
             offline: true,
             syncedAt,

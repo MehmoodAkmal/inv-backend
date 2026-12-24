@@ -51,10 +51,20 @@ const expenseSchema = new mongoose.Schema({
     // The money account the expense was paid from. Absent = the branch's
     // cash drawer. No default.
     moneyAccountId:  { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+    // Idempotency-Key of POST /expenses and a fingerprint of what was asked for
+    // (utils/requestKey.js). Optional, no default, no backfill.
+    clientRequestId:   { type: String, trim: true },
+    clientRequestHash: { type: String, select: false },
 }, { timestamps: true });
 
 // Primary reporting query: expenses for a branch within a date range
 expenseSchema.index({ organizationId: 1, branchId: 1, date: -1 });
+
+// One expense per Idempotency-Key per organization (partial: most have none).
+expenseSchema.index(
+    { organizationId: 1, clientRequestId: 1 },
+    { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
 
 const Expense = mongoose.model("Expense", expenseSchema);
 export default Expense;

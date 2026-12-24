@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import Stock from "../Schemas/stock.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import StockBatch from "../Schemas/stockBatch.js";
@@ -13,6 +12,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { stockInDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
+import { fingerprint } from "../utils/requestKey.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -60,7 +60,7 @@ function assertStockInFeatures({ disabledFeatures, supplierId, paidAmount, paidF
 
 /** Fingerprint of what the caller asked for (the key itself and the user are not part of it). */
 function requestHash(input) {
-    const pick = {
+    return fingerprint({
         itemId: String(input.itemId), branchId: String(input.branchId),
         quantity: roundQty(input.quantity),
         costPrice: input.costPrice ?? null, sellingPrice: input.sellingPrice ?? null,
@@ -69,8 +69,7 @@ function requestHash(input) {
         paidAmount: input.paidAmount ?? null,
         paidFromAccountId: input.paidFromAccountId ? String(input.paidFromAccountId) : null,
         opening: !!input.opening,
-    };
-    return crypto.createHash("sha256").update(JSON.stringify(pick)).digest("hex");
+    });
 }
 
 /**
