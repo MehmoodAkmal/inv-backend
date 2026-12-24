@@ -17,7 +17,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
-import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { SOLD_BEFORE_COUNT, countedAfter, countedItemsOf, stillToPutBack, putStockBack } from "./soldBeforeCount.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
@@ -56,7 +56,7 @@ export async function createSale(input) {
     // sale, also when that one was sent online and the reply was lost.
     const hash = offline ? null : saleFingerprint(input);
     const find = async (session) => {
-        const sale = await Sale.findOne({ organizationId, clientRequestId: idempotencyKey })
+        const sale = await Sale.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
             .select("+clientRequestHash").session(session);
         if (!sale) return null;
         if (!offline && !sale.offline) {

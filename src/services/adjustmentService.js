@@ -3,7 +3,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import Organization from "../Schemas/organization.js";
 import Item from "../Schemas/item.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
-import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { assertQtyForUnit, roundQty, lineAmount, qtyGte } from "../utils/quantity.js";
 import { removeStockFIFO, addStockLots, requireActiveBranch, currentQuantity } from "./inventoryCore.js";
 import { post } from "./ledger/postingService.js";
@@ -110,7 +110,7 @@ export async function createAdjustment(input) {
     return saveOnce({
         key: idempotencyKey,
         find: async (session) => {
-            const adj = await StockAdjustment.findOne({ organizationId, clientRequestId: idempotencyKey })
+            const adj = await StockAdjustment.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
                 .select("+clientRequestHash").session(session);
             if (!adj) return null;
             const { _id, quantityChange: amount, createdAt, createdBy, branchId, clientRequestHash } = adj;

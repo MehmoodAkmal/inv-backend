@@ -261,7 +261,7 @@ describe("the 7 money endpoints save the account", () => {
         return res.body.data;
     }
 
-    test("POST /sales: moneyAccountId saved (also on the at-sale payment entry); replay keeps it; drawer → absent", async () => {
+    test("POST /sales: moneyAccountId saved (also on the at-sale payment entry); another account with the same key → 409; drawer → absent", async () => {
         const { ctx, A, jazz, bank } = await withStock();
         const k = key();
         const res = await ctx.api.post("/sales", { ...cash(ctx.branch, [line(A._id, 2, 250)]), moneyAccountId: id(jazz) }, k);
@@ -269,7 +269,8 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal(String((await raw("Sale", res.body.data._id)).moneyAccountId), id(jazz));
 
         const again = await ctx.api.post("/sales", { ...cash(ctx.branch, [line(A._id, 2, 250)]), moneyAccountId: id(bank) }, k);
-        assert.equal(again.status, 200);
+        assert.equal(again.status, 409, "another account with the same key is another detail");
+        assert.equal(again.body.code, "IDEMPOTENCY_KEY_REUSED");
         assert.equal(String((await raw("Sale", res.body.data._id)).moneyAccountId), id(jazz));
         assert.equal(await M("Sale").countDocuments({ organizationId: ctx.org._id }), 1);
 
@@ -334,7 +335,7 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal("moneyAccountFallback" in r, false);
     });
 
-    test("POST /payments: moneyAccountId saved; replay keeps it; invalid → 400 errors.moneyAccountId", async () => {
+    test("POST /payments: moneyAccountId saved; another account with the same key → 409; invalid → 400 errors.moneyAccountId", async () => {
         const { ctx, jazz, bank, other } = await setup();
         const cust = await customerWith(ctx, 1000);
         const k = key();
@@ -344,7 +345,8 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal(String((await raw("LedgerEntry", res.body.data.entry._id)).moneyAccountId), id(jazz));
 
         const again = await ctx.api.post("/payments", { ...body, moneyAccountId: id(bank) }, k);
-        assert.equal(again.status, 200);
+        assert.equal(again.status, 409, "another account with the same key is another detail");
+        assert.equal(again.body.code, "IDEMPOTENCY_KEY_REUSED");
         assert.equal(String((await raw("LedgerEntry", res.body.data.entry._id)).moneyAccountId), id(jazz));
 
         const bad = await ctx.api.post("/payments", { ...body, moneyAccountId: id(other) });
@@ -357,7 +359,7 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal("moneyAccountId" in (await raw("LedgerEntry", plain.body.data.entry._id)), false);
     });
 
-    test("POST /suppliers/:id/payments: moneyAccountId saved; replay keeps it; invalid → 400", async () => {
+    test("POST /suppliers/:id/payments: moneyAccountId saved; another account with the same key → 409; invalid → 400", async () => {
         const { ctx, jazz, bank, off } = await setup();
         const sup = await supplierWith(ctx, 5000);
         const k = key();
@@ -367,7 +369,8 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal(String((await raw("SupplierLedger", res.body.data.entry._id)).moneyAccountId), id(bank));
 
         const again = await ctx.api.post(`/suppliers/${sup._id}/payments`, { ...body, moneyAccountId: id(jazz) }, k);
-        assert.equal(again.status, 200);
+        assert.equal(again.status, 409, "another account with the same key is another detail");
+        assert.equal(again.body.code, "IDEMPOTENCY_KEY_REUSED");
         assert.equal(String((await raw("SupplierLedger", res.body.data.entry._id)).moneyAccountId), id(bank));
 
         const bad = await ctx.api.post(`/suppliers/${sup._id}/payments`, { ...body, moneyAccountId: id(off) });

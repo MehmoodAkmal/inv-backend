@@ -5,7 +5,7 @@ import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { assertFeature } from "../utils/features.js";
 import { AppError, getIdempotencyKey, round2, runInTransaction, sendError } from "../utils/transaction.js";
-import { assertSameDetails, fingerprint, idKey, maySee, saveOnce, textKey, viewerOf } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, idKey, maySee, saveOnce, textKey, viewerOf } from "../utils/requestKey.js";
 import { todayLocal } from "../utils/period.js";
 import { checkDayLock, dayOf, logLateChange } from "../services/dayLockService.js";
 import { resolveMoneyAccount } from "../services/moneyAccountService.js";
@@ -99,7 +99,7 @@ export const createExpense = async (req, res) => {
         const { expense, replayed } = await saveOnce({
             key,
             find: async (session) => {
-                const doc = await Expense.findOne({ organizationId, clientRequestId: key })
+                const doc = await Expense.findOne({ organizationId, clientRequestId: byKey(key) })
                     .select("+clientRequestHash").session(session);
                 if (!doc) return null;
                 assertSameDetails({

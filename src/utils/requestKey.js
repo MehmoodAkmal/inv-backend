@@ -23,6 +23,13 @@ export const idKey = (id) => (id ? String(id).toLowerCase() : null);
 export const textKey = (text) => String(text ?? "").trim() || null;
 
 /**
+ * The clientRequestId filter. $type looks redundant but is needed: the index is
+ * partial ({ $type: "string" }) and MongoDB does not use it for a plain
+ * equality; it would read every record of the shop instead.
+ */
+export const byKey = (key) => ({ $eq: key, $type: "string" });
+
+/**
  * Save once. Returns what `run` returns plus replayed: false, or what `find`
  * returns for the record this key already saved.
  *

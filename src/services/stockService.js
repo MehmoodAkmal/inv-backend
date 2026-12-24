@@ -12,7 +12,7 @@ import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { stockInDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
-import { fingerprint } from "../utils/requestKey.js";
+import { byKey, fingerprint } from "../utils/requestKey.js";
 
 /**
  * Stock in (purchase received): creates a FIFO batch, adds to the branch's
@@ -78,7 +78,7 @@ function requestHash(input) {
  * the current stock total and supplier balance.
  */
 async function replayOf(organizationId, idempotencyKey, hash) {
-    const batch = await StockBatch.findOne({ organizationId, clientRequestId: idempotencyKey });
+    const batch = await StockBatch.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) });
     if (!batch) return null;
     if (batch.clientRequestHash && batch.clientRequestHash !== hash) {
         throw new AppError(409, "This Idempotency-Key was already used for a different stock in", { code: "IDEMPOTENCY_KEY_REUSED" });

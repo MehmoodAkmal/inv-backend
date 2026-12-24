@@ -9,7 +9,7 @@ import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
 import { assertFeature } from "../utils/features.js";
-import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
 /**
  * Suppliers and what the business owes them. The balance only moves with an
@@ -177,7 +177,7 @@ export async function paySupplier(input) {
     });
 
     const find = async (session) => {
-        const entry = await SupplierLedger.findOne({ organizationId, clientRequestId: idempotencyKey })
+        const entry = await SupplierLedger.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
             .select("+clientRequestHash").session(session);
         if (!entry) return null;
         const { _id, amount, createdAt, createdBy, branchId, clientRequestHash } = entry;

@@ -75,15 +75,6 @@
  *     (the new manual_journal sourceType and the fixed_assets / accruals
  *      account groups are enum-only and need no index or backfill.)
  *     No backfill. Run --dry-run first; it should list only these.
- *   - Customer write-off (Dec 2026): new CustomerWriteOff collection,
- *     CustomerWriteOff is new to this list. Three new indexes, nothing dropped:
- *       CustomerWriteOff { organizationId, idempotencyKey } unique
- *       CustomerWriteOff { organizationId, customerId, _id: -1 }
- *       CustomerWriteOff { organizationId, createdAt: -1, _id: -1 }
- *     (the new LedgerEntry types writeoff / writeoff_reversal, the
- *      referenceWriteOffId field and the customer_writeoff sourceType are
- *      enum/field-only and need no index or backfill.)
- *     No backfill. Run --dry-run first; it should list only these.
  *   - Nothing recorded twice (Phase 6, Dec 2026): two new indexes, nothing
  *     dropped:
  *       Expense         { organizationId, clientRequestId } unique,
@@ -93,17 +84,26 @@
  *     Expense, Stock, Customer, Branch, Employee, Permission and User are new
  *     to this list. Their existing indexes are unchanged, so apart from the
  *     Expense one above they should show "nothing to do".
+ *   - Customer write-off (Dec 2026): new CustomerWriteOff collection,
+ *     CustomerWriteOff is new to this list. Three new indexes, nothing dropped:
+ *       CustomerWriteOff { organizationId, idempotencyKey } unique
+ *       CustomerWriteOff { organizationId, customerId, _id: -1 }
+ *       CustomerWriteOff { organizationId, createdAt: -1, _id: -1 }
+ *     (the new LedgerEntry types writeoff / writeoff_reversal, the
+ *      referenceWriteOffId field and the customer_writeoff sourceType are
+ *      enum/field-only and need no index or backfill.)
+ *     No backfill. Run --dry-run first; it should list only these.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that
  * nothing you still need is listed as DROP. Before it changes anything it
  * looks for duplicates that would stop a unique index (BLOCKED); with one of
- * those the real run changes nothing and ends with an error code. Take a backup before
- * running it on production.
+ * those the real run changes nothing and ends with an error code. Take a
+ * backup before running it on production.
  */
 import "dotenv/config";
 import mongoose from "mongoose";
-import { migrateIndexes } from "./indexModels.js";
+import { migrateIndexes } from "./migrationPlan.js";
 
 const dryRun = process.argv.includes("--dry-run");
 

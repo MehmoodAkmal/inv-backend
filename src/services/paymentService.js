@@ -9,7 +9,7 @@ import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { customerPaymentDraft } from "./ledger/rules.js";
 import { assertFeature } from "../utils/features.js";
-import { assertSameDetails, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
+import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
 /**
  * Record a payment received from a customer. The balance check and the
@@ -31,7 +31,7 @@ export async function recordPayment(input) {
     });
 
     const find = async (session) => {
-        const entry = await LedgerEntry.findOne({ organizationId, clientRequestId: idempotencyKey })
+        const entry = await LedgerEntry.findOne({ organizationId, clientRequestId: byKey(idempotencyKey) })
             .select("+clientRequestHash").session(session);
         if (!entry) return null;
         const { _id, amount, createdAt, createdBy, branchId, clientRequestHash } = entry;
