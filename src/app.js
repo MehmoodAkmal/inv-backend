@@ -16,7 +16,9 @@ dotenv.config({ quiet: true });
 
 // Vercel sits in front as one proxy hop. Trusting it gives req.ip the real
 // client address, so the rate limit counts each user separately instead of
-// putting everyone behind the proxy's single IP.
+// putting everyone behind the proxy's single IP. Only the LAST address in
+// x-forwarded-for (the one the proxy added) is used, so a client cannot choose
+// its own: the sign-in limits (services/loginLimitService.js) rely on that.
 if (process.env.VERCEL || process.env.TRUST_PROXY) {
   app.set("trust proxy", Number(process.env.TRUST_PROXY) || 1);
 }
@@ -42,8 +44,9 @@ const corsOptions = {
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "x-branch-id", "Idempotency-Key"],
-  // Lets the frontend (another origin) read the timing in DevTools
-  exposedHeaders: ["Server-Timing"],
+  // Lets the frontend (another origin) read the timing in DevTools, and how
+  // long to wait after a 429
+  exposedHeaders: ["Server-Timing", "Retry-After"],
 };
 
 app.use(serverTiming);

@@ -4,7 +4,9 @@ import Employee from "../Schemas/employee.js";
 import Permission from "../Schemas/permission.js";
 import { createStaffSchema, updateStaffSchema } from "../validation/auth.js";
 import { validateInput } from "../utils/validation.js";
-import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
+import { AppError, sendError } from "../utils/transaction.js";
+import { giveTemporaryPassword } from "../services/passwordResetService.js";
 
 // Safe fields to return — never expose password
 const SAFE_FIELDS = "firstName lastName email role isActive branchId organizationId createdAt updatedAt";
@@ -234,5 +236,40 @@ export const deactivateStaff = async (req, res) => {
             success: false,
             message: "An unexpected error occurred",
         });
+    }
+};
+
+// POST /staff/:id/reset-password — admin only, no body
+// Gives a manager or cashier a new temporary password, shown once, and ends
+// every session they have open.
+export const resetStaffPassword = async (req, res) => {
+    try {
+        const { id } = req.params;
+        assertId(id, "Staff member");
+
+        // Same ownership + role guard as updateStaff: also 404 for the owner's own account
+        const staff = await User.findOne({
+            _id: id,
+            organizationId: req.user.organizationId,
+            role: { $in: STAFF_ROLES },
+        });
+        if (!staff) throw new AppError(404, "Staff member not found");
+        if (!staff.isActive) {
+            throw new AppError(409, "This person is switched off. Switch them on first, then reset the password.",
+                { code: "STAFF_INACTIVE" });
+        }
+
+        const temporaryPassword = await giveTemporaryPassword(staff);
+        const { _id, firstName, lastName, email, role } = staff;
+
+        // The response carries a password, so nothing along the way may keep it
+        res.set("Cache-Control", "no-store");
+        return res.status(200).json({
+            success: true,
+            message: "Password reset",
+            data: { staff: { _id, firstName, lastName, email, role }, temporaryPassword },
+        });
+    } catch (err) {
+        return sendError(res, err, "resetStaffPassword");
     }
 };

@@ -24,12 +24,13 @@ import JournalEntry from "../Schemas/journalEntry.js";
 import MoneyMovement from "../Schemas/moneyMovement.js";
 import ManualJournal from "../Schemas/manualJournal.js";
 import CustomerWriteOff from "../Schemas/customerWriteOff.js";
+import LoginAttempt from "../Schemas/loginAttempt.js";
 
 export const INDEX_MODELS = [
     Item, Sale, LedgerEntry, StockTransfer, StockAdjustment, StockCount, SaleReturn, MonthClose,
     StockBatch, StockMovement, DayClose, Supplier, SupplierLedger, SalaryPayment,
     DayCloseChange, Category, Account, JournalEntry,
-    MoneyMovement, ManualJournal, CustomerWriteOff,
+    MoneyMovement, ManualJournal, CustomerWriteOff, LoginAttempt,
 ];
 
 /** Dry-run plan: what syncIndexes() would create and drop, per model. */

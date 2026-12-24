@@ -84,6 +84,12 @@
  *      referenceWriteOffId field and the customer_writeoff sourceType are
  *      enum/field-only and need no index or backfill.)
  *     No backfill. Run --dry-run first; it should list only these.
+ *   - Safer sign-in (Dec 2026): new LoginAttempt collection, LoginAttempt is
+ *     new to this list. One new index, nothing dropped:
+ *       LoginAttempt { expiresAt } expires at that time (removes old counters)
+ *     (one document per key comes from _id, so the sign-in limits are already
+ *      right before this runs; without it old counters are only not removed.)
+ *     No backfill. Run --dry-run first; it should list only this.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

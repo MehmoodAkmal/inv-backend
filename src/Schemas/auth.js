@@ -1,6 +1,9 @@
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
 import { clearCacheOnWrite, userTokenCache } from "../utils/ttlCache.js";
+import { MIN_PASSWORD_LENGTH } from "../utils/password.js";
+
+const HASH_ROUNDS = 10;
 
 const userSchema = new mongoose.Schema({
     firstName: { type: String, required: true },
@@ -15,7 +18,7 @@ const userSchema = new mongoose.Schema({
     password: {
         type: String,
         required: true,
-        minLength: 6,
+        minLength: MIN_PASSWORD_LENGTH, // of the plain password: the hash is made after validation
         select: false,
     },
     role: {
@@ -54,11 +57,21 @@ const userSchema = new mongoose.Schema({
 
 userSchema.pre("save", async function () {
     if (!this.isModified("password")) return;
-    this.password = await bcrypt.hash(this.password, 10);
+    this.password = await bcrypt.hash(this.password, HASH_ROUNDS);
 });
 
 userSchema.methods.comparePassword = function (candidatePassword) {
     return bcrypt.compare(candidatePassword, this.password);
+};
+
+// The hash of a random value nobody kept. Same cost as HASH_ROUNDS, so checking
+// it takes as long as checking a real password (test/loginLimits.test.js).
+export const FAKE_PASSWORD_HASH = "$2b$10$Lfn/L/UnhY0LhKKA/eANCebyZhFrAmuJwiDHbvqVfcYnFcSQCV7su";
+
+/** For an unknown email: the same work as a real check, always false. */
+export const fakePasswordCheck = async (candidatePassword) => {
+    await bcrypt.compare(candidatePassword, FAKE_PASSWORD_HASH);
+    return false;
 };
 
 // Keeps the per-instance session check in authentication fresh after a reset
