@@ -7,6 +7,7 @@ import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
+import { customerBalanceFor } from "../services/customerBalanceService.js";
 import { SOLD_BEFORE_COUNT, stillToPutBack } from "../services/soldBeforeCount.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
@@ -14,7 +15,7 @@ import { failValidation, dateFilter, queryDate } from "../utils/controllerHelper
 import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
 import { maySee, viewerOf } from "../utils/requestKey.js";
-import { canSeeCost, stripSaleCost, stripWhen } from "../utils/costVisibility.js";
+import { canSeeCost, plain, stripSaleCost, stripWhen } from "../utils/costVisibility.js";
 
 const objectId = () => joi.string().hex().length(24);
 
@@ -115,7 +116,12 @@ export const createSale = async (req, res) => {
         let data;
         if (replayed && !maySee(viewer, sale)) data = { _id: sale._id };
         else if (isStaff && String(sale.branchId) !== ownBranchId) data = otherBranchReceipt(sale);
-        else data = await withoutCostFor(req, sale);
+        else {
+            data = plain(await withoutCostFor(req, sale));
+            // Only here: a sale kept in another branch never shows the balance,
+            // and the offline queue has no receipt to put it on.
+            if (!value.offline) Object.assign(data, await customerBalanceFor(req, sale.customerId));
+        }
 
         return res.status(replayed ? 200 : 201).json({
             success: true,
@@ -232,6 +238,7 @@ export const getSaleById = async (req, res) => {
         }
 
         const sale = await Sale.findOne(filter)
+            .populate("branchId", "name address phone")
             .populate("customerId", "name phone address")
             .populate("createdBy",  "firstName lastName")
             .populate("moneyAccountId", "name moneyKind last4")
@@ -242,7 +249,10 @@ export const getSaleById = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Sale fetched successfully",
-            data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, withCreditAtSale(sale)),
+            data: {
+                ...stripWhen(!(await canSeeCost(req)), stripSaleCost, withCreditAtSale(sale)),
+                ...(sale.paymentType === "credit" ? await customerBalanceFor(req, sale.customerId?._id) : {}),
+            },
         });
     } catch (err) {
         console.error("getSaleById error:", err);

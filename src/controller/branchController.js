@@ -4,6 +4,7 @@ import Organization from "../Schemas/organization.js";
 import { createBranchSchema, updateBranchSchema } from "../validation/branch.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
+import { BRANCH_PHONE, resolvePhoneUpdate } from "../utils/phone.js";
 import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { ensureDrawer } from "../services/moneyAccountService.js";
 import Account, { drawerNameFor, drawerSystemKey } from "../Schemas/account.js";
@@ -21,7 +22,7 @@ export const createBranch = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const name = cleanBranchName(value.name);
-        const { address } = value;
+        const { address, phone } = value;
         const organizationId = req.user.organizationId;
 
         // Enforce per-plan branch limit
@@ -48,6 +49,7 @@ export const createBranch = async (req, res) => {
                 organizationId,
                 name,
                 ...(address !== undefined && { address }),
+                ...(phone && { phone }),
             }], { session });
             await ensureDrawer(created, session, { createdBy: req.user.id });
             return { branch: created };
@@ -166,6 +168,8 @@ export const updateBranch = async (req, res) => {
 
         const set = { ...value };
         if (set.name !== undefined) set.name = cleanBranchName(set.name);
+        const phone = resolvePhoneUpdate(branch.phone, set.phone, "phone", BRANCH_PHONE);
+        if (phone === undefined) delete set.phone; else set.phone = phone;
 
         // The branch and its cash drawer's name change together.
         const updatedBranch = await runInTransaction(async (session) => {

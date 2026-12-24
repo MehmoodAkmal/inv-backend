@@ -17,10 +17,11 @@ export const getCatalog = async (req, res) => {
 
         const { organizationId } = req.user;
         const branchId = resolveBranch(req, value.branchId, "load the catalog of");
-        const branch = await Branch.exists({ _id: branchId, organizationId, isActive: true });
+        const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true })
+            .select("name address phone").lean();
         if (!branch) throw new AppError(400, "Branch not found or inactive");
 
-        const data = await buildCatalog({ organizationId, branchId, since: value.since ?? null });
+        const data = await buildCatalog({ organizationId, branch, since: value.since ?? null });
         return res.status(200).json({ success: true, message: "Catalog fetched", data });
     } catch (err) {
         return sendError(res, err, "getCatalog");

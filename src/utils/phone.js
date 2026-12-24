@@ -6,7 +6,8 @@ import { AppError } from "./transaction.js";
  *
  * Spaces, dashes, dots and brackets are removed, then a leading +92, 0092 or
  * 92 is turned into 0. What is left must be "03" plus 9 digits (11 digits),
- * and that is what is stored: 03XXXXXXXXX. Landlines are not accepted.
+ * and that is what is stored: 03XXXXXXXXX. Landlines are not accepted, except
+ * for a branch (BRANCH_PHONE below): that number is only printed on receipts.
  * An empty value is allowed (the field is optional everywhere).
  */
 
@@ -14,37 +15,49 @@ export const PHONE_MESSAGE = "Enter a valid mobile number, like 0300 1234567";
 
 const NOISE = /[\s\-().[\]]/g;
 const PK_MOBILE = /^03\d{9}$/;
+// 0, area code (never starts with 1 or 3) and number: 10 or 11 digits.
+// Karachi (021) and Lahore (042) numbers always have 8 digits, so 11.
+const PK_LANDLINE = /^0(?:(?:21|42)\d{8}|(?!21|42)[24-9]\d{8,9})$/;
+// 111 and 6 digits, with or without an area code in front.
+const PK_UAN = /^(?:0[24-9]\d{1,2})?111\d{6}$/;
+
+/** No spaces or dashes, and a leading +92, 0092 or 92 written as 0. */
+const nationalForm = (raw) => String(raw ?? "").replace(NOISE, "").replace(/^(?:\+92|0092|92)/, "0");
 
 /** "03XXXXXXXXX" for a valid number, otherwise null. Empty input gives null. */
 export function normalizePkMobile(raw) {
-    if (raw === undefined || raw === null) return null;
-    let s = String(raw).replace(NOISE, "");
-    if (!s) return null;
-    if (s.startsWith("+")) {
-        // + is only allowed as the very first character, followed by 92.
-        if (!s.startsWith("+92")) return null;
-        s = `0${s.slice(3)}`;
-    } else if (s.startsWith("0092")) {
-        s = `0${s.slice(4)}`;
-    } else if (s.startsWith("92") && s.length === 12) {
-        s = `0${s.slice(2)}`;
-    }
+    const s = nationalForm(raw);
     return PK_MOBILE.test(s) ? s : null;
 }
+
+/**
+ * A mobile, landline or UAN number as its digits, otherwise null:
+ * 03001234567, 04235761234, 021111222333, 111222333.
+ */
+export function normalizePkPhone(raw) {
+    const s = nationalForm(raw).replace(/^0(?=111\d{6}$)/, ""); // +92 111 222 333
+    return [PK_MOBILE, PK_LANDLINE, PK_UAN].some((form) => form.test(s)) ? s : null;
+}
+
+/** What a phone field accepts: customers, suppliers and staff, or a branch. */
+const MOBILE = { normalize: normalizePkMobile, message: PHONE_MESSAGE };
+export const BRANCH_PHONE = {
+    normalize: normalizePkPhone,
+    message: "Enter a valid mobile, landline or UAN number, like 0300 1234567, 042 35761234 or 111 222 333",
+};
 
 /** True when the value is empty (undefined, null, "" or only noise). */
 export const isEmptyPhone = (raw) => raw === undefined || raw === null || String(raw).trim() === "";
 
 /**
  * Joi rule for a CREATE body: empty is allowed, anything else must be a valid
- * mobile number and is replaced by its normalized form. `max` limits the raw
+ * number (`accept`) and is replaced by its normalized form. `max` limits the raw
  * text (its message stays the usual joi one, and comes first).
  */
-export function phone({ max = 20 } = {}) {
+export function phone({ max = 20, accept = MOBILE } = {}) {
     return joi.string().max(max).trim().allow("", null).optional().custom((value, helpers) => {
         if (isEmptyPhone(value)) return value;
-        const normalized = normalizePkMobile(value);
-        return normalized ?? helpers.message({ custom: PHONE_MESSAGE });
+        return accept.normalize(value) ?? helpers.message({ custom: accept.message });
     });
 }
 
@@ -57,16 +70,16 @@ export const phoneOnUpdate = ({ max = 20 } = {}) => joi.string().max(max).trim()
  * typed number never blocks another edit. Returns what to store:
  *   undefined  field not sent, or unchanged       (leave the stored value)
  *   null       cleared
- *   "03..."    a new valid number, normalized
+ *   "03..."    a new valid number, normalized (`accept`: which numbers are valid)
  * Throws 400 VALIDATION_ERROR on `phone` for a changed, invalid number.
  */
-export function resolvePhoneUpdate(oldPhone, sent, field = "phone") {
+export function resolvePhoneUpdate(oldPhone, sent, field = "phone", accept = MOBILE) {
     if (sent === undefined) return undefined;
     if (isEmptyPhone(sent)) return isEmptyPhone(oldPhone) ? undefined : null;
     const text = String(sent).trim();
     if (!isEmptyPhone(oldPhone) && text === String(oldPhone).trim()) return undefined;
-    const normalized = normalizePkMobile(text);
-    if (!normalized) throw new AppError(400, PHONE_MESSAGE, { code: "VALIDATION_ERROR", field });
+    const normalized = accept.normalize(text);
+    if (!normalized) throw new AppError(400, accept.message, { code: "VALIDATION_ERROR", field });
     return normalized === oldPhone ? undefined : normalized;
 }
 

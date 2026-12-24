@@ -21,7 +21,8 @@ import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from 
  * (cashEffect +amount). A replay returns before any of that, so it is never
  * flagged or logged twice. The same key with other details is a 409 (utils/requestKey.js).
  *
- * Returns { entry, currentBalance, replayed }.
+ * Returns { entry, currentBalance, customerBalanceAt, replayed }. The balance is
+ * the one at customerBalanceAt: on a replay it is read again, not the old one.
  */
 export async function recordPayment(input) {
     const { organizationId, idempotencyKey, viewer } = input;
@@ -38,8 +39,11 @@ export async function recordPayment(input) {
         assertSameDetails({
             hash, viewer, label: "payment", saved: { _id, amount, createdAt, createdBy, branchId, hash: clientRequestHash },
         });
+        const customerBalanceAt = new Date();
         const customer = await Customer.findById(entry.customerId).session(session).lean();
-        return { entry, currentBalance: round2(customer?.currentBalance ?? entry.balanceAfter), replayed: true };
+        return {
+            entry, currentBalance: round2(customer?.currentBalance ?? entry.balanceAfter), customerBalanceAt, replayed: true,
+        };
     };
 
     return saveOnce({
@@ -90,6 +94,8 @@ async function recordPaymentInSession(input, session) {
         );
     }
 
+    const customerBalanceAt = new Date();
+
     const closed = await closedToday({ organizationId, branchId, session });
 
     const [entry] = await LedgerEntry.create([{
@@ -118,5 +124,5 @@ async function recordPaymentInSession(input, session) {
     // General ledger #4: Dr money, Cr customer dues. Same transaction.
     await post(session, organizationId, () => customerPaymentDraft({ entry, customer, money }));
 
-    return { entry, currentBalance: newBalance };
+    return { entry, currentBalance: newBalance, customerBalanceAt };
 }

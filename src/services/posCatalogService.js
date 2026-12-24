@@ -16,11 +16,13 @@ import { disabledFeatures } from "../utils/features.js";
  * counts as changed when the item itself or its stock in this branch changed
  * (updatedAt) — plus the ids of items/customers/categories deactivated since
  * then. Categories are always sent in full (few, and needed for names).
+ * `branch` (name, address, phone for the receipt) is always sent too.
  * The client stores `serverTime` and sends it back as `since` next time;
  * serverTime is taken before reading, so nothing written during the read is
  * missed (at worst it is sent twice).
  */
-export async function buildCatalog({ organizationId, branchId, since = null }) {
+export async function buildCatalog({ organizationId, branch, since = null }) {
+    const branchId = branch._id;
     const serverTime = new Date();
     const changed = since ? { updatedAt: { $gte: since } } : {};
 
@@ -71,6 +73,7 @@ export async function buildCatalog({ organizationId, branchId, since = null }) {
 
     return {
         branchId: String(branchId),
+        branch: { name: branch.name, address: branch.address || null, phone: branch.phone || null },
         serverTime,
         since: since ?? null,
         full: !since,

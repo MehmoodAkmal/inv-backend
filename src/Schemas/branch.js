@@ -15,6 +15,11 @@ const branchSchema = new mongoose.Schema({
         type: String,
         trim: true,
     },
+    // Printed on receipts: mobile, landline or UAN, digits only. Optional: older branches have none.
+    phone: {
+        type: String,
+        trim: true,
+    },
     isActive: {
         type: Boolean,
         default: true, // soft-delete flag instead of hard delete

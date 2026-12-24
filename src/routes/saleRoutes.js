@@ -24,6 +24,8 @@ const saleRouter = express.Router();
 // is used and flagged other_branch. Online, staff always sell in their own.
 // Made before a stock count that was approved before it arrived: flagged
 // sold_before_count (services/soldBeforeCount.js).
+// Online with a customer, data also has customerBalanceNow and customerBalanceAt (the balance now and
+// when it was read), only for people who may see it (services/customerBalanceService.js).
 saleRouter.post(
     "/sales",
     authentication,
@@ -72,6 +74,7 @@ saleRouter.post(
 );
 
 // GET /api/v1/sales/:id — admin, manager, cashier
+// branchId { _id, name, address, phone }; a credit sale also has customerBalanceNow and customerBalanceAt.
 saleRouter.get(
     "/sales/:id",
     authentication,
@@ -82,6 +85,7 @@ saleRouter.get(
 );
 
 // POST /api/v1/sales/:id/returns — goods brought back by the customer
+// With a customer, data also has customerBalanceNow and customerBalanceAt.
 saleRouter.post(
     "/sales/:id/returns",
     authentication,

@@ -2,11 +2,12 @@ import joi from "joi";
 import Sale from "../Schemas/sale.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import * as returnService from "../services/returnService.js";
+import { customerBalanceFor } from "../services/customerBalanceService.js";
 import { getIdempotencyKey, sendError, AppError } from "../utils/transaction.js";
 import { objectId, assertId, resolveBranch, failValidation } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
-import { canSeeCost, stripReturnCost, stripWhen } from "../utils/costVisibility.js";
+import { canSeeCost, plain, stripReturnCost, stripWhen } from "../utils/costVisibility.js";
 import { maySee, viewerOf } from "../utils/requestKey.js";
 
 const createSchema = joi.object({
@@ -56,7 +57,10 @@ export const createSaleReturn = async (req, res) => {
             message: replayed ? "Return already recorded" : "Return recorded",
             data: replayed && !maySee(viewer, saleReturn)
                 ? { _id: saleReturn._id }
-                : stripWhen(!(await canSeeCost(req)), stripReturnCost, saleReturn),
+                : {
+                    ...plain(stripWhen(!(await canSeeCost(req)), stripReturnCost, saleReturn)),
+                    ...(await customerBalanceFor(req, saleReturn.customerId)),
+                },
             ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {

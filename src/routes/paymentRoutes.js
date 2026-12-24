@@ -13,6 +13,7 @@ const paymentRouter = express.Router();
 
 // POST /api/v1/payments — admin, manager, cashier
 // Idempotency-Key optional: replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED
+// data { entry, currentBalance, customerBalanceAt }: the balance and when it was read, also on a replay
 paymentRouter.post(
     "/payments",
     authentication,
@@ -25,6 +26,8 @@ paymentRouter.post(
 // GET /api/v1/payments/customer/:customerId — admin, manager, cashier
 // Must be registered BEFORE /payments/:id to prevent Express matching
 // "customer" as a dynamic :id segment
+// With startDate / endDate: data.period { startDate, endDate, openingBalance, closingBalance,
+//   totals { sales, payments, returns, writeoffs, writeoffReversals } }
 paymentRouter.get(
     "/payments/customer/:customerId",
     authentication,

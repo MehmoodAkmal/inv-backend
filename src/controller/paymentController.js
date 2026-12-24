@@ -6,6 +6,7 @@ import Sale from "../Schemas/sale.js";
 import { localMidnight, todayLocal } from "../utils/period.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as paymentService from "../services/paymentService.js";
+import { statementPeriod } from "../services/customerBalanceService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { personSearch } from "../utils/personSearch.js";
 import { failValidation, dateFilter, queryDate } from "../utils/controllerHelpers.js";
@@ -50,7 +51,7 @@ export const recordPayment = async (req, res) => {
         }
 
         const viewer = viewerOf(req, "payments", "viewLedger");
-        const { entry, currentBalance, replayed } = await paymentService.recordPayment({
+        const { entry, currentBalance, customerBalanceAt, replayed } = await paymentService.recordPayment({
             organizationId,
             userId,
             branchId,
@@ -67,7 +68,7 @@ export const recordPayment = async (req, res) => {
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Payment already recorded" : "Payment recorded successfully",
-            data:    replayed && !maySee(viewer, entry) ? { entry: { _id: entry._id } } : { entry, currentBalance },
+            data:    replayed && !maySee(viewer, entry) ? { entry: { _id: entry._id } } : { entry, currentBalance, customerBalanceAt },
             ...(replayed ? { replayed: true } : {}),
         });
     } catch (err) {
@@ -81,6 +82,8 @@ export const recordPayment = async (req, res) => {
 // older installed apps): the NEWEST `limit` entries, still oldest first, so a
 // long statement ends with today's entries. `pagination.total` is always the
 // count of all matching entries.
+// With startDate / endDate, data.period has the balance before and after the
+// whole period and its totals, whatever page is asked.
 export const getCustomerLedger = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
@@ -109,7 +112,7 @@ export const getCustomerLedger = async (req, res) => {
         const dates = dateFilter(startDate, endDate);
         if (dates) filter.createdAt = dates;
 
-        const [entries, total] = await Promise.all([
+        const [entries, total, period] = await Promise.all([
             LedgerEntry.find(filter)
                 .populate("createdBy",       "firstName lastName")
                 .populate("referenceSaleId", "_id totalAmount")
@@ -118,6 +121,7 @@ export const getCustomerLedger = async (req, res) => {
                 .limit(limit)
                 .lean(),
             LedgerEntry.countDocuments(filter),
+            dates ? statementPeriod({ customer, startDate, endDate }) : null,
         ]);
         if (newestOnly) entries.reverse();
 
@@ -139,6 +143,7 @@ export const getCustomerLedger = async (req, res) => {
                     updatedAt:      customer.updatedAt,
                 },
                 entries,
+                ...(period ? { period } : {}),
             },
             pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
         });
