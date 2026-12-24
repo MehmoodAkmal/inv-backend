@@ -130,20 +130,27 @@ export async function lockBranchCash({ organizationId, branchId, session }) {
  * was closed. amount is positive; cashEffect is the signed drawer effect
  * (+ cash in, − cash out). No reason, never an override.
  */
-export async function logNowChange(day, { organizationId, branchId, kind, refId, amount, cashEffect, userId }, session = null) {
-    return logLateChange([{
-        organizationId,
-        branchId,
-        date:        day.date,
-        closeId:     day.closeId,
-        closeStatus: day.status,
-        kind,
-        action:      "create",
-        refId,
-        amount,
-        cashEffect,
-        override:    false,
-        reason:      null,
-        createdBy:   userId,
-    }], session);
+export async function logNowChange(day, change, session = null) {
+    return logLateChange([nowChange(day, change)], session);
 }
+
+/** logNowChange for all the records of one document, in one insert. */
+export async function logNowChanges(day, changes, session = null) {
+    return DayCloseChange.insertMany(changes.map((change) => nowChange(day, change)), { session, ordered: true });
+}
+
+const nowChange = (day, { organizationId, branchId, kind, refId, amount, cashEffect, userId }) => ({
+    organizationId,
+    branchId,
+    date:        day.date,
+    closeId:     day.closeId,
+    closeStatus: day.status,
+    kind,
+    action:      "create",
+    refId,
+    amount,
+    cashEffect,
+    override:    false,
+    reason:      null,
+    createdBy:   userId,
+});

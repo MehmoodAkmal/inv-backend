@@ -17,6 +17,7 @@ import organizationRouter from "../routes/organizationRoutes.js";
 import superAdminRouter   from "../routes/superAdminRoutes.js";
 import permissionRouter   from "../routes/permissionRoutes.js";
 import transferRouter     from "../routes/transferRoutes.js";
+import purchaseRouter     from "../routes/purchaseRoutes.js";
 import adjustmentRouter   from "../routes/adjustmentRoutes.js";
 import stockCountRouter   from "../routes/stockCountRoutes.js";
 import posRouter          from "../routes/posRoutes.js";
@@ -35,6 +36,7 @@ const prepareRoutes = (app) => {
     app.use(`${prefix}`, categoryRouter)
     app.use(`${prefix}`, itemRouter)
     app.use(`${prefix}`, stockRouter)
+    app.use(`${prefix}`, purchaseRouter)
     app.use(`${prefix}`, adjustmentRouter)
     app.use(`${prefix}`, transferRouter)
     app.use(`${prefix}`, stockCountRouter)

@@ -30,8 +30,9 @@ const raw = (doc) => Purchase.collection.findOne({ _id: doc._id });
 describe("purchase bill fields", () => {
     test("the number key is made from the number; without a number both are absent", async () => {
         for (const [typed, stored, key] of [
-            ["  inv 45-21 ", "inv 45-21", "INV45-21"], ["4521", "4521", "4521"],
+            ["  inv 45-21 ", "inv 45-21", "INV4521"], ["4521", "4521", "4521"],
             ["a\tb c", "a\tb c", "ABC"], ["بل ۴۵", "بل ۴۵", "بل۴۵"],
+            ["INV/4521.", "INV/4521.", "INV4521"], ["inv4521", "inv4521", "INV4521"],
         ]) {
             const saved = await raw(await Purchase.create(bill({ billNumber: typed, billNumberKey: "WRONG" })));
             assert.deepEqual([saved.billNumber, saved.billNumberKey], [stored, key]);
@@ -41,6 +42,8 @@ describe("purchase bill fields", () => {
             const saved = await raw(await Purchase.create(bill({ billNumber })));
             assert.equal("billNumber" in saved || "billNumberKey" in saved, false, String(billNumber));
         }
+        const dashes = await raw(await Purchase.create(bill({ billNumber: " -- " })));
+        assert.deepEqual([dashes.billNumber, "billNumberKey" in dashes], ["--", false], "nothing to compare, still shown");
         const [many] = await Purchase.insertMany([bill({ billNumber: "b 7" })]);
         assert.equal((await raw(many)).billNumberKey, "B7", "insertMany too");
     });
@@ -147,7 +150,7 @@ describe("immutability", () => {
 describe("indexes", () => {
     const KEY = "organizationId_1_clientRequestId_1";
     const NUMBER = "organizationId_1_billNumberKey_1_supplierId_1";
-    const LIST = "organizationId_1_createdAt_-1";
+    const LIST = "organizationId_1_createdAt_-1_branchId_1";
     const SUPPLIER = "organizationId_1_supplierId_1_createdAt_-1";
 
     test("migration on today's database: four creates on Purchase, no drops, nothing else", async () => {
@@ -163,7 +166,7 @@ describe("indexes", () => {
         assert.deepEqual(create, [
             index({ organizationId: 1, clientRequestId: 1 }, true, { clientRequestId: { $type: "string" } }),
             index({ organizationId: 1, billNumberKey: 1, supplierId: 1 }, false, { billNumberKey: { $type: "string" } }),
-            index({ organizationId: 1, createdAt: -1 }, false, null),
+            index({ organizationId: 1, createdAt: -1, branchId: 1 }, false, null),
             index({ organizationId: 1, supplierId: 1, createdAt: -1 }, false, null),
         ]);
 
@@ -233,10 +236,9 @@ describe("indexes", () => {
         const both = await cost("search of one supplier", list({ search: "inv 10", supplierId }), { sorts: true });
         assert.deepEqual([both[0], both[2], both[3]], [NUMBER, 6, 6]); // 107, 1007, 1027, 1047, 1067, 1087
 
-        // Correct whatever the index, but the plan depends on how rare the branch is.
-        const [name, , docs] = await cost("bill list, a branch with 5% of the bills", list({ branchId: branches[1] }));
-        assert.equal(name, LIST);
-        assert.ok(docs <= 21 * 20, `${docs} read`);
+        const [name, keys, docs] = await cost("bill list, a branch with 5% of the bills", list({ branchId: branches[1] }));
+        assert.deepEqual([name, docs], [LIST, 21]);
+        assert.ok(keys <= 21 * 20 + 1, `${keys} keys`);
 
         // Why the helpers exist: these read every bill of the shop.
         const { executionStats: tie } = await list({}, { createdAt: -1, _id: -1 }).explain("executionStats");
@@ -254,7 +256,8 @@ describe("indexes", () => {
         assert.equal("lines" in row, false);
         assert.equal((await rows("a.")).length, 1);
         assert.equal((await rows("ab")).length, 0);
-        assert.equal((await rows("  ")).length, 1, "blank search = no search");
+        for (const none of ["  ", "a", "-a-", "--"]) assert.equal((await rows(none)).length, 1, `"${none}" is no search`);
+        assert.equal((await rows("A1-X")).length, 1);
 
         const same = sameBillFilter({ organizationId, supplierId, billNumber: "A.1|( X" });
         assert.equal(await Purchase.countDocuments(same), 1);

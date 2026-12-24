@@ -18,8 +18,12 @@ export const PURCHASE_MAX_LINES = 100;
 export const BILL_NUMBER_MAX = 50;
 export const PURCHASE_NOTE_MAX = 500;
 
-/** "inv 45-21 " -> "INV45-21": how two bill numbers are compared. null when there is no number. */
-export const billNumberKeyOf = (billNumber) => String(billNumber ?? "").replace(/\s+/g, "").toUpperCase() || null;
+/**
+ * How two bill numbers are compared: letters and digits only, of any script, in
+ * upper case. "INV 4521", "INV-4521" and "inv4521" are one bill. null when
+ * nothing is left ("", "---").
+ */
+export const billNumberKeyOf = (billNumber) => String(billNumber ?? "").replace(/[^\p{L}\p{N}]+/gu, "").toUpperCase() || null;
 
 const { ObjectId } = mongoose.Schema.Types;
 const paisa = (rupees) => Math.round(Number(rupees) * 100);
@@ -61,7 +65,7 @@ const purchaseSchema = new mongoose.Schema({
     branchId: { type: ObjectId, ref: "Branch", required: true },
     supplierId: { type: ObjectId, ref: "Supplier", default: null }, // null = bought without a supplier
     billNumber: { type: String, trim: true, maxlength: BILL_NUMBER_MAX }, // as typed
-    // Made from billNumber on save, never set by hand. Absent without a number.
+    // Made from billNumber on save, never set by hand. Absent when it has no letter or digit.
     billNumberKey: { type: String },
     billDate: {
         type: String,
@@ -101,16 +105,16 @@ purchaseSchema.index(
     { partialFilterExpression: { billNumberKey: { $type: "string" } } }
 );
 // Bills of the shop and of one supplier, newest first. Sort by createdAt alone (BILL_SORT).
-purchaseSchema.index({ organizationId: 1, createdAt: -1 });
+// branchId comes last, so a branch with few bills is found without loading those of the others.
+purchaseSchema.index({ organizationId: 1, createdAt: -1, branchId: 1 });
 purchaseSchema.index({ organizationId: 1, supplierId: 1, createdAt: -1 });
 
 const IMMUTABLE_ERROR = "Purchase records are immutable except for an undo, and cannot be deleted.";
 
 purchaseSchema.pre("validate", function checkBill() {
     if (!this.isNew) throw new Error(IMMUTABLE_ERROR);
-    const key = billNumberKeyOf(this.billNumber);
-    this.billNumberKey = key ?? undefined;
-    if (!key) this.billNumber = undefined;
+    this.billNumber = this.billNumber || undefined;
+    this.billNumberKey = billNumberKeyOf(this.billNumber) ?? undefined;
 
     const sum = (field) => this.lines.reduce((s, l) => s + paisa(l[field]), 0);
     if (sum("amount") !== paisa(this.total)) throw new Error("Purchase: total is not the sum of the lines");

@@ -27,7 +27,13 @@ export function sameBillFilter({ organizationId, supplierId, billNumber }) {
     return { organizationId, billNumberKey: byKey(key), supplierId, undo: null };
 }
 
-/** The bill list. `search` = start of the bill number, in any case and spacing. */
+/** Shorter searches would match thousands of bills, all read and sorted. */
+export const BILL_SEARCH_MIN = 2;
+
+/**
+ * The bill list. `search` = start of the bill number, compared as billNumberKeyOf
+ * does. With fewer than BILL_SEARCH_MIN letters and digits it is no search.
+ */
 export function billListFilter({ organizationId, branchId = null, supplierId = null, search = "" }) {
     const key = billNumberKeyOf(search);
     return {
@@ -35,6 +41,6 @@ export function billListFilter({ organizationId, branchId = null, supplierId = n
         ...(branchId ? { branchId } : {}),
         ...(supplierId ? { supplierId } : {}),
         // U+10FFFF sorts after every other character.
-        ...(key ? { billNumberKey: { $type: "string", $gte: key, $lt: `${key}\u{10FFFF}` } } : {}),
+        ...(key?.length >= BILL_SEARCH_MIN ? { billNumberKey: { $type: "string", $gte: key, $lt: `${key}\u{10FFFF}` } } : {}),
     };
 }

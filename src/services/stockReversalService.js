@@ -1,18 +1,19 @@
 import mongoose from "mongoose";
 import Branch from "../Schemas/branch.js";
 import Item from "../Schemas/item.js";
+import Purchase from "../Schemas/purchase.js";
 import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import Supplier from "../Schemas/supplier.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import { AppError, round2 } from "../utils/transaction.js";
-import { assertQtyForUnit, lineAmount, QTY_EPS, roundQty } from "../utils/quantity.js";
+import { assertQtyForUnit, lineAmount, roundQty } from "../utils/quantity.js";
 import { assertSameDetails, fingerprint, idKey, OWNER_VIEWER, saveOnce, textKey } from "../utils/requestKey.js";
-import { currentQuantity, settleStockQuantity } from "./inventoryCore.js";
+import { currentQuantity, saveMovements } from "./inventoryCore.js";
 import { incrementSupplierBalance } from "./supplierService.js";
 import { closedToday } from "./dayLockService.js";
-import { getLedger, post } from "./ledger/postingService.js";
+import { getLedger, postMany } from "./ledger/postingService.js";
 import { stockInReversalDraft } from "./ledger/rules.js";
 
 /**
@@ -30,7 +31,7 @@ const NO = {
     ALREADY_REVERSED: [409, "Everything that was left of this stock in was already taken back"],
     NOTHING_LEFT: [409, "Nothing is left of this stock in, so nothing can be taken back"],
 };
-const refuse = (code) => new AppError(NO[code][0], NO[code][1], { code });
+export const refuse = (code) => new AppError(NO[code][0], NO[code][1], { code });
 const notFound = () => new AppError(404, "Stock in not found");
 
 async function loadBatch({ organizationId, batchId, session = null }) {
@@ -50,21 +51,35 @@ const isStockIn = async (batch, session = null) => Boolean(await StockMovement.f
     createdAt: { $gte: batch.createdAt }, type: "purchase", refId: batch._id,
 }).sort({ createdAt: 1 }).select("_id").session(session).lean());
 
-/** How much can be taken back, and why not when it is nothing: { left, why }. */
-async function whatIsLeft(batch, session = null) {
-    if (!await isStockIn(batch, session)) return { left: 0, why: "NOT_A_STOCK_IN" };
-    // Old data can have more in its lots than in the stock total: never take the total below zero.
-    const inStock = await currentQuantity(batch.organizationId, batch.branchId, batch.itemId, session);
-    const left = Math.max(0, roundQty(Math.min(batch.remainingQuantity, inStock)));
-    if (left > 0) return { left, why: null };
-    return { left, why: batch.reversedQuantity > 0 ? "ALREADY_REVERSED" : "NOTHING_LEFT" };
+/**
+ * How much of each lot can be taken back, and why not when it is nothing:
+ * [{ left, why, stock }] in the order of `batches`. stock = the stock total as
+ * read, { _id, quantity } or undefined. The lots are in one branch, each of
+ * another product, or one stock total would be counted for two of them.
+ */
+export async function whatIsLeft(batches, session = null) {
+    const [{ organizationId, branchId }] = batches;
+    const stocks = new Map((await Stock.find({ organizationId, branchId, itemId: { $in: batches.map((b) => b.itemId) } })
+        .select("itemId quantity").session(session).lean()).map((s) => [String(s.itemId), s]));
+    const out = [];
+    for (const batch of batches) {
+        const stock = stocks.get(String(batch.itemId));
+        // Old data can have more in its lots than in the stock total: never take the total below zero.
+        let left = Math.max(0, roundQty(Math.min(batch.remainingQuantity, stock?.quantity ?? 0)));
+        let why = null;
+        // Only a stock in can be on a bill, so those need no look-up.
+        if (!batch.purchaseId && !await isStockIn(batch, session)) [left, why] = [0, "NOT_A_STOCK_IN"];
+        else if (!(left > 0)) why = batch.reversedQuantity > 0 ? "ALREADY_REVERSED" : "NOTHING_LEFT";
+        out.push({ left, why, stock });
+    }
+    return out;
 }
 
 /**
  * Cost of taking `quantity` more out of a lot. Worked out as a difference of
  * totals, so a lot taken back in parts adds up to exactly what it came in for.
  */
-const valueOf = (batch, quantity) => {
+export const valueOf = (batch, quantity) => {
     const before = batch.reversedQuantity ?? 0;
     return round2(lineAmount(roundQty(before + quantity), batch.costPrice) - lineAmount(before, batch.costPrice));
 };
@@ -85,95 +100,132 @@ export async function loadReversalShared(session, { organizationId, branchId, su
 }
 
 /**
- * The core: take back what is left of one lot, at most `quantity` when given,
- * inside the caller's transaction.
+ * The core: take back what is left of lots that came in together, inside the
+ * caller's transaction. Lots with nothing left are skipped. Rows are written
+ * together, so the number of commands does not depend on the number of lots.
  *
- *   batch    the lot, read in this session
- *   at       the time of the whole undo: createdAt of every row written here,
- *            so the rows of one undo can be grouped
- *   shared   from loadReversalShared, for this lot's branch and supplier
- *   request  { key, hash } of an Idempotency-Key kept on the lot, or null
+ *   takes    [{ batch, quantity? }], see whatIsLeft for which lots go together;
+ *            batch as read in this session, at most `quantity` when given
+ *   at       the time of the whole undo: createdAt of its supplier rows, so
+ *            they can be grouped
+ *   shared   from loadReversalShared, for the branch and supplier of these lots
+ *   request  { key, hash } of an Idempotency-Key kept on the lots, or null
  *
- * Returns { reversal: { _id, quantity, value }, batch, supplierBalance, stockQuantity }.
- * Throws NOT_A_STOCK_IN, ALREADY_REVERSED or NOTHING_LEFT.
+ * Returns { lots: [{ why, reversal, stockQuantity }], value, supplierBalance }:
+ * lots in the order of `takes`, reversal { _id, quantity, value } or null when
+ * `why` says NOT_A_STOCK_IN, ALREADY_REVERSED or NOTHING_LEFT.
+ * A lot that is on a bill: the caller raises Purchase.reversedValue.
  */
-export async function reverseStockInLot(session, { batch, quantity = null, reason, userId, at, shared, request = null }) {
-    const { organizationId, branchId, itemId, supplierId, costPrice } = batch;
-    if (idKey(shared.branch?._id) !== idKey(branchId) || idKey(shared.supplier?._id) !== idKey(supplierId)) {
-        throw new Error("reverseStockInLot: shared belongs to another branch or supplier");
+export async function reverseStockInLots(session, { takes, reason, userId, at, shared, request = null }) {
+    const { organizationId, branchId, supplierId } = takes[0].batch;
+    if (takes.some(({ batch }) => idKey(shared.branch?._id) !== idKey(batch.branchId) || idKey(shared.supplier?._id) !== idKey(batch.supplierId))) {
+        throw new Error("reverseStockInLots: shared belongs to another branch or supplier");
     }
 
-    const { left, why } = await whatIsLeft(batch, session);
-    if (why) throw refuse(why);
-    const take = quantity === null ? left : Math.min(left, roundQty(quantity));
-    const value = valueOf(batch, take);
-    const reversalId = new mongoose.Types.ObjectId();
+    const found = await whatIsLeft(takes.map((t) => t.batch), session);
+    const lots = takes.map(({ batch, quantity = null }, i) => {
+        const { left, why, stock } = found[i];
+        if (why) return { why, reversal: null, stockQuantity: roundQty(stock?.quantity ?? 0) };
+        const take = quantity === null ? left : Math.min(left, roundQty(quantity));
+        return {
+            batch, stock, why,
+            reversal: { _id: new mongoose.Types.ObjectId(), quantity: take, value: valueOf(batch, take) },
+            stockQuantity: roundQty(stock.quantity - take),
+        };
+    });
+    const taken = lots.filter((l) => l.reversal);
+    const value = round2(taken.reduce((sum, l) => sum + l.reversal.value, 0));
+    const answer = (supplierBalance) => ({
+        lots: lots.map(({ why, reversal, stockQuantity }) => ({ why, reversal, stockQuantity })), value, supplierBalance,
+    });
+    if (!taken.length) return answer(null);
 
-    const stock = await Stock.findOneAndUpdate(
-        { organizationId, branchId, itemId, quantity: { $gte: take - QTY_EPS } },
-        { $inc: { quantity: -take } },
-        { returnDocument: "after", session },
-    );
-    if (!stock) throw refuse("NOTHING_LEFT");
-    const stockQuantity = await settleStockQuantity(stock, session);
-
-    // Compare-and-set on what was read. A sale that took from the lot meanwhile
-    // also makes MongoDB run the whole transaction again.
-    const remainingQuantity = roundQty(batch.remainingQuantity - take);
-    const updated = await StockBatch.findOneAndUpdate(
-        { _id: batch._id, organizationId, remainingQuantity: batch.remainingQuantity },
-        {
-            $set: {
-                remainingQuantity,
-                reversedQuantity: roundQty((batch.reversedQuantity ?? 0) + take),
-                status: remainingQuantity > 0 ? "active" : "depleted",
+    // Compare-and-set on what was read. A sale that took from the stock or the
+    // lot meanwhile also makes MongoDB run the whole transaction again.
+    const stocks = await Stock.bulkWrite(taken.map(({ stock, stockQuantity }) => ({ updateOne: {
+        filter: { _id: stock._id, quantity: stock.quantity }, update: { $set: { quantity: stockQuantity } },
+    } })), { session });
+    const batches = await StockBatch.bulkWrite(taken.map(({ batch, reversal }) => {
+        const remainingQuantity = roundQty(batch.remainingQuantity - reversal.quantity);
+        return { updateOne: {
+            filter: { _id: batch._id, organizationId, remainingQuantity: batch.remainingQuantity },
+            update: {
+                $set: {
+                    remainingQuantity,
+                    reversedQuantity: roundQty((batch.reversedQuantity ?? 0) + reversal.quantity),
+                    status: remainingQuantity > 0 ? "active" : "depleted",
+                },
+                $push: { reversals: {
+                    ...reversal, reason, createdBy: userId, createdAt: at,
+                    ...(request ? { clientRequestId: request.key, clientRequestHash: request.hash } : {}),
+                } },
             },
-            $push: { reversals: {
-                _id: reversalId, quantity: take, value, reason, createdBy: userId, createdAt: at,
-                ...(request ? { clientRequestId: request.key, clientRequestHash: request.hash } : {}),
-            } },
-        },
-        { returnDocument: "after", session },
-    ).lean();
-    if (!updated) throw new AppError(409, "This stock is changing right now. Please try again.");
+        } };
+    }), { session });
+    if (stocks.matchedCount !== taken.length || batches.matchedCount !== taken.length) {
+        throw new AppError(409, "This stock is changing right now. Please try again.");
+    }
 
     let supplierBalance = null;
     if (supplierId) {
         supplierBalance = await incrementSupplierBalance(supplierId, organizationId, -value, session);
-        await SupplierLedger.create([{
-            organizationId, supplierId, branchId,
-            type: "purchase_reversal",
-            amount: value,
-            balanceAfter: supplierBalance,
-            refType: "StockBatch",
-            refId: batch._id,
-            // Phase 13: copy the lot's purchaseId here.
-            note: reason,
-            createdBy: userId,
-            createdAt: at,
-            ...(shared.closed ? { afterDayClose: true } : {}),
-        }], { session });
+        let balance = round2(supplierBalance + value);
+        await SupplierLedger.insertMany(taken.map(({ batch, reversal }) => {
+            balance = round2(balance - reversal.value);
+            return {
+                organizationId, supplierId, branchId,
+                type: "purchase_reversal",
+                amount: reversal.value,
+                balanceAfter: balance,
+                refType: "StockBatch",
+                refId: batch._id,
+                ...(batch.purchaseId ? { purchaseId: batch.purchaseId } : {}),
+                note: reason,
+                createdBy: userId,
+                createdAt: at,
+                ...(shared.closed ? { afterDayClose: true } : {}),
+            };
+        }), { session, ordered: true });
     }
 
-    const [movement] = await StockMovement.create([{
-        _id: reversalId,
-        organizationId, branchId, itemId,
+    // 1 ms apart, as saveMovements does: history is read by createdAt, page by page.
+    const movements = await saveMovements(taken.map(({ batch, reversal, stockQuantity }, i) => ({
+        _id: reversal._id,
+        organizationId, branchId, itemId: batch.itemId,
         type: "purchase_reversal",
-        quantity: take,
-        previousQuantity: roundQty(stockQuantity + take),
+        quantity: reversal.quantity,
+        previousQuantity: roundQty(stockQuantity + reversal.quantity),
         newQuantity: stockQuantity,
         refId: batch._id,
         batchId: batch._id,
-        costPrice, value,
+        costPrice: batch.costPrice, value: reversal.value,
         supplierId: supplierId ?? null,
         note: reason,
         createdBy: userId,
-        createdAt: at,
-    }], { session });
+        createdAt: new Date(at.getTime() + i),
+    })), session);
 
-    await post(session, organizationId, () => stockInReversalDraft({ movement }), { ledger: shared.ledger });
+    await postMany(session, organizationId, movements.map((movement) => () => stockInReversalDraft({ movement })), { ledger: shared.ledger });
 
-    return { reversal: { _id: reversalId, quantity: take, value }, batch: updated, supplierBalance, stockQuantity };
+    return answer(supplierBalance);
+}
+
+/**
+ * reverseStockInLots for one lot. A lot of a purchase bill also raises the
+ * bill's reversedValue. Throws NOT_A_STOCK_IN, ALREADY_REVERSED or NOTHING_LEFT.
+ * Returns { reversal: { _id, quantity, value }, batch, supplierBalance, stockQuantity }.
+ */
+export async function reverseStockInLot(session, { batch, quantity = null, ...rest }) {
+    const { lots: [{ why, reversal, stockQuantity }], supplierBalance } = await reverseStockInLots(session, {
+        ...rest, takes: [{ batch, quantity }],
+    });
+    if (why) throw refuse(why);
+    const { organizationId, purchaseId } = batch;
+    if (purchaseId) {
+        await Purchase.updateOne({ _id: purchaseId, organizationId }, { $inc: { reversedValue: reversal.value } }, { session });
+    }
+    const updated = await StockBatch.findById(batch._id).session(session).lean();
+    return { reversal, batch: updated, supplierBalance, stockQuantity };
 }
 
 async function supplierBalanceOf(batch, session = null) {
@@ -230,8 +282,8 @@ export async function reverseStockIn({ organizationId, userId, batchId, reason, 
 /** GET /stock/batches/:batchId/reverse-check: what an undo would do now. Reads only. */
 export async function reverseCheck({ organizationId, batchId }) {
     const batch = await loadBatch({ organizationId, batchId });
-    const [{ left, why }, item, supplier, paid] = await Promise.all([
-        whatIsLeft(batch),
+    const [[{ left, why }], item, supplier, paid] = await Promise.all([
+        whatIsLeft([batch]),
         Item.findOne({ _id: batch.itemId, organizationId }).select("name unit").lean(),
         batch.supplierId ? Supplier.findOne({ _id: batch.supplierId, organizationId }).select("name currentBalance").lean() : null,
         batch.supplierId ? SupplierLedger.findOne({

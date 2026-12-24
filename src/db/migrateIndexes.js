@@ -105,7 +105,7 @@
  *                partial { clientRequestId: { $type: "string" } }
  *       Purchase { organizationId, billNumberKey, supplierId }
  *                partial { billNumberKey: { $type: "string" } }
- *       Purchase { organizationId, createdAt: -1 }
+ *       Purchase { organizationId, createdAt: -1, branchId }
  *       Purchase { organizationId, supplierId, createdAt: -1 }
  *     (the new optional purchaseId fields on StockBatch and SupplierLedger need
  *      no index.)
