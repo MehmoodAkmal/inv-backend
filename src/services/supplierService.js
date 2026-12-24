@@ -1,13 +1,16 @@
+import mongoose from "mongoose";
+import Purchase from "../Schemas/purchase.js";
 import Supplier from "../Schemas/supplier.js";
 import SupplierLedger from "../Schemas/supplierLedger.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
-import { closedToday, logNowChange } from "./dayLockService.js";
+import { closedToday, logNowChange, logNowChanges } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { supplierOpeningDraft, supplierPaymentDraft } from "./ledger/rules.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
+import { BILL_ROW_FIELDS } from "../utils/purchaseQueries.js";
 import { assertFeature } from "../utils/features.js";
 import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
@@ -111,9 +114,12 @@ export async function reactivateSupplier({ organizationId, id, confirmDuplicate 
 }
 
 /**
- * Stock bought from a supplier (called inside the stock-in transaction).
- * Balance goes up by value − paidAmount, with a "purchase" entry for the full
- * value and a "payment" entry for paidAmount when it is > 0.
+ * Stock bought from a supplier, one or many lines (called inside the stock-in
+ * transaction). lines: [{ value, paid, refId, note }], paid 0..value in whole
+ * paisa. The balance goes up once by all values minus all paid parts. Every
+ * line gets its own rows: "purchase" for its value and, when something was
+ * paid, "payment", each with the balance right after it. `at` = the time of
+ * the stock in, purchaseId = its bill.
  *
  * A paid part made after today's close of the branch: the "payment" entry
  * gets afterDayClose: true and a DayCloseChange row (stock_in_payment,
@@ -121,42 +127,37 @@ export async function reactivateSupplier({ organizationId, id, confirmDuplicate 
  * Returns { balance, afterDayClose? }.
  */
 export async function recordPurchase({
-    organizationId, supplierId, branchId, value, paidAmount = 0, refType, refId, note, userId, session,
-    moneyAccountId = null,
+    organizationId, supplierId, branchId, lines, refType, userId, session, moneyAccountId = null, purchaseId = null, at,
 }) {
-    const amount = round2(value);
-    const paid = round2(paidAmount);
-    if (paid < 0 || paid > amount) {
-        throw new AppError(400, `paidAmount must be between 0 and the stock value (${amount})`, { code: "BUSINESS_RULE", field: "paidAmount" });
-    }
-    const finalBalance = await incrementSupplierBalance(supplierId, organizationId, round2(amount - paid), session, { isActive: true });
+    const added = round2(lines.reduce((sum, l) => sum + round2(l.value - l.paid), 0));
+    const finalBalance = await incrementSupplierBalance(supplierId, organizationId, added, session, { isActive: true });
     if (finalBalance === null) throw new AppError(400, "Supplier not found or inactive");
-    const before = round2(finalBalance - (amount - paid));
+    const closed = lines.some((l) => l.paid > 0) ? await closedToday({ organizationId, branchId, session, now: at }) : null;
 
-    const entries = [{
-        organizationId, supplierId, branchId,
-        type: "purchase", amount, balanceAfter: round2(before + amount),
-        refType, refId, note: note || null, createdBy: userId,
-    }];
-    const closed = paid > 0 ? await closedToday({ organizationId, branchId, session }) : null;
-    if (paid > 0) {
-        entries.push({
-            organizationId, supplierId, branchId,
-            type: "payment", amount: paid, balanceAfter: finalBalance,
-            refType, refId, note: "Paid at stock in", createdBy: userId,
+    let balance = round2(finalBalance - added);
+    const entries = lines.flatMap(({ value, paid, refId, note }) => {
+        const row = {
+            organizationId, supplierId, branchId, refType, refId, createdBy: userId, createdAt: at,
+            ...(purchaseId ? { purchaseId } : {}),
+        };
+        balance = round2(balance + value);
+        const purchase = { ...row, type: "purchase", amount: value, balanceAfter: balance, note };
+        if (!(paid > 0)) return [purchase];
+        balance = round2(balance - paid);
+        return [purchase, {
+            ...row, type: "payment", amount: paid, balanceAfter: balance, note: "Paid at stock in",
             ...(moneyAccountId ? { moneyAccountId } : {}),
             ...(closed ? { afterDayClose: true } : {}),
-        });
-    }
-    const created = await SupplierLedger.create(entries, { session, ordered: true });
-    if (closed) {
-        await logNowChange(closed, {
-            organizationId, branchId, kind: "stock_in_payment", refId: created[1]._id,
-            amount: paid, cashEffect: moneyAccountId ? 0 : round2(-paid), userId,
-        }, session);
-        return { balance: finalBalance, afterDayClose: true };
-    }
-    return { balance: finalBalance };
+        }];
+    });
+    const saved = await SupplierLedger.insertMany(entries, { session, ordered: true });
+    if (!closed) return { balance: finalBalance };
+
+    await logNowChanges(closed, saved.filter((e) => e.type === "payment").map((e) => ({
+        organizationId, branchId, kind: "stock_in_payment", refId: e._id,
+        amount: e.amount, cashEffect: moneyAccountId ? 0 : round2(-e.amount), userId,
+    })), session);
+    return { balance: finalBalance, afterDayClose: true };
 }
 
 /**
@@ -252,6 +253,69 @@ async function paySupplierInSession(input, session) {
 
     return { entry, currentBalance: newBalance };
 }
+
+/**
+ * A supplier's ledger with one row per purchase bill (GET /suppliers/:id/ledger
+ * ?group=bill), newest first. Rows:
+ *   { kind: "bill", purchaseId, billNumber, billDate, lineCount, amount, paid, balanceAfter, branchId, createdAt }
+ *   { kind: "bill_undo", ... }  what one undo took back from a bill, all of it or one line
+ *   { kind: "entry", ... }      any other ledger entry, as without grouping
+ * All of the supplier's rows are grouped before the page is cut; the details
+ * are read for the rows of this page only. Without a limit: every row.
+ */
+export async function supplierLedgerByBill({ organizationId, supplierId, skip, limit }) {
+    const [{ rows, count }] = await SupplierLedger.aggregate([
+        { $match: { organizationId: new mongoose.Types.ObjectId(String(organizationId)), supplierId } },
+        { $project: { type: 1, amount: 1, balanceAfter: 1, createdAt: 1, purchaseId: 1 } },
+        { $sort: { createdAt: -1, _id: -1 } },
+        { $group: {
+            // The rows of one undo share their time. Without a bill each row is alone.
+            _id: {
+                bill: "$purchaseId",
+                undoneAt: { $cond: [{ $eq: ["$type", "purchase_reversal"] }, "$createdAt", null] },
+                entry: { $cond: [{ $ifNull: ["$purchaseId", false] }, null, "$_id"] },
+            },
+            last: { $first: "$_id" },
+            type: { $first: "$type" },
+            createdAt: { $first: "$createdAt" },
+            balanceAfter: { $first: "$balanceAfter" },
+            amount: { $sum: { $cond: [{ $eq: ["$type", "payment"] }, 0, "$amount"] } },
+            paid: { $sum: { $cond: [{ $eq: ["$type", "payment"] }, "$amount", 0] } },
+        } },
+        { $facet: {
+            rows: [{ $sort: { createdAt: -1, last: -1 } }, { $skip: skip }, ...(limit > 0 ? [{ $limit: limit }] : [])],
+            count: [{ $count: "total" }],
+        } },
+    ]);
+
+    const onBill = rows.filter((r) => r._id.bill);
+    const [bills, entries] = await Promise.all([
+        Purchase.find({ _id: { $in: onBill.map((r) => r._id.bill) }, organizationId }, BILL_ROW_FIELDS).populate("branchId", "name").lean(),
+        ledgerEntries({ _id: { $in: rows.filter((r) => !r._id.bill).map((r) => r.last) } }),
+    ]);
+    const byId = new Map([...bills, ...entries].map((d) => [String(d._id), d]));
+    return {
+        total: count[0]?.total ?? 0,
+        entries: rows.map((r) => {
+            if (!r._id.bill) return { kind: "entry", ...byId.get(String(r.last)) };
+            const bill = byId.get(String(r._id.bill));
+            const undo = r.type === "purchase_reversal";
+            return {
+                kind: undo ? "bill_undo" : "bill",
+                purchaseId: r._id.bill, billNumber: bill?.billNumber ?? null,
+                ...(undo ? {} : { billDate: bill?.billDate ?? null, lineCount: bill?.lineCount ?? 0, paid: round2(r.paid) }),
+                amount: round2(r.amount), balanceAfter: r.balanceAfter, branchId: bill?.branchId ?? null, createdAt: r.createdAt,
+            };
+        }),
+    };
+}
+
+/** Supplier ledger rows with the names the statement shows, newest first. */
+export const ledgerEntries = (filter) => SupplierLedger.find(filter)
+    .populate("branchId", "name")
+    .populate("createdBy", "firstName lastName")
+    .sort({ createdAt: -1, _id: -1 })
+    .lean();
 
 /** Total owed to suppliers right now (positive balances; advances are not netted off). */
 export async function owedToSuppliers(organizationId) {

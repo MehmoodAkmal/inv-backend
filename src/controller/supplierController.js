@@ -159,22 +159,22 @@ export const reactivateSupplier = async (req, res) => {
     }
 };
 
-// GET /suppliers/:id/ledger — newest first, paginated (default 20 per page)
+// GET /suppliers/:id/ledger — newest first, paginated (default 20 per page); ?group=bill: one row per purchase bill
 export const getSupplierLedger = async (req, res) => {
     try {
         const supplier = await findSupplier(req.user.organizationId, req.params.id);
         const { page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20, maxLimit: 200, paginateByDefault: true });
         const filter = { organizationId: req.user.organizationId, supplierId: supplier._id };
-        const [entries, total] = await Promise.all([
-            SupplierLedger.find(filter)
-                .populate("branchId", "name")
-                .populate("createdBy", "firstName lastName")
-                .sort({ createdAt: -1, _id: -1 })
-                .skip(skip)
-                .limit(limit)
-                .lean(),
-            SupplierLedger.countDocuments(filter),
-        ]);
+        let entries;
+        let total;
+        if (req.query.group === "bill") {
+            ({ entries, total } = await supplierService.supplierLedgerByBill({ ...filter, skip, limit }));
+        } else {
+            [entries, total] = await Promise.all([
+                supplierService.ledgerEntries(filter).skip(skip).limit(limit),
+                SupplierLedger.countDocuments(filter),
+            ]);
+        }
         return res.status(200).json({
             success: true,
             message: "Supplier ledger fetched",

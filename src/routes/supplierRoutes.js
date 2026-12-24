@@ -30,6 +30,7 @@ const staff = (action) => [
 // POST   /suppliers/:id/reactivate suppliers.edit   { confirmDuplicate? }  400 already active; 409 DUPLICATE vs ACTIVE suppliers
 // GET    /suppliers/:id/ledger    suppliers.view    ?page&limit  newest first
 //   data { supplier, entries [{ type opening|purchase|payment|purchase_reversal (a wrong stock in undone), amount, balanceAfter, branchId, refType, refId, note, createdBy, createdAt }] }
+//   ?group=bill: one row per purchase bill, see supplierLedgerByBill
 // POST   /suppliers/:id/payments  suppliers.pay     { amount, branchId (owner; staff: own branch), note?, allowAdvance? }
 //   Idempotency-Key supported (replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED). More than owed → 400 unless allowAdvance: true.
 //   201 data { entry, currentBalance }

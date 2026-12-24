@@ -31,6 +31,10 @@ const supplierLedgerSchema = new mongoose.Schema({
     // the supplier was paid from. Absent = the branch's cash drawer. Set at
     // create time only (immutable collection). No default.
     moneyAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+    // The purchase bill of a "purchase", its "payment" or a "purchase_reversal".
+    // Absent = not on a bill. Set at create time only, so the bill's _id is made
+    // first. No default, no index: rows are read by supplier.
+    purchaseId:     { type: mongoose.Schema.Types.ObjectId, ref: "Purchase" },
 }, { timestamps: true });
 
 supplierLedgerSchema.index({ organizationId: 1, supplierId: 1, createdAt: -1 });

@@ -85,6 +85,9 @@ export const CORE_ROUTES = Object.freeze(new Set([
     "GET /items/generate-sku", "POST /items", "GET /items", "PUT /items/:id", "DELETE /items/:id",
     "POST /stock/add", "GET /stock", "GET /stock/batches", "GET /stock/movements",
     "GET /stock/batches/:batchId/reverse-check", "POST /stock/batches/:batchId/reverse",
+    // A shop without Suppliers still buys stock
+    "POST /purchases", "GET /purchases", "GET /purchases/:id",
+    "GET /purchases/:id/reverse-check", "POST /purchases/:id/reverse",
     "POST /sales", "GET /sales", "GET /sales/review", "POST /sales/:id/review", "GET /sales/:id",
     "GET /pos/catalog",
     // Home and the Branches page use these; hidden numbers are trimmed from them

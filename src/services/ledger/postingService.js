@@ -168,26 +168,52 @@ export async function insertEntry(session, organizationId, draft, ledger) {
  * Returns { posted, reason?, entryId? }.
  */
 export async function post(session, organizationId, draftOrBuilder, options = {}) {
-    if (!ledgerEnabled()) return { posted: false, reason: "off" };
-    // A caller that already read the ledger (stock count approval) passes it: no second read.
-    const ledger = options.ledger !== undefined ? options.ledger : await getLedger(session, organizationId);
-    if (!ledger) return { posted: false, reason: "not_started" };
-
-    let draft = null;
-    let entry;
-    try {
-        draft = typeof draftOrBuilder === "function" ? await draftOrBuilder({ ledger }) : draftOrBuilder;
-        if (!draft) return { posted: false, reason: "no_draft" };
-        if (draft.sourceCreatedAt && new Date(draft.sourceCreatedAt) < ledger.startedAt) {
-            return { posted: false, reason: "predates_start" };
-        }
-        entry = await buildEntry(session, organizationId, draft, ledger);
-    } catch (err) {
-        if (!isLogicError(err)) throw err;
-        return skipped(err, organizationId, draft);
-    }
+    const { ledger, off } = await ledgerFor(session, organizationId, options);
+    if (off) return off;
+    const { entry, skip } = await prepare(session, organizationId, draftOrBuilder, ledger);
+    if (skip) return skip;
     await entry.save({ session, validateBeforeSave: false });
     return { posted: true, entryId: entry._id };
+}
+
+/**
+ * Post the drafts of one document with one ledger read and one insert, with the
+ * rules of `post` for each: a rule bug in one skips that one only, a database
+ * error rolls everything back. Returns what `post` returns, in the same order.
+ */
+export async function postMany(session, organizationId, draftsOrBuilders, options = {}) {
+    if (!draftsOrBuilders.length) return [];
+    const { ledger, off } = await ledgerFor(session, organizationId, options);
+    if (off) return draftsOrBuilders.map(() => off);
+    const prepared = [];
+    for (const d of draftsOrBuilders) prepared.push(await prepare(session, organizationId, d, ledger));
+    const entries = prepared.flatMap((p) => p.entry ?? []);
+    if (entries.length) await JournalEntry.insertMany(entries, { session, ordered: true });
+    return prepared.map(({ entry, skip }) => skip ?? { posted: true, entryId: entry._id });
+}
+
+/** { ledger } to post to, or { off } = why nothing is posted. */
+async function ledgerFor(session, organizationId, options) {
+    if (!ledgerEnabled()) return { off: { posted: false, reason: "off" } };
+    // A caller that already read the ledger (stock count approval) passes it: no second read.
+    const ledger = options.ledger !== undefined ? options.ledger : await getLedger(session, organizationId);
+    return ledger ? { ledger } : { off: { posted: false, reason: "not_started" } };
+}
+
+/** { entry } validated and not saved yet, or { skip } = the answer when this draft is not posted. */
+async function prepare(session, organizationId, draftOrBuilder, ledger) {
+    let draft = null;
+    try {
+        draft = typeof draftOrBuilder === "function" ? await draftOrBuilder({ ledger }) : draftOrBuilder;
+        if (!draft) return { skip: { posted: false, reason: "no_draft" } };
+        if (draft.sourceCreatedAt && new Date(draft.sourceCreatedAt) < ledger.startedAt) {
+            return { skip: { posted: false, reason: "predates_start" } };
+        }
+        return { entry: await buildEntry(session, organizationId, draft, ledger) };
+    } catch (err) {
+        if (!isLogicError(err)) throw err;
+        return { skip: skipped(err, organizationId, draft) };
+    }
 }
 
 /**

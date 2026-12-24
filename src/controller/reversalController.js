@@ -13,7 +13,7 @@ const reason = () => joi.string().trim().min(3).max(200).required().messages({
     "any.required": SHORT, "string.empty": SHORT, "string.min": SHORT, "string.base": SHORT,
     "string.max": "The reason can be at most 200 letters",
 });
-const paymentSchema = joi.object({ reason: reason() });
+export const undoReasonSchema = joi.object({ reason: reason() });
 const stockInSchema = joi.object({ reason: reason(), quantity: qty().optional().allow(null) });
 
 const reply = (res, message, { replayed, ...data }) => res.status(200).json({
@@ -23,7 +23,7 @@ const reply = (res, message, { replayed, ...data }) => res.status(200).json({
 // POST /payments/:entryId/reverse { reason }
 export const reversePayment = async (req, res) => {
     try {
-        const { error, value } = validateInput(paymentSchema, req.body ?? {});
+        const { error, value } = validateInput(undoReasonSchema, req.body ?? {});
         if (error) return failValidation(res, error);
         const out = await undoPayment({
             organizationId: req.user.organizationId, userId: req.user.id, entryId: req.params.entryId,

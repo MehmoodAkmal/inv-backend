@@ -33,12 +33,12 @@ export function makeBatchCode(prefix, index = 0) {
  * History is read newest first by createdAt. One insert would give all rows
  * the same millisecond, and a product sold on two lines would list its lines
  * the wrong way round, so each row is 1 ms after the one before it. Rows that
- * already have a time (offline sales) keep it.
+ * already have a time (offline sales) keep it. Returns the saved rows.
  */
 export async function saveMovements(rows, session) {
-    if (!rows.length) return;
+    if (!rows.length) return [];
     const now = Date.now();
-    await StockMovement.insertMany(
+    return StockMovement.insertMany(
         rows.map((row, i) => (row.createdAt ? row
             : { ...row, createdAt: new Date(now + i), updatedAt: new Date(now + i) })),
         { session, ordered: true }
@@ -101,6 +101,31 @@ export async function settleStockQuantity(stockDoc, session) {
         await Stock.updateOne({ _id: stockDoc._id, quantity: stockDoc.quantity }, { $set: { quantity: rounded } }, { session });
     }
     return rounded;
+}
+
+/**
+ * Add to the stock totals of a branch, each item once, whatever the number of
+ * items in 2 commands (3 when a total carries float noise, see
+ * settleStockQuantity). lines: [{ itemId, quantity }].
+ * Returns the stock documents after it, in the order of the lines.
+ */
+export async function addStockTotals({ organizationId, branchId, lines, session }) {
+    await Stock.bulkWrite(lines.map(({ itemId, quantity }) => ({ updateOne: {
+        filter: { organizationId, branchId, itemId },
+        update: { $inc: { quantity } },
+        upsert: true, setDefaultsOnInsert: false,
+    } })), { session });
+    const stocks = await Stock.find({ organizationId, branchId, itemId: { $in: lines.map((l) => l.itemId) } }).session(session);
+
+    const noisy = stocks.filter((s) => roundQty(s.quantity) !== s.quantity);
+    if (noisy.length) {
+        await Stock.bulkWrite(noisy.map((s) => ({ updateOne: {
+            filter: { _id: s._id, quantity: s.quantity }, update: { $set: { quantity: roundQty(s.quantity) } },
+        } })), { session });
+        for (const s of noisy) s.quantity = roundQty(s.quantity);
+    }
+    const byItem = new Map(stocks.map((s) => [String(s.itemId), s]));
+    return lines.map((l) => byItem.get(String(l.itemId)));
 }
 
 /**
