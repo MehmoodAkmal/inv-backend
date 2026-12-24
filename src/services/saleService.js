@@ -15,6 +15,7 @@ import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch, saveMov
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
+import { branchMayUseCustomer, notShared } from "./customerSharingService.js";
 import { assertFeature } from "../utils/features.js";
 import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 import { SOLD_BEFORE_COUNT, countedAfter, countedItemsOf, stillToPutBack, putStockBack } from "./soldBeforeCount.js";
@@ -272,6 +273,11 @@ async function createSaleInSession(input, session) {
             throw new AppError(400, "Customer not found or does not belong to your organization");
         }
     }
+    // Another branch's customer while the shop does not share customers: no
+    // credit online; offline the goods are gone, so it is saved and flagged.
+    const customerNotShared = paymentType === "credit"
+        && !(await branchMayUseCustomer({ organizationId, customer, branchId, session }));
+    if (customerNotShared && !offline) throw notShared();
 
     // ── Totals (checked before any write) ─────────────────────────────────
     const { subtotal, totalAmount } = saleTotals(items, lineQty, discount);
@@ -395,6 +401,7 @@ async function createSaleInSession(input, session) {
         ...(belowCost ? ["below_cost"] : []),
         ...(timing?.lateSync ? ["late_sync"] : []),
         ...place.reasons,
+        ...(customerNotShared ? ["other_branch_customer"] : []),
         ...(countedAt.size ? [SOLD_BEFORE_COUNT] : []),
     ];
     const offlineNote = [timing?.offlineNote, place.note].filter(Boolean).join(". ") || null;
@@ -504,7 +511,7 @@ export async function incrementBalance(customerId, organizationId, delta, sessio
 export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted", "stock_put_back"];
 
 /** Only the owner decides a sale with one of these reasons. */
-export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch", SOLD_BEFORE_COUNT];
+export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch", "other_branch_customer", SOLD_BEFORE_COUNT];
 
 /**
  * Record the review decision on a sale flagged needsReview. Only a pending

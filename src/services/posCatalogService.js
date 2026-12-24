@@ -5,6 +5,16 @@ import Stock from "../Schemas/stock.js";
 import Organization from "../Schemas/organization.js";
 import { round2 } from "../utils/transaction.js";
 import { disabledFeatures } from "../utils/features.js";
+import { phoneLast3, sharesCustomers } from "./customerSharingService.js";
+
+/**
+ * SET THIS AT RELEASE: 30 days after the app that asks for customers=short goes
+ * live, e.g. new Date("2027-02-15T00:00:00+05:00"). Until then older apps still
+ * get the phone and balance of every branch's customers, so that leak is NOT
+ * closed. From this moment they get no customers of other branches at all: a
+ * missing customer is safer than an old app showing "owes Rs 0".
+ */
+export const OLD_CATALOG_UNTIL = new Date("2099-01-01T00:00:00+05:00");
 
 /**
  * Everything the Counter needs to sell offline in one branch.
@@ -17,23 +27,36 @@ import { disabledFeatures } from "../utils/features.js";
  * (updatedAt) — plus the ids of items/customers/categories deactivated since
  * then. Categories are always sent in full (few, and needed for names).
  * `branch` (name, address, phone for the receipt) is always sent too.
+ *
+ * Customers of other branches (plans/phase-11-contract.md): `short` (the new
+ * app) gets them without the full phone and the balance; an older app gets them
+ * in full until OLD_CATALOG_UNTIL, then not at all; nobody gets them when the
+ * shop does not share customers. A saved copy follows by itself: a changed
+ * customer is sent again in the right form, and `deactivated.customers` also
+ * lists the ones this branch should no longer have (moved to another branch,
+ * sharing or udhaar switched off, the date passed).
+ *
  * The client stores `serverTime` and sends it back as `since` next time;
  * serverTime is taken before reading, so nothing written during the read is
  * missed (at worst it is sent twice).
  */
-export async function buildCatalog({ organizationId, branch, since = null }) {
+export async function buildCatalog({ organizationId, branch, since = null, short = false, now = new Date() }) {
     const branchId = branch._id;
-    const serverTime = new Date();
+    const serverTime = now;
     const changed = since ? { updatedAt: { $gte: since } } : {};
 
     // Read fresh (not the cached features): the delta below depends on it.
     const org = await Organization.findById(organizationId)
-        .select("currency enabledFeatures updatedAt").lean();
+        .select("currency enabledFeatures shareCustomers updatedAt").lean();
     // Without udhaar the Counter gets no customers. If the organization changed
-    // since the last sync (the feature may just have been turned back on), send
-    // every customer, not only the changed ones.
+    // since the last sync (the feature or the sharing may just have been
+    // switched), look at every customer, not only the changed ones. The same
+    // when OLD_CATALOG_UNTIL passed for an older app.
     const noCustomers = disabledFeatures(org).includes("udhaar");
-    const customerChanged = since && org?.updatedAt >= since ? {} : changed;
+    const tooOld = !short && now >= OLD_CATALOG_UNTIL;
+    const ownOnly = tooOld || !sharesCustomers(org);
+    const rulesChanged = since && (org?.updatedAt >= since || (tooOld && since < OLD_CATALOG_UNTIL));
+    const customerChanged = rulesChanged ? {} : changed;
 
     const [categories, stockRows, changedStockItemIds, customers] = await Promise.all([
         Category.find({ organizationId, isActive: true }).select("name").sort({ name: 1 }).lean(),
@@ -43,14 +66,14 @@ export async function buildCatalog({ organizationId, branch, since = null }) {
             : Promise.resolve(null),
         noCustomers
             ? Promise.resolve([])
-            : Customer.find({ organizationId, isActive: true, ...customerChanged })
-                .select("name phone currentBalance").sort({ name: 1 }).lean(),
+            : Customer.find({ organizationId, isActive: true, ...customerChanged, ...(ownOnly ? { branchId } : {}) })
+                .select("name phone currentBalance branchId").sort({ name: 1 }).lean(),
     ]);
 
     const itemFilter = { organizationId, isActive: true };
     if (since) itemFilter.$or = [changed, { _id: { $in: changedStockItemIds } }];
     const items = await Item.find(itemFilter)
-        .select("name sku barcode unit sellingPrice categoryId")
+        .select("name sku barcode unit sellingPrice categoryId reorderLevel")
         .sort({ name: 1 })
         .lean();
 
@@ -59,9 +82,14 @@ export async function buildCatalog({ organizationId, branch, since = null }) {
 
     let deactivated = null;
     if (since) {
+        // Customers this branch should not have (any more), on top of the inactive ones.
+        const notForThisBranch = noCustomers ? customerChanged : { branchId: { $ne: branchId }, ...customerChanged };
         const [items_, customers_, categories_] = await Promise.all([
             Item.find({ organizationId, isActive: false, ...changed }).distinct("_id"),
-            Customer.find({ organizationId, isActive: false, ...changed }).distinct("_id"),
+            Customer.find({
+                organizationId,
+                $or: [{ isActive: false, ...changed }, ...(noCustomers || ownOnly ? [notForThisBranch] : [])],
+            }).distinct("_id"),
             Category.find({ organizationId, isActive: false, ...changed }).distinct("_id"),
         ]);
         deactivated = {
@@ -85,12 +113,21 @@ export async function buildCatalog({ organizationId, branch, since = null }) {
             barcode: i.barcode ?? null,
             unit: i.unit,
             sellingPrice: i.sellingPrice,
+            reorderLevel: i.reorderLevel ?? null, // "running low" on Check stock
             categoryId: i.categoryId ? String(i.categoryId) : null,
             categoryName: categoryName.get(String(i.categoryId)) ?? null,
             stock: qty.get(String(i._id)) ?? 0,
         })),
         categories: categories.map((c) => ({ id: String(c._id), name: c.name })),
-        customers: customers.map((c) => ({
+        ...(short ? { customersForm: "short" } : {}),
+        customers: customers.map((c) => (short && String(c.branchId) !== String(branchId) ? {
+            _id: String(c._id),
+            id: String(c._id), // the key every app saves catalog rows under
+            name: c.name,
+            phoneLast3: phoneLast3(c.phone),
+            otherBranch: true,
+            balanceHidden: true,
+        } : {
             id: String(c._id),
             name: c.name,
             phone: c.phone ?? null,

@@ -9,6 +9,7 @@ import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
 import { customerBalanceFor } from "../services/customerBalanceService.js";
 import { allBranchIds } from "../services/branchService.js";
+import { withCustomerFor } from "../services/customerSharingService.js";
 import { SOLD_BEFORE_COUNT, stillToPutBack } from "../services/soldBeforeCount.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
@@ -136,7 +137,7 @@ export const createSale = async (req, res) => {
 };
 
 // Reasons that say nothing about another branch's stock, stock counts, costs or day close.
-const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other_branch"];
+const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other_branch", "other_branch_customer"];
 
 /**
  * What staff get back for a sale saved in a branch that is not theirs (an
@@ -215,7 +216,7 @@ export const getSales = async (req, res) => {
 
         const [found, counted] = await Promise.all([
             Sale.find(filter)
-                .populate("customerId", "name phone")
+                .populate("customerId", "name phone branchId")
                 .populate("createdBy",  "firstName lastName")
                 .populate("moneyAccountId", "name moneyKind last4")
                 .sort({ createdAt: -1 })
@@ -230,7 +231,7 @@ export const getSales = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Sales fetched successfully",
-            data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, sales.map(withCreditAtSale)),
+            data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, sales.map((x) => withCustomerFor(req, withCreditAtSale(x)))),
             pagination: {
                 total, page, limit, totalPages: Math.ceil(total / limit),
                 ...(latestOnly ? { hasMore: found.length > limit } : {}),
@@ -257,7 +258,7 @@ export const getSaleById = async (req, res) => {
 
         const sale = await Sale.findOne(filter)
             .populate("branchId", "name address phone")
-            .populate("customerId", "name phone address")
+            .populate("customerId", "name phone address branchId")
             .populate("createdBy",  "firstName lastName")
             .populate("moneyAccountId", "name moneyKind last4")
             .lean();
@@ -268,7 +269,7 @@ export const getSaleById = async (req, res) => {
             success: true,
             message: "Sale fetched successfully",
             data: {
-                ...stripWhen(!(await canSeeCost(req)), stripSaleCost, withCreditAtSale(sale)),
+                ...stripWhen(!(await canSeeCost(req)), stripSaleCost, withCustomerFor(req, withCreditAtSale(sale))),
                 ...(sale.paymentType === "credit" ? await customerBalanceFor(req, sale.customerId?._id) : {}),
             },
         });
@@ -317,7 +318,7 @@ export const getSalesForReview = async (req, res) => {
                 .populate("branchId", "name")
                 .populate("createdBy", "firstName lastName")
                 .populate("reviewedBy", "firstName lastName")
-                .populate("customerId", "name phone")
+                .populate("customerId", "name phone branchId")
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
@@ -328,7 +329,7 @@ export const getSalesForReview = async (req, res) => {
         const hideCost = !(await canSeeCost(req));
         const putBack = await stillToPutBack(sales.filter((s) => s.reviewStatus === "pending"));
         const data = sales.map((s) => ({
-            ...(hideCost ? stripSaleCost(s) : s),
+            ...withCustomerFor(req, hideCost ? stripSaleCost(s) : s),
             // sold_before_count: what can be put back; after the review, what the sale took (or was put back).
             ...(s.reviewReasons?.includes(SOLD_BEFORE_COUNT)
                 ? { countedItems: putBack.get(String(s._id)) ?? s.countedItems ?? [] } : {}),

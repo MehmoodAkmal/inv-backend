@@ -8,6 +8,7 @@ import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { customerPaymentDraft } from "./ledger/rules.js";
+import { branchMayUseCustomer, notShared } from "./customerSharingService.js";
 import { assertFeature } from "../utils/features.js";
 import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from "../utils/requestKey.js";
 
@@ -15,6 +16,9 @@ import { assertSameDetails, byKey, fingerprint, idKey, saveOnce, textKey } from 
  * Record a payment received from a customer. The balance check and the
  * decrement are one atomic operation, so two payments arriving together can
  * never take a balance below zero.
+ *
+ * branchId is the branch that got the money. The customer may belong to another
+ * one, unless the shop switched sharing off (403 CUSTOMERS_NOT_SHARED).
  *
  * Made after today's close of the branch (pending or approved): still
  * saved, the entry gets afterDayClose: true and a DayCloseChange row
@@ -60,7 +64,7 @@ export async function recordPayment(input) {
 async function recordPaymentInSession(input, session) {
     const {
         organizationId, userId, branchId, customerId, amount, referenceSaleId, note, idempotencyKey,
-        moneyAccountId = null, requestHash,
+        moneyAccountId = null, requestHash, viewer,
     } = input;
     const paymentAmount = round2(amount);
 
@@ -72,6 +76,7 @@ async function recordPaymentInSession(input, session) {
 
     const customer = await Customer.findOne({ _id: customerId, organizationId }).session(session).lean();
     if (!customer) throw new AppError(404, "Customer not found");
+    if (!(await branchMayUseCustomer({ organizationId, customer, branchId, session }))) throw notShared();
 
     if (referenceSaleId) {
         const sale = await Sale.findOne({ _id: referenceSaleId, customerId, organizationId })
@@ -87,9 +92,13 @@ async function recordPaymentInSession(input, session) {
     );
     if (newBalance === null) {
         const fresh = await Customer.findById(customerId).session(session).lean();
+        // Staff see another branch's balance only through /customers/:id/collect, which is logged.
+        const hidden = !viewer?.anyBranch && String(customer.branchId) !== String(branchId);
         throw new AppError(
             400,
-            `Payment exceeds outstanding balance (balance: ${round2(fresh?.currentBalance).toFixed(2)})`,
+            hidden
+                ? "This payment is more than the customer owes. Check the balance and try again."
+                : `Payment exceeds outstanding balance (balance: ${round2(fresh?.currentBalance).toFixed(2)})`,
             { code: "BUSINESS_RULE", field: "amount" }
         );
     }

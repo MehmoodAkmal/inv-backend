@@ -24,6 +24,8 @@ const saleRouter = express.Router();
 // is used and flagged other_branch. Online, staff always sell in their own.
 // Made before a stock count that was approved before it arrived: flagged
 // sold_before_count (services/soldBeforeCount.js).
+// Credit to another branch's customer while the shop does not share customers:
+// online 403 CUSTOMERS_NOT_SHARED; offline saved and flagged other_branch_customer.
 // Online with a customer, data also has customerBalanceNow and customerBalanceAt (the balance now and
 // when it was read), only for people who may see it (services/customerBalanceService.js).
 saleRouter.post(
@@ -36,6 +38,8 @@ saleRouter.post(
 );
 
 // GET /api/v1/sales — admin, manager, cashier
+// Here, in /sales/review and in /sales/:id, staff get another branch's customer as
+// customerId { _id, name, phoneLast3, otherBranch: true }: no phone, no address.
 saleRouter.get(
     "/sales",
     authentication,
@@ -62,7 +66,7 @@ saleRouter.get(
 // changes stock (sold_before_count sales only, else 400); any other decision on
 // such a sale needs leaveStock: true (else 409 APP_UPDATE_NEEDED).
 // Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, other_branch,
-// sold_before_count)
+// other_branch_customer, sold_before_count)
 // or 403 REVIEW_OWN_SALE (a sale they made themselves).
 saleRouter.post(
     "/sales/:id/review",

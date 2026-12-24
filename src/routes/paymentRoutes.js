@@ -14,6 +14,8 @@ const paymentRouter = express.Router();
 // POST /api/v1/payments — admin, manager, cashier
 // Idempotency-Key optional: replay → 200, other details → 409 IDEMPOTENCY_KEY_REUSED
 // data { entry, currentBalance, customerBalanceAt }: the balance and when it was read, also on a replay
+// The customer may belong to another branch; branchId is the branch that got the money. 403
+// CUSTOMERS_NOT_SHARED when the owner switched sharing off (services/customerSharingService.js).
 paymentRouter.post(
     "/payments",
     authentication,
