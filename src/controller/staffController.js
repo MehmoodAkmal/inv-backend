@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import User from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Employee from "../Schemas/employee.js";
@@ -141,7 +142,37 @@ export const getStaff = async (req, res) => {
     }
 };
 
+/**
+ * The update for a staff form. The session ends (tokenVersion goes up) only when
+ * the branch or the on/off switch really changes. The database compares and
+ * raises in one step, so two saves at once cannot miss a change.
+ */
+const staffUpdate = ({ firstName, lastName, branchId, isActive }) => {
+    const set = {};
+    const changes = [];
+    // $literal: a name starting with "$" is text, not a field
+    if (firstName !== undefined) set.firstName = { $literal: firstName };
+    if (lastName !== undefined) set.lastName = { $literal: lastName };
+    if (branchId !== undefined) {
+        // An update written as a pipeline is not cast by Mongoose
+        set.branchId = new mongoose.Types.ObjectId(branchId);
+        changes.push({ $ne: ["$branchId", set.branchId] });
+    }
+    if (isActive !== undefined) {
+        set.isActive = isActive;
+        changes.push({ $ne: [{ $ifNull: ["$isActive", true] }, isActive] });
+    }
+    if (changes.length > 0) {
+        set.tokenVersion = {
+            $add: [{ $ifNull: ["$tokenVersion", 0] }, { $cond: [{ $or: changes }, 1, 0] }],
+        };
+    }
+    return [{ $set: set }];
+};
+
 // PUT /staff/:id — admin only
+// A new branch or switching the person off or on ends their sessions: the
+// branch is part of the token.
 export const updateStaff = async (req, res) => {
     try {
         const { error, value } = validateInput(updateStaffSchema, req.body);
@@ -179,8 +210,8 @@ export const updateStaff = async (req, res) => {
 
         const updatedUser = await User.findByIdAndUpdate(
             id,
-            { $set: value },
-            { returnDocument: "after", runValidators: true }
+            staffUpdate(value),
+            { returnDocument: "after", updatePipeline: true }
         ).select(SAFE_FIELDS);
 
         return res.status(200).json({
@@ -216,14 +247,16 @@ export const deactivateStaff = async (req, res) => {
             });
         }
 
-        if (!target.isActive) {
+        const switchedOff = await User.findOneAndUpdate(
+            { _id: id, isActive: { $ne: false } },
+            { $set: { isActive: false }, $inc: { tokenVersion: 1 } } // ends their sessions
+        );
+        if (!switchedOff) {
             return res.status(400).json({
                 success: false,
                 message: "Staff member is already deactivated",
             });
         }
-
-        await User.findByIdAndUpdate(id, { $set: { isActive: false } });
 
         return res.status(200).json({
             success: true,

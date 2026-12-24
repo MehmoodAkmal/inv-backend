@@ -1,6 +1,6 @@
 import User, { fakePasswordCheck } from "../Schemas/auth.js";
 import { loginSchema, signupSchema } from "../validation/auth.js"
-import accessToken from "../utils/accesstoken.js";
+import { createSessionToken } from "../utils/accesstoken.js";
 import Organization from "../Schemas/organization.js";
 import mongoose from "mongoose";
 import { validateInput } from "../utils/validation.js";
@@ -75,24 +75,7 @@ export const login = async (req, res) => {
             return res.status(403).json(expiredBody(subscription));
         }
 
-        const token = accessToken(
-            {
-                id: user._id,
-                role: user.role,
-                organizationId: user.organizationId,
-                branchId: user.branchId,
-                // Lets a password reset end this session (see authentication)
-                tv: user.tokenVersion ?? 0,
-            },
-            process.env.ACCESS_SECRET,
-            { expiresIn: '10h' }
-        );
-        if (!token) {
-            return res.status(400).json({
-                success: false,
-                message: "jwt failed"
-            });
-        }
+        const token = createSessionToken(user);
         await loginTry.correctPassword({ remember: true });
         const currency = org?.currency || { code: "PKR", symbol: "Rs." };
 
@@ -171,17 +154,7 @@ export const signUp = async (req, res) => {
             }
         );
 
-        const token = accessToken(
-            {
-                id: newUser._id,
-                role: newUser.role,
-                organizationId: newUser.organizationId,
-                branchId: newUser.branchId,
-                tv: newUser.tokenVersion ?? 0,
-            },
-            process.env.ACCESS_SECRET,
-            { expiresIn: '10h' }
-        );
+        const token = createSessionToken(newUser);
 
         return res.status(201).json({
             success: true,

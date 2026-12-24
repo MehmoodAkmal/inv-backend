@@ -51,13 +51,16 @@ const userSchema = new mongoose.Schema({
     },
     tokenVersion: {
         type: Number,
-        default: 0, // bumped to end every session issued before (see authentication)
+        default: 0, // only ever raised, with $inc: ends every session issued before (see authentication)
     },
 }, { timestamps: true });
 
+/** For an update that does not go through save(), which hashes by itself. */
+export const hashPassword = (plain) => bcrypt.hash(plain, HASH_ROUNDS);
+
 userSchema.pre("save", async function () {
     if (!this.isModified("password")) return;
-    this.password = await bcrypt.hash(this.password, HASH_ROUNDS);
+    this.password = await hashPassword(this.password);
 });
 
 userSchema.methods.comparePassword = function (candidatePassword) {
@@ -74,7 +77,7 @@ export const fakePasswordCheck = async (candidatePassword) => {
     return false;
 };
 
-// Keeps the per-instance session check in authentication fresh after a reset
+// Keeps the per-instance session check in authentication fresh after a change
 clearCacheOnWrite(userSchema, userTokenCache);
 
 const User = mongoose.model("User", userSchema);

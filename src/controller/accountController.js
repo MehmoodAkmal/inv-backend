@@ -1,4 +1,4 @@
-import User from "../Schemas/auth.js";
+import User, { hashPassword } from "../Schemas/auth.js";
 import Branch from "../Schemas/branch.js";
 import Organization from "../Schemas/organization.js";
 import Employee from "../Schemas/employee.js";
@@ -8,6 +8,7 @@ import {
   updateOrganizationSchema,
   skipSetupStepSchema,
 } from "../validation/account.js";
+import { createSessionToken } from "../utils/accesstoken.js";
 import * as setupService from "../services/setupService.js";
 import { sendError, AppError } from "../utils/transaction.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
@@ -182,6 +183,7 @@ export const updateAccountProfile = async (req, res) => {
 /**
  * PUT /account/change-password
  * Safely changes the user's password after verifying their current password.
+ * Ends every session of this person and returns a new token for this device.
  */
 export const changePassword = async (req, res) => {
   try {
@@ -195,11 +197,11 @@ export const changePassword = async (req, res) => {
       return res.status(404).json({ success: false, message: "User account not found" });
     }
 
-    const isMatch = await user.comparePassword(currentPassword);
-    if (!isMatch) {
+    const wrongPassword = () => {
       const message = "Current password does not match. Please verify and try again.";
       return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { currentPassword: message } });
-    }
+    };
+    if (!(await user.comparePassword(currentPassword))) return wrongPassword();
 
     // A temporary password was sent over WhatsApp, so keeping it is not allowed
     if (user.mustChangePassword && newPassword === currentPassword) {
@@ -207,14 +209,24 @@ export const changePassword = async (req, res) => {
       return fail(res, 400, message, { code: "BUSINESS_RULE", errors: { newPassword: message } });
     }
 
-    user.password = newPassword;
-    user.mustChangePassword = false;
-    await user.save();
+    // Only if the password is still the one checked above: of two changes at once
+    // (or a change and a reset) one wins, and the other's current password is wrong.
+    const changed = await User.findOneAndUpdate(
+      { _id: user._id, password: user.password },
+      {
+        $set: { password: await hashPassword(newPassword), mustChangePassword: false },
+        $inc: { tokenVersion: 1 },
+      },
+      { returnDocument: "after" }
+    );
+    if (!changed) return wrongPassword();
 
+    res.set("Cache-Control", "no-store");
     return res.status(200).json({
       success: true,
       message: "Password changed successfully. You can now use your new password.",
       mustChangePassword: false,
+      data: { token: createSessionToken(changed) },
     });
   } catch (error) {
     console.error("changePassword error:", error);

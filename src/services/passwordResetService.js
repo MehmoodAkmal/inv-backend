@@ -11,7 +11,9 @@ export async function giveTemporaryPassword(user) {
     const temporaryPassword = generateTemporaryPassword();
     user.password = temporaryPassword; // plain — pre-save hook hashes it
     user.mustChangePassword = true;
-    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    // $inc, not a number worked out here: a password or branch change at the same
+    // moment raises it too, and its new token must not survive this reset
+    user.$inc("tokenVersion", 1);
     await user.save();
     await clearLoginTries(user.email);
     return temporaryPassword;

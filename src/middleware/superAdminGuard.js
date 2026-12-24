@@ -31,7 +31,8 @@ export const superAdminGuard = (req, res, next) => {
         }
 
         // Audit logging
-        const clientIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown";
+        // req.ip, not the raw x-forwarded-for header, which the client can fill in
+        const clientIp = req.ip || "unknown";
         console.info(
             `[SUPERADMIN AUDIT] ${new Date().toISOString()} | AdminId: ${req.user.id} | IP: ${clientIp} | ${req.method} ${req.originalUrl}`
         );

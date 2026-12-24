@@ -80,9 +80,10 @@ const rereads = new Map(); // "user:version" → the read in progress
  * exists or was deactivated (a removed staff member must lose access at once).
  *
  * A version HIGHER than the remembered one means another instance raised it
- * (password reset) and the person signed in again, so the user is read once
- * more. `checkedFor` remembers that, so repeating the token costs no further
- * read until the cache entry expires. Only signed tokens get this far.
+ * (a password, branch or on/off change) and the person has a new token, so the
+ * user is read once more. `checkedFor` remembers that, so repeating the token
+ * costs no further read until the cache entry expires. Only signed tokens get
+ * this far.
  */
 const isCurrentSession = async (userId, tokenVersion) => {
     const key = String(userId);
@@ -126,26 +127,28 @@ export const authentication = async (req, res, next) => {
         };
 
         // ── Session and organization checks ────────────────────────────────
-        // Skipped for superAdmin, who is not scoped to a tenant (no
-        // subscription either). Order: session, suspension, subscription. Both results
+        // The session check is for every role. superAdmin is not scoped to a
+        // tenant, so the organization checks (suspension, subscription, features)
+        // are skipped. Order: session, suspension, subscription. Both results
         // are cached per instance for a short time (see utils/ttlCache.js) so
         // most requests skip these database round trips; when both are cold
         // they are fetched in parallel.
-        if (req.user.role !== "superAdmin") {
-            if (!mongoose.isValidObjectId(decode.id)) {
-                return res.status(401).json({ success: false, message: SESSION_ENDED });
-            }
-            const [sessionIsCurrent, org] = await Promise.all([
-                isCurrentSession(decode.id, decode.tv ?? 0),
-                req.user.organizationId ? loadOrgAccess(req.user.organizationId) : null,
-            ]);
+        const isSuperAdmin = req.user.role === "superAdmin";
+        if (!mongoose.isValidObjectId(decode.id)) {
+            return res.status(401).json({ success: false, message: SESSION_ENDED });
+        }
+        const [sessionIsCurrent, org] = await Promise.all([
+            isCurrentSession(decode.id, decode.tv ?? 0),
+            !isSuperAdmin && req.user.organizationId ? loadOrgAccess(req.user.organizationId) : null,
+        ]);
 
-            // A password reset bumps tokenVersion, which ends every older
-            // session. Tokens issued before this check existed carry no tv.
-            if (!sessionIsCurrent) {
-                return res.status(401).json({ success: false, message: SESSION_ENDED });
-            }
+        // A password, branch or on/off change raises tokenVersion, which ends
+        // every older session. Tokens issued before this check existed carry no tv.
+        if (!sessionIsCurrent) {
+            return res.status(401).json({ success: false, message: SESSION_ENDED });
+        }
 
+        if (!isSuperAdmin) {
             if (org && org.isActive === false) {
                 return res.status(403).json(suspendedBody());
             }

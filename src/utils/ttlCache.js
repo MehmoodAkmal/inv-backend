@@ -39,7 +39,7 @@ const ttl = (name, fallback) => {
 export const orgStatusCache = createTtlCache(ttl("ORG_CACHE_TTL_MS", 60_000));
 // Permission edits take effect within this window on other instances
 export const permissionCache = createTtlCache(ttl("PERMISSION_CACHE_TTL_MS", 30_000));
-// A password reset ends old sessions within this window on other instances
+// A password, branch or on/off change ends old sessions within this window on other instances
 export const userTokenCache = createTtlCache(ttl("USER_CACHE_TTL_MS", 60_000));
 
 /** Clear `cache` after any Mongoose write on `schema`. */

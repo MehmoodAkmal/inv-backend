@@ -194,7 +194,7 @@ describe("POST /admin/organizations", () => {
         const again = await login(owner.email, "newSecret99");
         assert.equal(again.status, 200);
         assert.equal(again.body.user.mustChangePassword, false);
-        const profileAfter = await call("get", "/account/profile", token);
+        const profileAfter = await call("get", "/account/profile", changed.body.data.token);
         assert.equal(profileAfter.body.data.user.mustChangePassword, false);
     });
 
@@ -317,10 +317,10 @@ describe("POST /admin/organizations/:id/reset-owner-password", () => {
     test("ends old sessions, retires the old password and asks for a new one", async () => {
         const { organization, owner, temporaryPassword } = await createClient();
         const first = await login(owner.email, temporaryPassword);
-        const oldToken = first.body.token;
-        await call("put", "/account/change-password", oldToken, {
+        const changed = await call("put", "/account/change-password", first.body.token, {
             currentPassword: temporaryPassword, newPassword: "ownerChosen1", confirmPassword: "ownerChosen1",
         });
+        const oldToken = changed.body.data.token; // the change ended the first session
         // Warm the per-instance cache so the reset must clear it
         assert.equal((await call("get", "/branches", oldToken)).status, 200);
 
@@ -340,7 +340,7 @@ describe("POST /admin/organizations/:id/reset-owner-password", () => {
         const fresh = await login(owner.email, newPassword);
         assert.equal(fresh.status, 200, fresh.body.message);
         assert.equal(fresh.body.user.mustChangePassword, true);
-        assert.equal(jwt.decode(fresh.body.token).tv, 1);
+        assert.equal(jwt.decode(fresh.body.token).tv, 2); // the password change, then the reset
         assert.equal((await call("get", "/branches", fresh.body.token)).status, 200);
     });
 
