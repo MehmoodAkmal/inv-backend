@@ -57,6 +57,7 @@ const attemptSchema = new mongoose.Schema({
     expensesIncluded: { type: Boolean },
     openingCash:      { type: Number },
     openingFrom:      { type: String },
+    openingSuggested: { type: Number },
     leftInDrawer:     { type: Number },
     handedOver:       { type: Number },
     handedToAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
@@ -107,6 +108,7 @@ const dayCloseSchema = new mongoose.Schema({
     // when read back through Mongoose (see newOnlyNull).
     openingCash:  { type: Number, min: 0, default: newOnlyNull },
     openingFrom:  { type: String, match: /^\d{4}-\d{2}-\d{2}$/, default: newOnlyNull }, // date of the close the suggestion came from
+    openingSuggested: { type: Number, min: 0, default: newOnlyNull }, // what the app suggested as opening cash; null = nothing to suggest
     leftInDrawer: { type: Number, min: 0, default: newOnlyNull },
     handedOver:   { type: Number, default: newOnlyNull }, // countedCash − leftInDrawer
     // General ledger Phase 2c: the money account the handed-over cash went to.
@@ -162,7 +164,7 @@ const WORKFLOW_FIELDS = ["status", "decidedBy", "decidedAt", "decisionNote", "at
 // go into attempts[] first).
 const FIGURE_FIELDS = [
     "countedCash", "expectedCash", "difference", "breakdown", "detail", "expensesIncluded",
-    "openingCash", "openingFrom", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
+    "openingCash", "openingFrom", "openingSuggested", "leftInDrawer", "handedOver", "handedToAccountId", "denominations", "note",
     "closedBy", "closedAt",
 ];
 const SET_ALLOWED = new Set([...WORKFLOW_FIELDS.filter((f) => f !== "attempts"), ...FIGURE_FIELDS, "updatedAt"]);

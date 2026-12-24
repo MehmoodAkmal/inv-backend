@@ -128,9 +128,10 @@ async function totalSalariesAgg(matchStage) {
 }
 
 // ── Outstanding credit helper ──────────────────────────────────────────────
+// Switched-off customers count too: their debt is still owed.
 async function outstandingCredit(filter) {
     const result = await Customer.aggregate([
-        { $match: { ...filter, currentBalance: { $gt: 0 }, isActive: true } },
+        { $match: { ...filter, currentBalance: { $gt: 0 } } },
         { $group: { _id: null, total: { $sum: "$currentBalance" } } },
     ]);
     return r2(result[0]?.total ?? 0);
@@ -487,7 +488,7 @@ export const getDashboardSummary = async (req, res) => {
 
             // Outstanding credit total
             Customer.aggregate([
-                { $match: { ...baseMatch, currentBalance: { $gt: 0 }, isActive: true } },
+                { $match: { ...baseMatch, currentBalance: { $gt: 0 } } },
                 { $group: { _id: null, total: { $sum: "$currentBalance" } } },
             ]),
         ]);
@@ -720,7 +721,6 @@ export const getComprehensiveReport = async (req, res) => {
         const salaryMatch   = { ...baseMatch, paidOn:    { $gte: start, $lte: end } };
         const ledgerMatch   = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
         const stockMatch    = { ...baseMatch };
-        const customerMatch = { ...baseMatch, isActive: true };
 
         // Determine timeline grouping format
         const diffDays = Math.ceil((end - start) / (1000 * 60 * 60 * 24));
@@ -859,7 +859,7 @@ export const getComprehensiveReport = async (req, res) => {
 
             // Total outstanding customer debt
             Customer.aggregate([
-                { $match: { ...customerMatch, currentBalance: { $gt: 0 } } },
+                { $match: { ...baseMatch, currentBalance: { $gt: 0 } } },
                 { $group: {
                     _id: null,
                     totalDebt:   { $sum: "$currentBalance" },

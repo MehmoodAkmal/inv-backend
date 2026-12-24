@@ -6,7 +6,7 @@ import { createCustomerSchema, updateCustomerSchema, reactivateCustomerSchema } 
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
-import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
+import { runInTransaction, AppError, round2, sendError } from "../utils/transaction.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
 import { post } from "../services/ledger/postingService.js";
@@ -204,7 +204,19 @@ export const updateCustomer = async (req, res) => {
     }
 };
 
+const rupees = (n) => n.toLocaleString("en-PK", { maximumFractionDigits: 2 });
+
+function balanceBlocksSwitchOff(balance) {
+    const message = balance > 0
+        ? `This customer still owes Rs ${rupees(balance)}. Collect it or write it off first (only the owner can write off).`
+        : `This customer has an advance of Rs ${rupees(-balance)} with you. Use it up on a credit sale first, then switch the customer off.`;
+    return new AppError(409, message, { code: "CUSTOMER_HAS_BALANCE", details: { data: { balance } } });
+}
+
 // DELETE /customers/:id — admin, manager (soft delete)
+// Refused while the balance is not 0 (409 CUSTOMER_HAS_BALANCE). The check and
+// the switch-off are one transaction: a credit sale at the same moment changes
+// the same customer record, so one of the two is run again and sees the other.
 export const deactivateCustomer = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
@@ -217,11 +229,14 @@ export const deactivateCustomer = async (req, res) => {
             filter.branchId = locked;
         }
 
-        const customer = await Customer.findOne(filter);
-        if (!customer) return fail(res, 404, "Customer not found");
-        if (!customer.isActive) return fail(res, 400, "Customer is already inactive");
-
-        await Customer.findByIdAndUpdate(id, { $set: { isActive: false } });
+        await runInTransaction(async (session) => {
+            const customer = await Customer.findOne(filter).session(session).lean();
+            if (!customer) throw new AppError(404, "Customer not found");
+            if (customer.isActive === false) throw new AppError(400, "Customer is already inactive");
+            const balance = round2(customer.currentBalance);
+            if (balance !== 0) throw balanceBlocksSwitchOff(balance);
+            await Customer.updateOne({ _id: customer._id }, { $set: { isActive: false } }, { session });
+        });
 
         return res.status(200).json({
             success: true,
@@ -229,8 +244,7 @@ export const deactivateCustomer = async (req, res) => {
             data:    null,
         });
     } catch (err) {
-        console.error("deactivateCustomer error:", err);
-        return fail(res, 500, "An unexpected error occurred");
+        return sendError(res, err, "deactivateCustomer");
     }
 };
 

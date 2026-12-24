@@ -201,6 +201,9 @@ reportRouter.get("/reports/period/profit-loss", ...periodReport(["reports", "pro
 
 // GET /reports/period/stock — permission reports.lowStock (not stock.view:
 // this shows cost values, and cashiers have stock.view by default)
+// Without cost rights (stock.addPurchase or reports.profitLoss) every
+// stockValue, value, valueAdded and valueRemoved is absent, and slowMovers are
+// sorted by quantity.
 // data: {
 //   onHand: {                     SNAPSHOT OF NOW, not of the period
 //     stockValue, units,          value = Σ remainingQuantity × costPrice over active lots;

@@ -33,7 +33,12 @@ export const getResolvedPermissions = async ({ organizationId, role, userId }) =
  * Usage:
  *   router.get("/sales", authentication, checkPermission("sales", "view"), getSales);
  */
-export const checkPermission = (module, action) => async (req, res, next) => {
+export const checkPermission = (module, action) => {
+    // `permission` is read by utils/unusedPermissions.js
+    return Object.assign(permissionGuard(module, action), { permission: { module, action } });
+};
+
+const permissionGuard = (module, action) => async (req, res, next) => {
     try {
         const { role, id: userId, organizationId } = req.user;
 
