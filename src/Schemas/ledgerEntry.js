@@ -19,12 +19,13 @@ const ledgerEntrySchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["sale", "payment", "return", "writeoff", "writeoff_reversal"],
+        enum: ["sale", "payment", "return", "writeoff", "writeoff_reversal", "payment_reversal"],
         // "sale"    — customer received goods on credit; their balance increases
         // "payment" — customer paid some or all of what they owe; balance decreases
         // "return"  — customer returned goods from a credit sale; balance decreases
         // "writeoff" — owner gave up the debt (CustomerWriteOff); balance decreases, no cash
         // "writeoff_reversal" — that write-off was reversed; balance increases
+        // "payment_reversal" — a wrong payment was undone (reversesEntryId); balance increases
     },
     amount: {
         type: Number,
@@ -100,14 +101,23 @@ const ledgerEntrySchema = new mongoose.Schema({
         // "payment" entries: the money account the customer paid into.
         // Absent = the branch's cash drawer. Set at create time only (this
         // collection is immutable). No default.
+        // "payment_reversal" entries: the same account the payment went into.
     },
+    // On a "payment_reversal": the payment it undoes. Absent on every other entry.
+    reversesEntryId: { type: mongoose.Schema.Types.ObjectId, ref: "LedgerEntry" },
+    // On a "payment" that was undone, set once by its reversal (see the guard
+    // below). Absent on every other entry; no defaults.
+    reversedAt:      { type: Date },
+    reversedBy:      { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    reversalReason:  { type: String, trim: true },
+    reversalEntryId: { type: mongoose.Schema.Types.ObjectId, ref: "LedgerEntry" },
 }, { timestamps: true }); // createdAt is the canonical transaction timestamp
 
 // Customer statement query: "show full ledger for customer X, newest first"
 ledgerEntrySchema.index({ organizationId: 1, customerId: 1, createdAt: -1 });
 
 // Day close and branch payment lists: entries of branch B in a time range
-// (type is filtered after the scan; it has only 3 values).
+// (type is filtered after the scan; it has only a few values).
 ledgerEntrySchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
 
 ledgerEntrySchema.index(
@@ -119,10 +129,38 @@ ledgerEntrySchema.index(
 // LedgerEntry is a permanent financial audit trail. Any post-creation
 // mutation would corrupt the integrity of customer statements and balance
 // history. Block all update and delete paths at the Mongoose middleware level.
+//
+// The one exception marks a payment as undone, once:
+//
+//   LedgerEntry.updateOne(
+//       { _id, organizationId, type: "payment", reversedAt: { $exists: false } },
+//       { $set: { reversedAt, reversedBy, reversalReason, reversalEntryId } },
+//       { markReversed: true, timestamps: false, session },
+//   )
+//
+// Exactly this filter and exactly these four fields: amount, balance, account
+// and date can never change, and a mark is never removed or replaced.
 
 const IMMUTABLE_ERROR = "LedgerEntry records are immutable and cannot be modified or deleted.";
 
-for (const hook of ["updateOne", "findOneAndUpdate", "updateMany"]) {
+const MARK_FIELDS = ["reversalEntryId", "reversalReason", "reversedAt", "reversedBy"];
+
+function isReversalMark(query) {
+    const { markReversed, upsert } = query.getOptions();
+    if (markReversed !== true || upsert) return false;
+    const { _id, type, reversedAt } = query.getFilter();
+    if (!mongoose.isValidObjectId(_id) || type !== "payment" || reversedAt?.$exists !== false) return false;
+    const update = query.getUpdate();
+    return Object.keys(update).join() === "$set"
+        && Object.keys(update.$set).sort().join() === MARK_FIELDS.join()
+        && Object.values(update.$set).every(Boolean);
+}
+
+ledgerEntrySchema.pre("updateOne", function () {
+    if (!isReversalMark(this)) throw new Error(IMMUTABLE_ERROR);
+});
+
+for (const hook of ["findOneAndUpdate", "updateMany"]) {
     ledgerEntrySchema.pre(hook, function () {
         throw new Error(IMMUTABLE_ERROR);
     });

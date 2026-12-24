@@ -17,6 +17,7 @@ import mongoose from "mongoose";
  *   amount      the amount of the record (always positive)
  *   cashEffect  signed effect on that day's drawer: + cash in (customer
  *               payment, a smaller or deleted expense), − cash out
+ *               (payment_reversal: a wrong customer payment undone)
  *   before/after expense edits and deletes only: { amount, date }
  *   override/reason  owner override of a locked past day (reason 3–300 chars)
  *
@@ -29,6 +30,7 @@ const DAY_FORMAT = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
 export const DAY_CLOSE_CHANGE_KINDS = [
     "expense", "customer_payment", "supplier_payment", "stock_in_payment", "salary", "return",
+    "payment_reversal",
 ];
 export const DAY_CLOSE_CHANGE_ACTIONS = ["create", "edit", "delete"];
 

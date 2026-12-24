@@ -111,6 +111,10 @@ export async function buildEntry(session, organizationId, draft, ledger) {
     if (Number.isNaN(eventDate.getTime())) throw new LedgerRuleError("draft has no valid date");
     const date = eventDate < ledger.startedAt ? new Date(ledger.startedAt) : eventDate;
     const lines = await resolveLines(session, organizationId, withHoAccountLines(draft.lines ?? []));
+    // The entry this one reverses, when it was posted (the repost script links the rest).
+    const reversed = draft.reversesKey
+        ? await JournalEntry.findOne({ organizationId, postingKey: draft.reversesKey }).select("_id").session(session ?? null).lean()
+        : null;
     const entry = new JournalEntry({
         organizationId,
         date,
@@ -118,6 +122,7 @@ export async function buildEntry(session, organizationId, draft, ledger) {
         sourceType: draft.sourceType,
         sourceId: draft.sourceId,
         postingKey: draft.postingKey,
+        ...(reversed ? { reversalOf: reversed._id } : {}),
         ...(draft.memo ? { memo: String(draft.memo).slice(0, 200) } : {}),
         ...(draft.createdBy ? { createdBy: draft.createdBy } : {}),
         lines,

@@ -31,6 +31,11 @@ export const pct = (part, whole) => (whole ? r2((part / whole) * 100) : 0);
 /** Growth from `before` to `now` in %, or null when there is nothing to compare with. */
 export const growthPct = (now, before) => (before ? r2(((now - before) / Math.abs(before)) * 100) : null);
 
+/** What a customer payment row adds to "collected" money: an undone payment takes it off again. */
+export const COLLECTED_AMOUNT = Object.freeze({
+    $cond: [{ $eq: ["$type", "payment_reversal"] }, { $multiply: ["$amount", -1] }, "$amount"],
+});
+
 export const toId = (id) => (id ? new mongoose.Types.ObjectId(String(id)) : null);
 export const scope = (orgId, branchId) => (branchId ? { organizationId: orgId, branchId } : { organizationId: orgId });
 
@@ -217,8 +222,9 @@ export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = nul
             ]))
             : [],
         limit(LedgerEntry.aggregate([
-            { $match: { ...base, type: "payment", createdAt } },
-            { $group: { _id: "$branchId", amount: { $sum: "$amount" } } },
+            { $match: { ...base, type: { $in: ["payment", "payment_reversal"] }, createdAt } },
+            // A payment undone counts against the day it was undone.
+            { $group: { _id: "$branchId", amount: { $sum: COLLECTED_AMOUNT } } },
         ])),
         stockLossByBranch(orgId, branchId, range, maxTimeMS),
     ]);

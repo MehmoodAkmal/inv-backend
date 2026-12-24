@@ -128,9 +128,9 @@ describe("day close: money out", () => {
         assert.deepEqual(d.breakdown, {
             cashSales: 1000, cashRefunds: 0, customerPaymentsCash: 0,
             expensesPaid: 140, supplierPayments: 250, salaryPayments: 300,
-            expensesPaidCash: 140, movesIn: 0, movesOut: 0,
+            expensesPaidCash: 140, movesIn: 0, movesOut: 0, paymentsUndone: 0,
             // Money accounts (Phase 1): nothing went to another account.
-            notInDrawer: { sales: 0, customerPayments: 0, refunds: 0, expenses: 0, supplierPayments: 0, salary: 0 },
+            notInDrawer: { sales: 0, customerPayments: 0, refunds: 0, expenses: 0, supplierPayments: 0, salary: 0, paymentsUndone: 0 },
         });
         assert.equal(d.expensesIncluded, true);
         assert.equal(d.expensesNote, undefined);

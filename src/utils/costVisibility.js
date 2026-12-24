@@ -65,12 +65,13 @@ export const stripStockRowCost = (row) => {
 export const stripBatchCost = (batch) => {
     if (!batch) return batch;
     const out = omit(batch, ["costPrice"]);
+    if (out.reversals) out.reversals = mapLines(out.reversals, (r) => omit(r, ["value"]));
     if (out.itemId !== undefined) out.itemId = stripPopulatedItem(out.itemId);
     return out;
 };
 
-/** StockMovement: costPrice. */
-export const stripMovementCost = (movement) => omit(movement, ["costPrice"]);
+/** StockMovement: costPrice, and the value of a stock in taken back. */
+export const stripMovementCost = (movement) => omit(movement, ["costPrice", "value"]);
 
 /** StockTransfer: value sent, shortfall value, per-line cost and lots. */
 export const stripTransferCost = (transfer) => {

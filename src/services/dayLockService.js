@@ -1,5 +1,6 @@
 import DayClose from "../Schemas/dayClose.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
+import Branch from "../Schemas/branch.js";
 import { AppError } from "../utils/transaction.js";
 import { fmtDay, localDateString } from "../utils/period.js";
 
@@ -111,6 +112,17 @@ export async function logLateChange(rows, session = null) {
  */
 export async function closedToday({ organizationId, branchId, session = null, now = new Date() }) {
     return closedDay({ organizationId, branchId, date: dayOf(now), session });
+}
+
+/**
+ * Let cash reversals and day closes of one branch happen one after the other.
+ * Both write the branch inside their transaction, so when they meet MongoDB
+ * runs the second one again, with what the first one saved in view. Without it
+ * a reversal could miss a close of the same moment and be in neither the close
+ * nor its late changes.
+ */
+export async function lockBranchCash({ organizationId, branchId, session }) {
+    await Branch.updateOne({ _id: branchId, organizationId }, { $inc: { cashLock: 1 } }, { session, timestamps: false });
 }
 
 /**

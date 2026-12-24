@@ -14,7 +14,7 @@ after(async () => { await stopApp(); });
 
 let n = 0;
 const key = () => ({ "Idempotency-Key": `p10-${Date.now()}-${++n}` });
-const NO_TOTALS = { sales: 0, payments: 0, returns: 0, writeoffs: 0, writeoffReversals: 0 };
+const NO_TOTALS = { sales: 0, payments: 0, returns: 0, writeoffs: 0, writeoffReversals: 0, paymentReversals: 0 };
 
 function ok(res, status = 200) {
     assert.equal(res.status, status, res.body.message);
@@ -72,12 +72,12 @@ describe("statement for a period", () => {
         const d = await statement(ctx.api, cust, "?startDate=2026-11-01&endDate=2026-11-30");
         assert.deepEqual(d.period, {
             startDate: "2026-11-01", endDate: "2026-11-30", openingBalance: 1250, closingBalance: 950,
-            totals: { sales: 100, payments: 0, returns: 100, writeoffs: 300, writeoffReversals: 0 },
+            totals: { sales: 100, payments: 0, returns: 100, writeoffs: 300, writeoffReversals: 0, paymentReversals: 0 },
         });
         assert.deepEqual(d.entries.map((e) => e.type), ["sale", "return", "writeoff"], "the same entries as the totals");
         assert.deepEqual(await period(ctx.api, cust, "?startDate=2026-12-01&endDate=2026-12-31"), {
             startDate: "2026-12-01", endDate: "2026-12-31", openingBalance: 950, closingBalance: 1000,
-            totals: { sales: 0, payments: 250, returns: 0, writeoffs: 0, writeoffReversals: 300 },
+            totals: { sales: 0, payments: 250, returns: 0, writeoffs: 0, writeoffReversals: 300, paymentReversals: 0 },
         });
     });
 

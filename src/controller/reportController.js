@@ -543,6 +543,7 @@ export const getDashboardSummary = async (req, res) => {
                         owedFromToday:        till.owedFromToday,
                         cashSalesInDrawer:    till.cashSalesInDrawer,
                         customerPaymentsCash: till.customerPaymentsCash,
+                        paymentsUndone:       till.paymentsUndone,
                     },
                 },
                 yesterday: {
@@ -998,7 +999,7 @@ export const getComprehensiveReport = async (req, res) => {
             totalOutstandingDebt:  r2(receivablesAgg[0]?.totalDebt ?? 0),
             debtorCount:           receivablesAgg[0]?.debtorCount ?? 0,
             creditIssuedInPeriod:  r2(ledgerMap["sale"]?.totalAmount ?? 0),
-            debtCollectedInPeriod: r2(ledgerMap["payment"]?.totalAmount ?? 0),
+            debtCollectedInPeriod: r2((ledgerMap["payment"]?.totalAmount ?? 0) - (ledgerMap["payment_reversal"]?.totalAmount ?? 0)),
             returnsCreditedInPeriod: r2(ledgerMap["return"]?.totalAmount ?? 0),
         };
 

@@ -19,8 +19,9 @@ const stockMovementSchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return"],
+        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return", "purchase_reversal"],
         // sale_return — goods a customer brought back (SaleReturn), stock goes up
+        // purchase_reversal — a wrong stock in was undone, stock goes down; refId and batchId = its lot
     },
     quantity: {
         type: Number,
@@ -52,6 +53,11 @@ const stockMovementSchema = new mongoose.Schema({
     costPrice: {
         type: Number,
         default: null,
+    },
+    value: {
+        type: Number,
+        // purchase_reversal only: the cost taken back, in rupees (what the
+        // supplier row and the books use). Hidden like costPrice.
     },
     supplierId: {
         type: mongoose.Schema.Types.ObjectId,

@@ -44,22 +44,32 @@ export const expenseAccountKey = (category) => (
     EXPENSE_CATEGORIES.includes(category) ? `expense:${category}` : "expense:misc"
 );
 
-/** #4 Customer payment: Dr money (its branch), Cr AR (the customer's branch). */
+/**
+ * #4 Customer payment: Dr money (its branch), Cr AR (the customer's branch).
+ * A payment undone (type "payment_reversal") swaps the sides and is dated the
+ * day it was undone, so the drawer of a closed day and a closed month stay as
+ * they are. `reversesKey` names the entry it reverses, if there is one: a
+ * payment from before go-live has none, it is inside the opening balances.
+ */
 export function customerPaymentDraft({ entry, customer, money }) {
     if (entry.atSale) return null; // inside the sale's own entry
     const amount = round2(entry.amount);
     if (!(amount > 0)) return null;
     need(money, "money account");
+    const undone = entry.type === "payment_reversal";
+    const side = (account, branchId, debit, credit) => (undone
+        ? line(account, branchId, credit, debit) : line(account, branchId, debit, credit));
     return {
         date: entry.createdAt,
         sourceType: "customer_payment",
         sourceId: entry._id,
         postingKey: `cpay:${entry._id}`,
-        memo: "Customer payment",
+        ...(undone ? { reversesKey: `cpay:${entry.reversesEntryId}` } : {}),
+        memo: undone ? "Customer payment undone" : "Customer payment",
         createdBy: entry.createdBy,
         lines: [
-            line(moneyRef(money), money.branchId, amount, 0),
-            line("ar", need(customer, "customer").branchId, 0, amount),
+            side(moneyRef(money), money.branchId, amount, 0),
+            side("ar", need(customer, "customer").branchId, 0, amount),
         ],
     };
 }
@@ -330,6 +340,32 @@ export function stockInDraft({ batch, supplier, paid = 0, money = null, userId }
         memo: supplier ? "Stock in (supplier)" : "Stock in",
         createdBy: userId ?? batch.createdBy,
         lines,
+    };
+}
+
+/**
+ * A wrong stock in undone (a "purchase_reversal" movement), dated when it was
+ * undone, for the value saved on the movement (a part of the lot, or all).
+ *   Cr Inventory (the lot's branch)
+ *   Dr AP (HO) with a supplier: we owe less, or it becomes an advance
+ *   Dr Owner capital without one
+ * No money line on purpose: what was paid stays paid. One lot can be undone in
+ * parts, so the entry has no reversalOf; it shares the lot as its source.
+ */
+export function stockInReversalDraft({ movement }) {
+    const value = round2(movement.value);
+    if (!(value > 0)) return null;
+    return {
+        date: movement.createdAt,
+        sourceType: "stock_in",
+        sourceId: need(movement.batchId, "stock lot"),
+        postingKey: `stockin-rev:${movement._id}`,
+        memo: movement.supplierId ? "Stock in undone (supplier)" : "Stock in undone",
+        createdBy: movement.createdBy,
+        lines: [
+            line(movement.supplierId ? "ap" : "owner_capital", null, value, 0),
+            line("inventory", movement.branchId, 0, value),
+        ],
     };
 }
 

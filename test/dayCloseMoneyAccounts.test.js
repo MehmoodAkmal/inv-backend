@@ -105,6 +105,7 @@ describe("day close with money accounts", () => {
             expenses: 60,
             supplierPayments: 200,  // 150 payment + 50 paid at stock in
             salary: 700,
+            paymentsUndone: 0,
         });
 
         // Counts are drawer-only (each matches its amount); the rest is notInDrawerCount.
@@ -135,7 +136,7 @@ describe("day close with money accounts", () => {
         assert.equal(exp.breakdown.cashSales, 750);
         assert.equal(exp.expectedCash, 750);
         assert.deepEqual(exp.breakdown.notInDrawer, {
-            sales: 0, customerPayments: 0, refunds: 0, expenses: 0, supplierPayments: 0, salary: 0,
+            sales: 0, customerPayments: 0, refunds: 0, expenses: 0, supplierPayments: 0, salary: 0, paymentsUndone: 0,
         });
         assert.equal(exp.detail.notInDrawerCount, 0);
 

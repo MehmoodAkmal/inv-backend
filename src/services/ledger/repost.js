@@ -181,8 +181,8 @@ export async function collectDrafts({
         ? await find("returnSales", Sale.find({ organizationId: O, _id: { $in: needSale } }).select("customerId").lean())
         : []).map((s) => [String(s._id), s.customerId]));
 
-    // Customer payments (the up-front payment of a credit sale is inside the sale entry).
-    const payments = await find("payments", LedgerEntry.find({ ...scope, ...inBranches, ...createdSince, type: "payment", atSale: { $ne: true } }).lean());
+    // Customer payments, and payments undone (the up-front payment of a credit sale is inside the sale entry).
+    const payments = await find("payments", LedgerEntry.find({ ...scope, ...inBranches, ...createdSince, type: { $in: ["payment", "payment_reversal"] }, atSale: { $ne: true } }).lean());
     count("customer_payment", payments.length);
 
     await loadCustomers([...sales.map((s) => s.customerId), ...returns.map((r) => r.customerId ?? saleCustomer.get(String(r.saleId))), ...payments.map((e) => e.customerId)]);
@@ -212,8 +212,11 @@ export async function collectDrafts({
         wrap("supplier_payment", e._id, () => rules.supplierPaymentDraft({ entry: e, money: moneyOf(e.branchId, e.moneyAccountId) }));
     }
 
-    // Stock in (a "purchase" movement points at its batch).
-    const purchases = await find("purchases", StockMovement.find({ ...scope, ...createdSince, type: "purchase" }).select("batchId refId").lean());
+    // Stock in (a "purchase" movement points at its batch), and stock in undone (one entry per "purchase_reversal").
+    const stockIns = await find("purchases", StockMovement.find({ ...scope, ...createdSince, type: { $in: ["purchase", "purchase_reversal"] } })
+        .select("type branchId batchId refId supplierId value createdBy createdAt").lean());
+    const purchases = stockIns.filter((m) => m.type === "purchase");
+    const undone = stockIns.filter((m) => m.type === "purchase_reversal");
     const batchIds = [...new Set(purchases.map((m) => String(m.batchId ?? m.refId)))];
     const batches = [];
     const paidRows = [];
@@ -232,6 +235,9 @@ export async function collectDrafts({
             money: moneyOf(b.branchId, b.paidFromAccountId),
         }));
     }
+
+    count("stock_in_undone", undone.length);
+    for (const m of undone) wrap("stock_in_undone", m._id, () => rules.stockInReversalDraft({ movement: m }));
 
     // Opening balances of customers and suppliers created after go-live.
     const newCustomers = await find("newCustomers", Customer.find({ ...scope, ...createdSince, openingBalance: { $gt: 0 } }).lean());
@@ -332,6 +338,7 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
     const missing = [];
     const drift = [];
     const docs = [];
+    const unlinked = []; // reversals whose original is missing too, or never had an entry
     for (const job of jobs) {
         const { draft, type } = job;
         const sourceKey = String(draft.sourceId);
@@ -347,12 +354,16 @@ export async function repostMissing({ organizationId, from = null, dryRun = fals
         if (!hasEntry) {
             missing.push({ type, postingKey: draft.postingKey, sourceId: sourceKey, date: entry.date, memo: draft.memo ?? null });
             docs.push(entry);
+            if (draft.reversesKey && !entry.reversalOf) unlinked.push({ entry, reversesKey: draft.reversesKey });
         } else {
             const books = netOf(type === "expense" ? netBySource.get(sourceKey) : linesByKey.get(draft.postingKey));
             const document = netOf(entry.lines);
             if (!sameNet(books, document)) drift.push({ type, postingKey: draft.postingKey, sourceId: sourceKey, books: show(books), document: show(document) });
         }
     }
+
+    const newByKey = new Map(docs.map((d) => [d.postingKey, d]));
+    for (const { entry, reversesKey } of unlinked) entry.reversalOf = newByKey.get(reversesKey)?._id;
 
     // ── Write ──────────────────────────────────────────────────────────────
     const posted = dryRun ? 0 : await insertEntries(docs, batchSize);

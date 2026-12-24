@@ -6,6 +6,7 @@ import Sale from "../Schemas/sale.js";
 import { localMidnight, todayLocal } from "../utils/period.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as paymentService from "../services/paymentService.js";
+import { COLLECTED_AMOUNT } from "../services/reportCore.js";
 import { statementPeriod } from "../services/customerBalanceService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { personSearch } from "../utils/personSearch.js";
@@ -115,6 +116,7 @@ export const getCustomerLedger = async (req, res) => {
         const [entries, total, period] = await Promise.all([
             LedgerEntry.find(filter)
                 .populate("createdBy",       "firstName lastName")
+                .populate("reversedBy",      "firstName lastName")
                 .populate("referenceSaleId", "_id totalAmount")
                 .sort(newestOnly ? { createdAt: -1, _id: -1 } : { createdAt: 1, _id: 1 })
                 .skip(skip)
@@ -185,7 +187,7 @@ export const getCustomersWithBalance = async (req, res) => {
         const monthStart = localMidnight(`${todayLocal().slice(0, 7)}-01`);
         const paymentFilter = {
             organizationId: toOid(organizationId),
-            type: "payment",
+            type: { $in: ["payment", "payment_reversal"] },
             createdAt: { $gte: monthStart },
         };
         if (scopeFilter.branchId) paymentFilter.branchId = toOid(scopeFilter.branchId);
@@ -204,7 +206,7 @@ export const getCustomersWithBalance = async (req, res) => {
             ]),
             LedgerEntry.aggregate([
                 { $match: paymentFilter },
-                { $group: { _id: null, total: { $sum: "$amount" } } },
+                { $group: { _id: null, total: { $sum: COLLECTED_AMOUNT } } },
             ]),
             isPaginated ? Customer.countDocuments(filter) : Promise.resolve(0),
         ]);

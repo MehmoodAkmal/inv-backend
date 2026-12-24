@@ -134,11 +134,11 @@ export const getCustomers = async (req, res) => {
         const latestEntries = await LedgerEntry.aggregate([
             // organizationId lets MongoDB use the { organizationId, customerId,
             // createdAt } index. aggregate() does not cast: it must be an ObjectId.
-            // A write-off (or its reversal) is not customer activity.
+            // A write-off, its reversal and an undone payment are not customer activity.
             { $match: {
                 organizationId: new mongoose.Types.ObjectId(String(organizationId)),
                 customerId: { $in: customerIds },
-                type: { $nin: ["writeoff", "writeoff_reversal"] },
+                type: { $nin: ["writeoff", "writeoff_reversal", "payment_reversal"] },
             } },
             { $sort: { createdAt: -1 } },
             { $group: { _id: "$customerId", lastDate: { $first: "$createdAt" } } },
