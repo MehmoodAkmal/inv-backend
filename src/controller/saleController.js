@@ -72,19 +72,25 @@ export const createSale = async (req, res) => {
 
         const { organizationId, role, id: userId } = req.user;
 
+        // Online, staff always sell in their own branch, whatever they send.
+        // Offline, the sale stays with the branch the app sold it in: the
+        // service checks that branch and flags it when it is not their own.
+        const isStaff = role !== "admin";
+        const ownBranchId = req.allowedBranchId ? req.allowedBranchId.toString() : null;
         let branchId = value.branchId;
-        if (role === "manager" || role === "cashier") {
-            if (!req.allowedBranchId) return fail(res, 400, "No branch assigned to your account");
-            branchId = req.allowedBranchId.toString();
-        } else if (!branchId && req.allowedBranchId) {
-            branchId = req.allowedBranchId.toString();
+        if (isStaff && !value.offline) {
+            if (!ownBranchId) return fail(res, 400, "No branch assigned to your account");
+            branchId = ownBranchId;
+        } else if (!branchId) {
+            branchId = ownBranchId;
         }
-        if (!branchId) return fail(res, 400, "Branch is required to process sale");
+        if (!branchId && !isStaff) return fail(res, 400, "Branch is required to process sale");
 
         const { sale, replayed } = await saleService.createSale({
             organizationId,
             userId,
             branchId,
+            ownBranchId,
             paymentType:    value.paymentType,
             customerId:     value.customerId || null,
             items:          value.items,
@@ -105,12 +111,37 @@ export const createSale = async (req, res) => {
         return res.status(replayed ? 200 : 201).json({
             success: true,
             message: replayed ? "Sale already recorded" : "Sale recorded successfully",
-            data:    await withoutCostFor(req, sale),
+            data:    isStaff && String(sale.branchId) !== ownBranchId
+                ? otherBranchReceipt(sale, userId)
+                : await withoutCostFor(req, sale),
         });
     } catch (err) {
         return sendError(res, err, "createSale");
     }
 };
+
+// Reasons that say nothing about another branch's stock, costs or day close.
+const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other_branch"];
+
+/**
+ * What staff get back for a sale saved in a branch that is not theirs (an
+ * offline sale from before they moved, or a repeat of it). Only what the
+ * seller sent and the totals: what was short, the cost lots, the day-close
+ * flag and the review would tell them about the other branch. Someone who did
+ * not make the sale only gets its id.
+ */
+function otherBranchReceipt(sale, userId) {
+    if (String(sale.createdBy) !== String(userId)) return { _id: sale._id };
+    const s = typeof sale.toObject === "function" ? sale.toObject() : sale;
+    const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj[k] !== undefined).map((k) => [k, obj[k]]));
+    const reviewReasons = (s.reviewReasons ?? []).filter((r) => SHAREABLE_REASONS.includes(r));
+    return {
+        ...pick(s, ["_id", "organizationId", "branchId", "customerId", "paymentType", "subtotal", "discount", "totalAmount",
+            "amountPaid", "balanceDue", "createdBy", "note", "offline", "soldAtOriginal", "syncedAt", "createdAt"]),
+        items: s.items.map((l) => pick(l, ["_id", "itemId", "itemName", "quantity", "sellingPrice", "lineTotal"])),
+        ...(reviewReasons.length ? { needsReview: true, reviewReasons } : {}),
+    };
+}
 
 // A6 (item 14): `balanceDue` on a sale is a point-in-time number (customer
 // payments go to the customer ledger, not to the sale). Rows also carry
@@ -215,7 +246,7 @@ export const getSaleById = async (req, res) => {
     }
 };
 
-// ── 4. Review queue (offline sales that sold more than the branch had) ─────
+// ── 4. Review queue (flagged offline sales, see Schemas/sale.js) ───────────
 const reviewListSchema = joi.object({
     branchId: objectId().optional(),
     status:   joi.string().valid("pending", "reviewed", "all").default("pending"),
@@ -229,6 +260,7 @@ const reviewSchema = joi.object({
 });
 
 // GET /sales/review — owner (any branch, optional branchId) or managers (own branch)
+// The seller is createdBy: { _id, firstName, lastName }.
 export const getSalesForReview = async (req, res) => {
     try {
         const { error, value } = reviewListSchema.validate(req.query);
@@ -293,7 +325,7 @@ export const reviewSale = async (req, res) => {
         }
 
         const sale = await saleService.reviewSale({
-            organizationId, saleId: req.params.id, allowedBranchId, userId,
+            organizationId, saleId: req.params.id, allowedBranchId, userId, role,
             resolution: value.resolution, note: value.note,
         });
         return res.status(200).json({ success: true, message: "Sale review recorded", data: await withoutCostFor(req, sale) });

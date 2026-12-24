@@ -10,11 +10,16 @@ const saleRouter = express.Router();
 
 // POST /api/v1/sales — admin, manager, cashier
 // Offline Counter sales add { offline: true, soldAt? } and must send an
-// Idempotency-Key header. soldAt: ≤ 5 min ahead, ≤ 7 days back (else 400);
+// Idempotency-Key header. soldAt: ≤ 5 min ahead, ≤ 30 days back (else 400
+// OFFLINE_SALE_TOO_OLD; more than 7 days back is flagged late_sync);
 // becomes createdAt (or server time + soldAtOriginal when its month is
 // closed). Offline sales are never refused for stock: what the branch lacks
 // is recorded as items[].shortQuantity and the sale gets needsReview: true,
 // reviewStatus "pending". Online sales still get 400 when stock is short.
+// branchId of an offline sale is kept, for staff too, when it belongs to the
+// organization (reason other_branch when it is not the seller's own,
+// branch_closed when that branch is closed); otherwise the seller's own branch
+// is used and flagged other_branch. Online, staff always sell in their own.
 saleRouter.post(
     "/sales",
     authentication,
@@ -34,8 +39,7 @@ saleRouter.get(
     getSales
 );
 
-// GET /api/v1/sales/review — offline sales that sold more than the branch had
-// (items[].shortQuantity > 0). Query: status pending (default) | reviewed | all,
+// GET /api/v1/sales/review — flagged offline sales (reviewReasons). Query: status pending (default) | reviewed | all,
 // branchId (owner only), page, limit. Owner, or staff with sales.review (own branch).
 // Must be declared before /sales/:id.
 saleRouter.get(
@@ -49,6 +53,8 @@ saleRouter.get(
 
 // POST /api/v1/sales/:id/review { resolution: "stock_corrected" | "accepted", note }
 // Records who decided and when; does not adjust stock. 409 if already reviewed.
+// Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, other_branch)
+// or 403 REVIEW_OWN_SALE (a sale they made themselves).
 saleRouter.post(
     "/sales/:id/review",
     authentication,

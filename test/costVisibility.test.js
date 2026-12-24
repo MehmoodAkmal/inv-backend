@@ -181,7 +181,12 @@ describe("cashier gets no cost, margin or batch cost", () => {
         const mq = await manager.api.get("/sales/review");
         assert.ok(costKeys(mq.body.data).length > 0, "manager keeps cost in the review list");
 
-        const decided = await cashier.api.post(`/sales/${off.body.data._id}/review`, { resolution: "accepted" });
+        // Nobody decides their own sale, so the one decided here is a colleague's.
+        const theirs = await manager.api.post("/sales", {
+            ...cashSale(ctx, item._id, 30), offline: true, soldAt: new Date().toISOString(),
+        }, { "Idempotency-Key": "cost-vis-offline-2" });
+        assert.equal(theirs.status, 201, theirs.body.message);
+        const decided = await cashier.api.post(`/sales/${theirs.body.data._id}/review`, { resolution: "accepted" });
         assert.equal(decided.status, 200, decided.body.message);
         noCost(decided.body);
     });

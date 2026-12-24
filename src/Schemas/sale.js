@@ -187,10 +187,22 @@ const saleSchema = new mongoose.Schema({
     offlineNote:    { type: String, trim: true, default: null },
 
     // Offline sales to check: sold more than the branch had (short_stock),
-    // charged a price the seller may not set (price_changed) or landed on a
-    // day that was already closed (day_closed, see afterDayClose).
+    // charged a price the seller may not set (price_changed), landed on a
+    // day that was already closed (day_closed, see afterDayClose), broke a
+    // discount rule (discount_high, below_cost), arrived more than 7 days
+    // late (late_sync), was sold in a branch that is not the seller's own
+    // (other_branch) or in a branch that is closed now (branch_closed).
     needsReview:  { type: Boolean, default: false },
-    reviewReasons: { type: [{ type: String, enum: ["short_stock", "price_changed", "day_closed", "discount_high", "below_cost"] }], default: undefined },
+    reviewReasons: {
+        type: [{
+            type: String,
+            enum: [
+                "short_stock", "price_changed", "day_closed", "discount_high", "below_cost",
+                "late_sync", "other_branch", "branch_closed",
+            ],
+        }],
+        default: undefined,
+    },
     // True when the sale's business day already had a (not rejected) day
     // close at the branch. No default: normal sales don't store the field.
     afterDayClose: { type: Boolean },

@@ -12,7 +12,7 @@ import { localDateString } from "../utils/period.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_MIN } from "../utils/quantity.js";
 import Organization from "../Schemas/organization.js";
 import { assertDiscountRules, assertNotBelowCost } from "./discountRules.js";
-import { removeStockFIFO, removeAvailableStockFIFO } from "./inventoryCore.js";
+import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
@@ -20,7 +20,9 @@ import { assertFeature } from "../utils/features.js";
 
 /** How far an offline sale's soldAt may be from the server clock. */
 export const SOLD_AT_MAX_FUTURE_MS = 5 * 60 * 1000;
-export const SOLD_AT_MAX_PAST_MS = 7 * 24 * 60 * 60 * 1000;
+export const SOLD_AT_MAX_PAST_MS = 30 * 24 * 60 * 60 * 1000;
+/** Older than this at sync: still saved, with the review reason "late_sync". */
+export const LATE_SYNC_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Record a sale. Everything (stock, batches, movements, sale, customer
@@ -29,6 +31,12 @@ export const SOLD_AT_MAX_PAST_MS = 7 * 24 * 60 * 60 * 1000;
  *
  * Returns { sale, replayed } — replayed is true when the Idempotency-Key was
  * already used and the original sale is returned instead of selling twice.
+ *
+ * `branchId` is where the sale is recorded. The caller locks it for online
+ * sales. For an offline sale it is only the branch the app says it sold in,
+ * and `ownBranchId` is the branch the person works in now: see offlineBranch.
+ * A replayed sale can belong to another branch than the caller's, so the
+ * caller must not show it in full.
  */
 export async function createSale(input) {
     const { organizationId, idempotencyKey, offline = false, soldAt = null } = input;
@@ -77,14 +85,15 @@ function assertSaleFeatures({ disabledFeatures, discount, paymentType, customerI
 /**
  * When an offline sale is recorded.
  *  - soldAt (when the sale really happened) must be within 5 minutes ahead
- *    of and 7 days before the server clock, else 400;
+ *    of and 30 days before the server clock, else 400; more than 7 days
+ *    before it is saved and flagged "late_sync" (lateSync: true);
  *  - it becomes createdAt of the sale and of its movements and ledger
  *    entries, unless its business-local month is closed (MonthClose): then the
  *    sale is recorded at server time and soldAt is kept in soldAtOriginal.
- * Returns { createdAt (Date|null = server time), soldAtOriginal, offlineNote, syncedAt }.
+ * Returns { createdAt (Date|null = server time), soldAtOriginal, offlineNote, syncedAt, lateSync }.
  */
 async function offlineTiming(organizationId, soldAt, now = new Date()) {
-    const timing = { createdAt: null, soldAtOriginal: null, offlineNote: null, syncedAt: now };
+    const timing = { createdAt: null, soldAtOriginal: null, offlineNote: null, syncedAt: now, lateSync: false };
     if (!soldAt) return timing;
 
     const when = new Date(soldAt);
@@ -93,8 +102,11 @@ async function offlineTiming(organizationId, soldAt, now = new Date()) {
         throw new AppError(400, "soldAt cannot be more than 5 minutes in the future");
     }
     if (now.getTime() - when.getTime() > SOLD_AT_MAX_PAST_MS) {
-        throw new AppError(400, "soldAt cannot be more than 7 days in the past");
+        throw new AppError(400,
+            "This offline sale is more than 30 days old, so it can't be saved. Ask the owner to add it by hand.",
+            { code: "OFFLINE_SALE_TOO_OLD", field: "soldAt" });
     }
+    timing.lateSync = now.getTime() - when.getTime() > LATE_SYNC_MS;
 
     const monthKey = localDateString(when).slice(0, 7);
     const closed = await MonthClose.exists({ organizationId, monthKey, branchId: null });
@@ -105,6 +117,42 @@ async function offlineTiming(organizationId, soldAt, now = new Date()) {
     }
     timing.createdAt = when;
     return timing;
+}
+
+/**
+ * The branch an offline sale is recorded in. The sale already happened, so it
+ * stays with the branch that sold it, also when the person has moved since or
+ * the branch has closed:
+ *  - the branch the app sent, when it belongs to this organization;
+ *  - else the person's own branch, with a note. A branch of another shop and
+ *    one that does not exist are treated exactly the same.
+ * Staff can send any branch here, so for them anything but their own branch
+ * is flagged "other_branch". The owner has no own branch and no fallback.
+ * Returns { branch, reasons, note }.
+ */
+async function offlineBranch({ organizationId, branchId, ownBranchId, role, session }) {
+    const isOwner = role === "admin";
+    const find = (_id) => Branch.findOne({ _id, organizationId }).session(session).lean();
+
+    let branch = branchId ? await find(branchId) : null;
+    let note = null;
+    const kept = Boolean(branch);
+    if (!branch && !isOwner) {
+        if (!ownBranchId) throw new AppError(400, "No branch assigned to your account");
+        branch = await find(ownBranchId);
+        if (branchId) note = "Sent for a branch that is not in this shop; saved in the seller's own branch instead";
+    }
+    if (!branch) throw new AppError(400, "Branch not found or inactive");
+
+    const otherBranch = !isOwner && (kept ? String(branch._id) !== String(ownBranchId ?? "") : Boolean(branchId));
+    return {
+        branch,
+        reasons: [
+            ...(otherBranch ? ["other_branch"] : []),
+            ...(branch.isActive === false ? ["branch_closed"] : []),
+        ],
+        note,
+    };
 }
 
 const paisa = (n) => Math.round((Number(n) || 0) * 100);
@@ -132,7 +180,7 @@ function settledPaid({ paymentType, items, discount, totalAmount, paid, offline 
 
 async function createSaleInSession(input, session) {
     const {
-        organizationId, userId, branchId, paymentType, customerId,
+        organizationId, userId, paymentType, customerId, ownBranchId = null,
         items, amountPaid, discount = 0, note, idempotencyKey,
         offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
         role = "cashier",
@@ -144,9 +192,12 @@ async function createSaleInSession(input, session) {
         throw new AppError(400, "Credit sales require a customer");
     }
 
-    const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true })
-        .session(session).lean();
-    if (!branch) throw new AppError(400, "Branch not found or inactive");
+    // Everything below (day close, stock, money account, ledger) uses this
+    // branch: the one the sale is really saved in.
+    const place = offline
+        ? await offlineBranch({ organizationId, branchId: input.branchId, ownBranchId, role, session })
+        : { branch: await requireActiveBranch(organizationId, input.branchId, session), reasons: [], note: null };
+    const branchId = place.branch._id;
 
     // Late sale: the sale's business day (after any month-close shift, so the
     // day it is really recorded on) already has a close that was not sent
@@ -303,7 +354,10 @@ async function createSaleInSession(input, session) {
         ...(afterDayClose ? ["day_closed"] : []),
         ...discountReasons,
         ...(belowCost ? ["below_cost"] : []),
+        ...(timing?.lateSync ? ["late_sync"] : []),
+        ...place.reasons,
     ];
+    const offlineNote = [timing?.offlineNote, place.note].filter(Boolean).join(". ") || null;
 
     const balanceDue = round2(totalAmount - paid);
 
@@ -326,7 +380,7 @@ async function createSaleInSession(input, session) {
             offline: true,
             syncedAt: timing?.syncedAt ?? new Date(),
             soldAtOriginal: timing?.soldAtOriginal ?? null,
-            offlineNote: timing?.offlineNote ?? null,
+            offlineNote,
         } : {}),
         ...(reviewReasons.length ? {
             needsReview: true,
@@ -403,15 +457,22 @@ export async function incrementBalance(customerId, organizationId, delta, sessio
     return rounded;
 }
 
-// ── Review of offline sales that sold more than the branch had ─────────────
+// ── Review of flagged offline sales ────────────────────────────────────────
 
 export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted"];
+
+/** Only the owner decides a sale with one of these reasons. */
+export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch"];
 
 /**
  * Record the review decision on a sale flagged needsReview. Only a pending
  * sale can be reviewed (atomic: two reviewers can't both decide). Nothing is
  * adjusted automatically: "stock_corrected" says someone fixed the stock
  * (e.g. a stock adjustment or count), "accepted" says the shortage is accepted.
+ *
+ * Anyone but the owner (role "admin") gets 403 for a sale with an
+ * OWNER_ONLY_REASONS reason (REVIEW_OWNER_ONLY) and for a sale they made
+ * themselves (REVIEW_OWN_SALE). Both are part of the update's filter too.
  */
 export const STOCK_CORRECTED_NEEDS_SHORT =
     "Stock corrected is only for sales that sold more than the branch had. Use accepted instead.";
@@ -422,22 +483,36 @@ export const STOCK_CORRECTED_NEEDS_SHORT =
  */
 const HAS_SHORT_STOCK = { $or: [{ reviewReasons: "short_stock" }, { reviewReasons: { $exists: false } }] };
 
-export async function reviewSale({ organizationId, saleId, allowedBranchId, userId, resolution, note }) {
+export async function reviewSale({ organizationId, saleId, allowedBranchId, userId, role, resolution, note }) {
+    const isOwner = role === "admin";
     const filter = { _id: saleId, organizationId, needsReview: true };
     if (allowedBranchId) filter.branchId = allowedBranchId;
 
     const updated = await Sale.findOneAndUpdate(
-        { ...filter, reviewStatus: "pending", ...(resolution === "stock_corrected" ? HAS_SHORT_STOCK : {}) },
+        {
+            ...filter,
+            reviewStatus: "pending",
+            ...(isOwner ? {} : { createdBy: { $ne: userId }, reviewReasons: { $nin: OWNER_ONLY_REASONS } }),
+            ...(resolution === "stock_corrected" ? HAS_SHORT_STOCK : {}),
+        },
         { $set: { reviewStatus: resolution, reviewedBy: userId, reviewedAt: new Date(), reviewNote: note || null } },
         { returnDocument: "after" }
     );
     if (updated) return updated;
 
-    const existing = await Sale.findOne(filter).select("reviewStatus reviewReasons").lean();
+    const existing = await Sale.findOne(filter).select("reviewStatus reviewReasons createdBy").lean();
     if (!existing) throw new AppError(404, "Sale not found or does not need review");
     if (existing.reviewStatus !== "pending") {
         throw new AppError(409, `This sale was already reviewed (${existing.reviewStatus})`);
     }
-    // Still pending, so the short_stock condition is what failed.
+    if (!isOwner) {
+        if (existing.reviewReasons?.some((r) => OWNER_ONLY_REASONS.includes(r))) {
+            throw new AppError(403, "Only the owner can decide this sale.", { code: "REVIEW_OWNER_ONLY" });
+        }
+        if (String(existing.createdBy) === String(userId)) {
+            throw new AppError(403, "You made this sale, so someone else must check it.", { code: "REVIEW_OWN_SALE" });
+        }
+    }
+    // Still pending and allowed, so the short_stock condition is what failed.
     throw new AppError(400, STOCK_CORRECTED_NEEDS_SHORT, { code: "BUSINESS_RULE", field: "resolution" });
 }

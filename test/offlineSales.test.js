@@ -89,9 +89,9 @@ describe("offline sales: soldAt", () => {
         assert.equal(nearFuture.status, 201, "a clock a little ahead is fine");
 
         const old = await ctx.api.post("/sales",
-            offlineCash(ctx.branch, A._id, 1, 150, new Date(Date.now() - 8 * 24 * HOUR).toISOString()), key());
+            offlineCash(ctx.branch, A._id, 1, 150, new Date(Date.now() - 31 * 24 * HOUR).toISOString()), key());
         assert.equal(old.status, 400);
-        assert.match(old.body.message, /7 days/);
+        assert.match(old.body.message, /30 days/);
 
         const notOffline = { ...offlineCash(ctx.branch, A._id, 1, 150, new Date().toISOString()), offline: false };
         assert.equal((await ctx.api.post("/sales", notOffline, key())).status, 400);
