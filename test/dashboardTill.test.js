@@ -87,7 +87,7 @@ describe("dashboard today.till", () => {
         const till = (await dash(ctx.api)).today.till;
         assert.deepEqual(till, {
             salesToday: 0, cashInDrawerNow: 0, otherAccounts: 0, owedFromToday: 0,
-            cashSalesInDrawer: 0, customerPaymentsCash: 0,
+            cashSalesInDrawer: 0, customerPaymentsCash: 0, paymentsUndone: 0,
         });
     });
 

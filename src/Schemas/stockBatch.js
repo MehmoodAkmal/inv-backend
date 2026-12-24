@@ -73,6 +73,25 @@ const stockBatchSchema = new mongoose.Schema({
         // Fingerprint of the request body saved with the key: the same key with
         // another body is refused (IDEMPOTENCY_KEY_REUSED).
     },
+    // How much a wrong stock in took back, all undos together: received =
+    // remaining + reversed + what went out. Absent = nothing.
+    reversedQuantity: { type: Number, min: 0 },
+    // What was taken back from a wrong stock in (services/stockReversalService.js),
+    // oldest first. _id = its purchase_reversal movement. Absent when nothing was.
+    // The Idempotency-Key is kept here: it is looked up inside its own lot.
+    reversals: {
+        type: [new mongoose.Schema({
+            _id:       { type: mongoose.Schema.Types.ObjectId, required: true },
+            quantity:  { type: Number, required: true, min: 0.001 },
+            value:     { type: Number, required: true, min: 0 },
+            reason:    { type: String, required: true, trim: true },
+            createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+            createdAt: { type: Date, required: true },
+            clientRequestId:   { type: String, trim: true },
+            clientRequestHash: { type: String },
+        })],
+        default: undefined,
+    },
 }, { timestamps: true });
 
 // Compound index for ultra-fast FIFO retrieval (oldest active batches first)

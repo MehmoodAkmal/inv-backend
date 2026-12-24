@@ -40,6 +40,7 @@ const ROWS = {
     return:            { sign: -1, total: "returns" },
     writeoff:          { sign: -1, total: "writeoffs" },
     writeoff_reversal: { sign: 1,  total: "writeoffReversals" },
+    payment_reversal:  { sign: 1,  total: "paymentReversals" },
 };
 
 /** Sums per { before the period, type }, in whole paisa. */

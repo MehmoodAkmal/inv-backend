@@ -6,6 +6,7 @@ import mongoose from "mongoose";
  *   opening  — balance owed when the supplier was added       (balance up)
  *   purchase — stock received from the supplier (qty × cost)  (balance up)
  *   payment  — money paid to the supplier                     (balance down)
+ *   purchase_reversal — a wrong stock in was undone, no cash  (balance down)
  * amount is always positive; the direction comes from `type`.
  * balanceAfter is the supplier's currentBalance right after this entry.
  */
@@ -13,7 +14,7 @@ const supplierLedgerSchema = new mongoose.Schema({
     organizationId: { type: mongoose.Schema.Types.ObjectId, ref: "Organization", required: true },
     supplierId:     { type: mongoose.Schema.Types.ObjectId, ref: "Supplier", required: true },
     branchId:       { type: mongoose.Schema.Types.ObjectId, ref: "Branch", default: null }, // null for "opening"
-    type:           { type: String, required: true, enum: ["purchase", "payment", "opening"] },
+    type:           { type: String, required: true, enum: ["purchase", "payment", "opening", "purchase_reversal"] },
     amount:         { type: Number, required: true, min: 0 },
     balanceAfter:   { type: Number, required: true },
     refType:        { type: String, trim: true, default: null }, // e.g. "StockBatch"

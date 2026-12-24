@@ -11,6 +11,7 @@ import MoneyMovement from "../Schemas/moneyMovement.js";
 import DayCloseChange from "../Schemas/dayCloseChange.js";
 import { AppError, round2, runInTransaction } from "../utils/transaction.js";
 import { drawerIdsOf, inDrawer, drawerAccountIds, resolveHandoverAccount } from "./moneyAccountService.js";
+import { lockBranchCash } from "./dayLockService.js";
 import { postApprovedCloses } from "./ledger/dayCloseHooks.js";
 import {
     addDays, addMonthsToFirst, businessTimeZone, localMidnight, parseDateString, todayLocal,
@@ -45,6 +46,9 @@ import {
  * Owner money moves (Phase 5b): active MoneyMovement documents of day D whose
  * from/to account is this branch's drawer: + movesIn (capital, transfer in),
  * − movesOut (drawings, transfer out, bank deposit). Reversed moves ignored.
+ * Payments undone: − paymentsUndone, the "payment_reversal" entries made on D.
+ * customerPaymentsCash keeps the payment on the day it was made, so a day that
+ * is already closed never changes.
  * expensesIncluded: true. expectedCash may be negative (more paid out than came in).
  * expensesPaidCash (old field) mirrors expensesPaid for old clients.
  *
@@ -54,7 +58,7 @@ import {
  * SaleReturn refundAccountId, salary payments[].moneyAccountId) is set and
  * is not the branch's drawer is left out, and its amount is shown in
  * breakdown.notInDrawer { sales, customerPayments, refunds, expenses,
- * supplierPayments, salary } instead. Records without the field (all old
+ * supplierPayments, salary, paymentsUndone } instead. Records without the field (all old
  * ones) are drawer money. The detail counts are drawer-only too (each
  * count matches its breakdown amount); detail.notInDrawerCount counts the
  * records whose money went to another account.
@@ -71,7 +75,7 @@ import {
 /** |difference| strictly above this (rupees) needs a written reason. */
 export const DIFF_REASON_THRESHOLD = 500;
 
-const AT_SALE_NOTE = "Partial payment at time of sale";
+export const AT_SALE_NOTE = "Partial payment at time of sale";
 
 /** Payment entries that were NOT written by a sale (= customer payments). */
 const NOT_AT_SALE = {
@@ -133,10 +137,11 @@ export async function expectedCash({ organizationId, branchId, date }) {
     const { start, end } = dayRange(date);
     const base = { organizationId, branchId, createdAt: { $gte: start, $lt: end } };
 
-    const [sales, returns, payments, expenses, supplierPaid, salary, prev, drawerIds, moves] = await Promise.all([
+    const [sales, returns, customerRows, expenses, supplierPaid, salary, prev, drawerIds, moves] = await Promise.all([
         Sale.find(base).select("paymentType amountPaid moneyAccountId").lean(),
         SaleReturn.find(base).select("cashRefund refundAccountId").lean(),
-        LedgerEntry.find({ ...base, type: "payment", ...NOT_AT_SALE }).select("amount moneyAccountId").lean(),
+        LedgerEntry.find({ ...base, $or: [{ type: "payment", ...NOT_AT_SALE }, { type: "payment_reversal" }] })
+            .select("type amount moneyAccountId").lean(),
         Expense.find({ organizationId, branchId, date: { $gte: start, $lt: end } }).select("amount moneyAccountId").lean(),
         SupplierLedger.find({ ...base, type: "payment" }).select("amount moneyAccountId").lean(),
         salaryPaidOut(organizationId, branchId, start, end),
@@ -189,7 +194,8 @@ export async function expectedCash({ organizationId, branchId, date }) {
     }
     const salesOut = sumBy(sales, (s) => s.amountPaid, (s) => s.moneyAccountId);
     const refundsOut = sumBy(returns, (r) => r.cashRefund, (r) => r.refundAccountId, (r) => (r.cashRefund > 0 ? 1 : 0));
-    const paymentsOut = sumBy(payments, (p) => p.amount, (p) => p.moneyAccountId);
+    const paymentsOut = sumBy(customerRows.filter((p) => p.type === "payment"), (p) => p.amount, (p) => p.moneyAccountId);
+    const undoneOut = sumBy(customerRows.filter((p) => p.type === "payment_reversal"), (p) => p.amount, (p) => p.moneyAccountId);
     const expensesOut = sumBy(expenses, (e) => e.amount, (e) => e.moneyAccountId);
     const supplierOut = sumBy(supplierPaid, (p) => p.amount, (p) => p.moneyAccountId);
     const salaryOut = sumBy(salary.byAccount, (r) => r.total, (r) => r.moneyAccountId, (r) => r.count);
@@ -223,7 +229,7 @@ export async function expectedCash({ organizationId, branchId, date }) {
         to: end,
         expectedCash: round2(
             cashSales - cashRefunds + customerPaymentsCash - expensesPaid - supplierPayments - salaryPayments
-            + movesIn - movesOut
+            + movesIn - movesOut - undoneOut.drawer
         ),
         breakdown: {
             cashSales,
@@ -236,6 +242,8 @@ export async function expectedCash({ organizationId, branchId, date }) {
             // Owner money moves into / out of this drawer (Phase 5b).
             movesIn,
             movesOut,
+            // Customer payments undone on this day, whenever they were made.
+            paymentsUndone: undoneOut.drawer,
             // Money that went to other accounts (bank, JazzCash, ...): shown,
             // never part of expectedCash.
             notInDrawer: {
@@ -245,6 +253,7 @@ export async function expectedCash({ organizationId, branchId, date }) {
                 expenses: expensesOut.other,
                 supplierPayments: supplierOut.other,
                 salary: salaryOut.other,
+                paymentsUndone: undoneOut.other,
             },
         },
         expensesIncluded: true,
@@ -262,9 +271,10 @@ export async function expectedCash({ organizationId, branchId, date }) {
             supplierPaymentCount: supplierOut.drawerCount,
             salaryPaymentCount: salaryOut.drawerCount,
             moveCount,
+            paymentsUndoneCount: undoneOut.drawerCount,
             // Records (any kind above) whose money went to another account.
             notInDrawerCount: salesOut.otherCount + paymentsOut.otherCount + refundsOut.otherCount
-                + expensesOut.otherCount + supplierOut.otherCount + salaryOut.otherCount,
+                + expensesOut.otherCount + supplierOut.otherCount + salaryOut.otherCount + undoneOut.otherCount,
         },
     };
 }
@@ -277,6 +287,8 @@ export async function expectedCash({ organizationId, branchId, date }) {
  *   otherAccounts     Σ breakdown.notInDrawer.sales (JazzCash, bank, ...)
  *   owedFromToday     today's credit sales total minus the part paid at sale
  *   cashSalesInDrawer / customerPaymentsCash  the two drawer inflows
+ *   paymentsUndone    customer payments undone today (out of the drawer, already
+ *                     taken off cashInDrawerNow)
  * `branchIds` null/empty = every active branch of the organization (the caller
  * has already applied manager/cashier branch scope). Branches are read in
  * groups of 10 to keep the load on the database small.
@@ -309,6 +321,7 @@ export async function todayTill({ organizationId, branchIds = null, date = null 
         owedFromToday: round2((credit[0]?.total ?? 0) - (credit[0]?.paid ?? 0)),
         cashSalesInDrawer: sum((r) => r.breakdown.cashSales),
         customerPaymentsCash: sum((r) => r.breakdown.customerPaymentsCash),
+        paymentsUndone: sum((r) => r.breakdown.paymentsUndone),
     };
 }
 
@@ -408,8 +421,30 @@ function attemptSnapshot(doc) {
  * The write (create or re-close) and the ledger posting (postApprovedCloses)
  * are ONE transaction. This runs for every organization, started or not:
  * before the ledger starts the sweep is a single Organization read.
+ *
+ * A payment undone while the figures were being worked out: worked out again.
  */
-export async function closeDay({
+export async function closeDay(input) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const closed = await closeDayOnce(input);
+        if (closed) return closed;
+    }
+    throw new AppError(409, "The cash of this day is changing. Please try again.");
+}
+
+/** Payments undone at the branch on `date`, drawer or not. Append-only, so an equal sum means nothing was added. */
+async function undoneTotal({ organizationId, branchId, date, session }) {
+    const { start, end } = dayRange(date);
+    const rows = await LedgerEntry.find({
+        organizationId, branchId, createdAt: { $gte: start, $lt: end }, type: "payment_reversal",
+    }).select("amount").session(session).lean();
+    return round2(rows.reduce((t, r) => t + r.amount, 0));
+}
+
+const CASH_CHANGED = Symbol("cash changed");
+
+/** One attempt; null when a payment was undone after the figures were read. */
+async function closeDayOnce({
     organizationId, branchId, date, countedCash, note, userId,
     openingCash, leftInDrawer, denominations, role, handedToAccountId,
 }) {
@@ -475,6 +510,10 @@ export async function closeDay({
 
     try {
         const saved = await runInTransaction(async (session) => {
+            await lockBranchCash({ organizationId, branchId, session });
+            const undone = round2(exp.breakdown.paymentsUndone + exp.breakdown.notInDrawer.paymentsUndone);
+            if (await undoneTotal({ organizationId, branchId, date, session }) !== undone) throw CASH_CHANGED;
+
             // Read again inside the transaction: this is the version we compare and set.
             const existing = await DayClose.findOne({ organizationId, branchId, date }).session(session).lean();
             if (existing && existing.status !== "rejected") throw closedConflict(existing, date);
@@ -519,6 +558,7 @@ export async function closeDay({
         });
         return { ...shape(saved), branchName: branch.name };
     } catch (err) {
+        if (err === CASH_CHANGED) return null;
         // The unique {organizationId, branchId, date} index: another request closed the same day.
         if (err?.code === 11000 && err.keyPattern && "date" in err.keyPattern) {
             const now2 = await DayClose.findOne({ organizationId, branchId, date }).select("status").lean();

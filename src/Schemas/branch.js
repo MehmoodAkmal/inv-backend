@@ -24,6 +24,8 @@ const branchSchema = new mongoose.Schema({
         type: Boolean,
         default: true, // soft-delete flag instead of hard delete
     },
+    // Counted up by dayLockService.lockBranchCash. Never shown; no default.
+    cashLock: { type: Number, select: false },
 }, { timestamps: true });
 
 // Compound index — most queries filter by tenant + active status together

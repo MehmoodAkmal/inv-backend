@@ -4,6 +4,7 @@ import {
     getCustomerLedger,
     getCustomersWithBalance,
 } from "../controller/paymentController.js";
+import { reversePayment } from "../controller/reversalController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
@@ -27,7 +28,7 @@ paymentRouter.post(
 // Must be registered BEFORE /payments/:id to prevent Express matching
 // "customer" as a dynamic :id segment
 // With startDate / endDate: data.period { startDate, endDate, openingBalance, closingBalance,
-//   totals { sales, payments, returns, writeoffs, writeoffReversals } }
+//   totals { sales, payments, returns, writeoffs, writeoffReversals, paymentReversals } }
 paymentRouter.get(
     "/payments/customer/:customerId",
     authentication,
@@ -46,5 +47,12 @@ paymentRouter.get(
     branchScope,
     getCustomersWithBalance
 );
+
+// POST /api/v1/payments/:entryId/reverse { reason } — owner. Undo a wrong payment.
+// Idempotency-Key optional (replay → 200 with replayed: true).
+//   200 data { reversal, payment, currentBalance }
+//   400 VALIDATION_ERROR | NOT_A_PAYMENT | PAID_AT_SALE | BRANCH_CLOSED (cash of a closed branch)
+//   404, 409 ALREADY_REVERSED | IDEMPOTENCY_KEY_REUSED
+paymentRouter.post("/payments/:entryId/reverse", authentication, authorization("admin"), branchScope, reversePayment);
 
 export default paymentRouter;

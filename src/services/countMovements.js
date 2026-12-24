@@ -25,6 +25,10 @@ export const movementsSince = ({ organizationId, branchId, itemIds, since }) => 
  *  - count_correction adjustments are left out: they correct the books, no
  *    goods moved. With them, two overlapping counts, or a stock put-back
  *    during an open count, would be applied twice.
+ *  - a purchase_reversal corrects the entry of a stock in, no goods moved: it
+ *    is taken off that stock in, at the time of the stock in. When the stock in
+ *    is not in this window it was before every line was counted, so the stock
+ *    now is already right and the undo is left out. No extra query is needed.
  */
 async function goodsMoved({ session, ...where }) {
     const rows = await StockMovement.find(movementsSince(where))
@@ -45,16 +49,24 @@ async function goodsMoved({ session, ...where }) {
     const offlineById = new Map(offlineSales.map((s) => [String(s._id), s]));
     const correctionIds = new Set(corrections.map((a) => String(a._id)));
 
+    const undone = new Map(); // lot id -> quantity taken back
+    for (const m of rows) {
+        if (m.type === "purchase_reversal") undone.set(String(m.refId), (undone.get(String(m.refId)) ?? 0) + m.previousQuantity - m.newQuantity);
+    }
+
     const byItem = new Map();
     for (const m of rows) {
         const ref = String(m.refId);
+        if (m.type === "purchase_reversal") continue;
         if (m.type === "adjustment" && correctionIds.has(ref)) continue;
+        const change = roundQty(m.newQuantity - m.previousQuantity - (m.type === "purchase" ? undone.get(ref) ?? 0 : 0));
+        if (m.type === "purchase" && change === 0) continue; // undone completely
         const sale = m.type === "sale" ? offlineById.get(ref) : null;
         const key = String(m.itemId);
         if (!byItem.has(key)) byItem.set(key, []);
         byItem.get(key).push({
             at: (sale?.soldAtOriginal ?? m.createdAt).getTime(),
-            change: m.newQuantity - m.previousQuantity,
+            change,
             offline: Boolean(sale),
         });
     }

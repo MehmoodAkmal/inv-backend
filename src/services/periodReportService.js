@@ -181,6 +181,7 @@ export const SLOW_MOVER_DAYS = 60;
 
 const emptyMovements = () => ({
     purchased: { units: 0, value: 0 },
+    purchaseUndone: { units: 0, value: 0 }, // wrong stock in (or opening stock) taken back, on the day it was undone
     openingStock: { units: 0, value: 0 },
     sold: { units: 0 },
     transferredIn: { units: 0 },
@@ -219,7 +220,7 @@ async function stockMovements(orgId, branchId, range) {
             { $group: {
                 _id: { b: "$branchId", k: "$kind" },
                 units: { $sum: "$quantity" },
-                value: { $sum: { $multiply: ["$quantity", { $ifNull: ["$costPrice", 0] }] } },
+                value: { $sum: { $ifNull: ["$value", { $multiply: ["$quantity", { $ifNull: ["$costPrice", 0] }] }] } },
             }},
         ]),
         StockAdjustment.aggregate([
@@ -244,13 +245,14 @@ async function stockMovements(orgId, branchId, range) {
     const KIND = {
         purchase: "purchased", opening: "openingStock", sale: "sold", transfer_in: "transferredIn", transfer_out: "transferredOut",
         transfer_cancelled: "transferCancelledBack", sale_return: "returnedByCustomers",
+        purchase_reversal: "purchaseUndone",
     };
     for (const m of moves) {
         const field = KIND[m._id.k];
         if (!field) continue;
         for (const target of [get(m._id.b), total]) {
             target[field].units = roundQty(target[field].units + m.units);
-            if (field === "purchased" || field === "openingStock") target[field].value = r2(target[field].value + m.value);
+            if ("value" in target[field]) target[field].value = r2(target[field].value + m.value);
         }
     }
     for (const a of adjustments) {
