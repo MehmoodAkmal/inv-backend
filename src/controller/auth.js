@@ -1,30 +1,46 @@
-import bcrypt from "bcrypt"
-import User from "../Schemas/auth.js";
+import User, { fakePasswordCheck } from "../Schemas/auth.js";
 import { loginSchema, signupSchema } from "../validation/auth.js"
-import accessToken from "../utils/accesstoken.js";
+import { createSessionToken } from "../utils/accesstoken.js";
 import Organization from "../Schemas/organization.js";
 import mongoose from "mongoose";
 import { validateInput } from "../utils/validation.js";
-import { failValidation } from "../utils/controllerHelpers.js";
+import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { sendError } from "../utils/transaction.js";
+import { beginLoginTry } from "../services/loginLimitService.js";
 import { endOfKarachiDay, TRIAL_DAYS } from "../utils/subscription.js";
 import { addDays, localMidnight, todayLocal } from "../utils/period.js";
 import { expiredBody, subscriptionSummary, suspendedBody } from "../utils/subscriptionAccess.js";
 import { disabledFeatures } from "../utils/features.js";
 
+const waitText = (seconds) => {
+    const [n, unit] = seconds < 60 ? [seconds, "second"] : [Math.ceil(seconds / 60), "minute"];
+    return `${n} ${unit}${n === 1 ? "" : "s"}`;
+};
+
+// 429, never 401: the app treats a 401 as "your session has ended"
+const tooManyTries = (res, retryAfterSeconds) => {
+    res.set("Retry-After", String(retryAfterSeconds));
+    return fail(res, 429, `Too many wrong tries. Please wait ${waitText(retryAfterSeconds)} and try again.`,
+        { code: "TOO_MANY_ATTEMPTS", retryAfterSeconds });
+};
+
 export const login = async (req, res) => {
+    let uncheckedTry = null;
     try {
-        const { error, value } = validateInput(loginSchema, req.body)
+        const { error, value } = validateInput(loginSchema, req.body ?? {})
 
         if (error) return failValidation(res, error);
         const { email, password } = value;
+
+        // Counted before the password is checked (see loginLimitService)
+        const loginTry = await beginLoginTry({ email, ip: req.ip });
+        if (!loginTry.allowed) return tooManyTries(res, loginTry.retryAfterSeconds);
+        uncheckedTry = loginTry;
+
         const user = await User.findOne({ email: email }).select("+password");
-        if (!user) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid Email or Password"
-            })
-        }
-        const isMatch = await user.comparePassword(password);
+        // An unknown email takes as long as a wrong password
+        const isMatch = user ? await user.comparePassword(password) : await fakePasswordCheck(password);
+        uncheckedTry = null;
         if (!isMatch) {
             return res.status(400).json({
                 success: false,
@@ -32,7 +48,10 @@ export const login = async (req, res) => {
             })
         }
 
+        // The password was right, so this was no guess, even if the account
+        // cannot be used. Only a real sign-in makes the address a known one.
         if (!user.isActive) {
+            await loginTry.correctPassword();
             return res.status(403).json({
                 success: false,
                 message: "Your account has been deactivated. Please contact your administrator."
@@ -47,31 +66,17 @@ export const login = async (req, res) => {
             ? await Organization.findById(user.organizationId).select("-renewals").lean()
             : null;
         if (org && org.isActive === false) {
+            await loginTry.correctPassword();
             return res.status(403).json(suspendedBody());
         }
         const subscription = user.role === "superAdmin" ? null : subscriptionSummary(org);
         if (subscription?.blocked && user.role !== "admin") {
+            await loginTry.correctPassword();
             return res.status(403).json(expiredBody(subscription));
         }
 
-        const token = accessToken(
-            {
-                id: user._id,
-                role: user.role,
-                organizationId: user.organizationId,
-                branchId: user.branchId,
-                // Lets a password reset end this session (see authentication)
-                tv: user.tokenVersion ?? 0,
-            },
-            process.env.ACCESS_SECRET,
-            { expiresIn: '10h' }
-        );
-        if (!token) {
-            return res.status(400).json({
-                success: false,
-                message: "jwt failed"
-            });
-        }
+        const token = createSessionToken(user);
+        await loginTry.correctPassword({ remember: true });
         const currency = org?.currency || { code: "PKR", symbol: "Rs." };
 
         return res.status(200).json({
@@ -94,8 +99,9 @@ export const login = async (req, res) => {
             token: token
         })
     } catch (error) {
-        console.log("🚀 ~ login ~ error:", error)
-        return res.status(400).json({ message: error.message })
+        // Our fault, not a wrong password: don't count it
+        await uncheckedTry?.cancel();
+        return sendError(res, error, "login");
     }
 }
 
@@ -148,17 +154,7 @@ export const signUp = async (req, res) => {
             }
         );
 
-        const token = accessToken(
-            {
-                id: newUser._id,
-                role: newUser.role,
-                organizationId: newUser.organizationId,
-                branchId: newUser.branchId,
-                tv: newUser.tokenVersion ?? 0,
-            },
-            process.env.ACCESS_SECRET,
-            { expiresIn: '10h' }
-        );
+        const token = createSessionToken(newUser);
 
         return res.status(201).json({
             success: true,

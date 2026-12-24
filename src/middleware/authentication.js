@@ -60,17 +60,42 @@ const isPreExpiryOfflineSale = (req, accessEndsAt) => {
     return soldAt.getTime() < new Date(accessEndsAt).getTime();
 };
 
-// The user's current tokenVersion, or null when the user no longer exists or
-// has been deactivated (a removed staff member must lose access at once)
-const loadTokenVersion = async (userId) => {
+// Reads the user and remembers { version, active, checkedFor }. `version` is -1
+// when the user no longer exists.
+const readSession = async (key, checkedFor) => {
+    const user = await User.findById(key).select("tokenVersion isActive").lean();
+    const session = {
+        version: user ? user.tokenVersion ?? 0 : -1,
+        active: Boolean(user) && user.isActive !== false,
+        checkedFor,
+    };
+    userTokenCache.set(key, session);
+    return session;
+};
+
+const rereads = new Map(); // "user:version" → the read in progress
+
+/**
+ * Is this token's version the user's current one? False when the user no longer
+ * exists or was deactivated (a removed staff member must lose access at once).
+ *
+ * A version HIGHER than the remembered one means another instance raised it
+ * (a password, branch or on/off change) and the person has a new token, so the
+ * user is read once more. `checkedFor` remembers that, so repeating the token
+ * costs no further read until the cache entry expires. Only signed tokens get
+ * this far.
+ */
+const isCurrentSession = async (userId, tokenVersion) => {
     const key = String(userId);
-    let version = userTokenCache.get(key);
-    if (version === undefined) {
-        const user = await User.findById(userId).select("tokenVersion isActive").lean();
-        version = user && user.isActive !== false ? user.tokenVersion ?? 0 : null;
-        userTokenCache.set(key, version);
+    let session = userTokenCache.get(key) ?? await readSession(key, tokenVersion);
+    if (tokenVersion > session.version && tokenVersion > session.checkedFor) {
+        const readKey = `${key}:${tokenVersion}`;
+        if (!rereads.has(readKey)) {
+            rereads.set(readKey, readSession(key, tokenVersion).finally(() => rereads.delete(readKey)));
+        }
+        session = await rereads.get(readKey);
     }
-    return version;
+    return session.active && session.version === tokenVersion;
 };
 
 const SESSION_ENDED = "Your session has ended. Please sign in again.";
@@ -102,26 +127,28 @@ export const authentication = async (req, res, next) => {
         };
 
         // ── Session and organization checks ────────────────────────────────
-        // Skipped for superAdmin, who is not scoped to a tenant (no
-        // subscription either). Order: session, suspension, subscription. Both results
+        // The session check is for every role. superAdmin is not scoped to a
+        // tenant, so the organization checks (suspension, subscription, features)
+        // are skipped. Order: session, suspension, subscription. Both results
         // are cached per instance for a short time (see utils/ttlCache.js) so
         // most requests skip these database round trips; when both are cold
         // they are fetched in parallel.
-        if (req.user.role !== "superAdmin") {
-            if (!mongoose.isValidObjectId(decode.id)) {
-                return res.status(401).json({ success: false, message: SESSION_ENDED });
-            }
-            const [currentVersion, org] = await Promise.all([
-                loadTokenVersion(decode.id),
-                req.user.organizationId ? loadOrgAccess(req.user.organizationId) : null,
-            ]);
+        const isSuperAdmin = req.user.role === "superAdmin";
+        if (!mongoose.isValidObjectId(decode.id)) {
+            return res.status(401).json({ success: false, message: SESSION_ENDED });
+        }
+        const [sessionIsCurrent, org] = await Promise.all([
+            isCurrentSession(decode.id, decode.tv ?? 0),
+            !isSuperAdmin && req.user.organizationId ? loadOrgAccess(req.user.organizationId) : null,
+        ]);
 
-            // A password reset bumps tokenVersion, which ends every older
-            // session. Tokens issued before this check existed carry no tv.
-            if (currentVersion === null || (decode.tv ?? 0) !== currentVersion) {
-                return res.status(401).json({ success: false, message: SESSION_ENDED });
-            }
+        // A password, branch or on/off change raises tokenVersion, which ends
+        // every older session. Tokens issued before this check existed carry no tv.
+        if (!sessionIsCurrent) {
+            return res.status(401).json({ success: false, message: SESSION_ENDED });
+        }
 
+        if (!isSuperAdmin) {
             if (org && org.isActive === false) {
                 return res.status(403).json(suspendedBody());
             }

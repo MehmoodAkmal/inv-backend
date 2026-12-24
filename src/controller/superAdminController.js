@@ -9,6 +9,7 @@ import { runInTransaction, AppError, sendError } from "../utils/transaction.js";
 import { validateInput } from "../utils/validation.js";
 import { failValidation } from "../utils/controllerHelpers.js";
 import { generateTemporaryPassword } from "../utils/password.js";
+import { giveTemporaryPassword } from "../services/passwordResetService.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
 import {
     addDays,
@@ -859,7 +860,7 @@ export const createClient = async (req, res) => {
 // ── 10. resetOwnerPassword ─────────────────────────────────────────────────
 // POST /admin/organizations/:id/reset-owner-password — superAdmin only
 // Gives the owner a new temporary password and ends every session they have
-// open (tokenVersion is part of each token; see middleware/authentication.js).
+// open (see services/passwordResetService.js).
 export const resetOwnerPassword = async (req, res) => {
     try {
         const { id } = req.params;
@@ -875,11 +876,7 @@ export const resetOwnerPassword = async (req, res) => {
             .sort({ createdAt: 1, _id: 1 });
         if (!owner) throw new AppError(404, "This organization has no owner account");
 
-        const temporaryPassword = generateTemporaryPassword();
-        owner.password = temporaryPassword; // plain — pre-save hook hashes it
-        owner.mustChangePassword = true;
-        owner.tokenVersion = (owner.tokenVersion ?? 0) + 1;
-        await owner.save();
+        const temporaryPassword = await giveTemporaryPassword(owner);
 
         res.set("Cache-Control", "no-store");
         return res.status(200).json({

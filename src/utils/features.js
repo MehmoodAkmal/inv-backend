@@ -77,6 +77,7 @@ export const CORE_ROUTES = Object.freeze(new Set([
     "GET /branches/:id", "PUT /branches/:id", "DELETE /branches/:id",
     "GET /branches/:id/close-check", "POST /branches/:id/reopen",
     "POST /staff", "GET /staff", "PUT /staff/:id", "DELETE /staff/:id",
+    "POST /staff/:id/reset-password",
     "GET /permissions/me", "GET /permissions/roles/:role", "PUT /permissions/roles/:role",
     "GET /permissions/users/:userId", "PUT /permissions/users/:userId", "DELETE /permissions/users/:userId",
     "POST /categories", "POST /categories/bulk", "GET /categories",

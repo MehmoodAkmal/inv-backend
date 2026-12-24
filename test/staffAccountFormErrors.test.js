@@ -43,7 +43,7 @@ describe("staff", () => {
         assert.equal(res.body.errors.firstName, res.body.message);
         assert.equal(res.body.errors.lastName, '"lastName" is required');
         assert.equal(res.body.errors.email, '"email" must be a valid email');
-        assert.equal(res.body.errors.password, '"password" length must be at least 6 characters long');
+        assert.equal(res.body.errors.password, '"password" length must be at least 8 characters long');
         assert.match(res.body.errors.role, /^"role" must be one of/);
         assert.equal(res.body.errors.branchId, '"branchId" is required');
     });
@@ -141,7 +141,7 @@ describe("account", () => {
         assert.equal(res.body.code, "VALIDATION_ERROR");
         assert.deepEqual(res.body.errors, {
             currentPassword: "Current password is required",
-            newPassword: "New password must be at least 6 characters long",
+            newPassword: "New password must be at least 8 characters long",
             confirmPassword: "Confirm password does not match new password",
         });
     });

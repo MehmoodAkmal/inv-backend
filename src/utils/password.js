@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
 
+/** For every password that is SET. Signing in still accepts old ones of 6. */
+export const MIN_PASSWORD_LENGTH = 8;
+
 // Letters and digits without the ones that are easy to misread when the
 // password is typed from a WhatsApp message (0/O, 1/l/I).
 const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";

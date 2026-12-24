@@ -1,5 +1,6 @@
 import joi from "joi";
 import { phoneOnUpdate } from "../utils/phone.js";
+import { MIN_PASSWORD_LENGTH } from "../utils/password.js";
 
 export const updateProfileSchema = joi.object({
   firstName: joi.string().min(2).max(50).trim().required(),
@@ -14,8 +15,8 @@ export const changePasswordSchema = joi.object({
     "string.empty": "Current password is required",
     "any.required": "Current password is required",
   }),
-  newPassword: joi.string().min(6).max(128).required().messages({
-    "string.min": "New password must be at least 6 characters long",
+  newPassword: joi.string().min(MIN_PASSWORD_LENGTH).max(128).required().messages({
+    "string.min": `New password must be at least ${MIN_PASSWORD_LENGTH} characters long`,
     "string.empty": "New password is required",
     "any.required": "New password is required",
   }),
