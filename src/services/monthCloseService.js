@@ -9,6 +9,7 @@ import {
     liveTotalsByBranch, liveSeriesByBranch, mergeSeries, seriesList, sumTotals, emptyTotals,
     summaryFrom, profitLossFrom, moneyOwedByBranch, isZeroTotals, prevMonthKey, nextMonthKey, r2,
 } from "./reportCore.js";
+import { allBranchIds } from "./branchService.js";
 
 /**
  * Month close: freeze a month's figures so they never change afterwards.
@@ -31,8 +32,9 @@ const keyOf = (year, month) => `${year}-${String(month).padStart(2, "0")}`;
 const labelOf = (key) => `${MONTHS_LONG[+key.slice(5, 7) - 1]} ${key.slice(0, 4)}`;
 const monthPeriod = (key) => resolvePeriod({ period: "month", date: `${key}-01` });
 
+/** Month of the first sale in any branch, closed ones too. Naming the branches lets the index give it without a sort. */
 async function firstSaleMonth(orgId, session = null) {
-    const first = await Sale.findOne({ organizationId: orgId }).sort({ createdAt: 1 }).select("createdAt")
+    const first = await Sale.findOne({ organizationId: orgId, branchId: { $in: await allBranchIds(orgId, session) } }).sort({ createdAt: 1 }).select("createdAt")
         .session(session).lean();
     return first ? localDateString(first.createdAt, businessTimeZone()).slice(0, 7) : null;
 }
@@ -41,13 +43,16 @@ async function isClosed(orgId, key, session = null) {
     return !!(await MonthClose.exists({ organizationId: orgId, monthKey: key, branchId: null }).session(session));
 }
 
-/** Why month `key` cannot be closed now, or null when it can. */
-async function blockReason(orgId, key, now, session = null) {
+/**
+ * Why month `key` cannot be closed now, or null when it can.
+ * `firstSale`: the first sale month when the caller already knows it (null = no sales).
+ */
+async function blockReason(orgId, key, now, { session = null, firstSale } = {}) {
     if (monthPeriod(key).end > now) return `${labelOf(key)} has not ended yet`;
     if (await isClosed(orgId, key, session)) return `${labelOf(key)} is already closed`;
     const prev = prevMonthKey(key);
     if (await isClosed(orgId, prev, session)) return null;
-    const first = await firstSaleMonth(orgId, session);
+    const first = firstSale === undefined ? await firstSaleMonth(orgId, session) : firstSale;
     if (!first) return "There are no sales yet, so there is no month to close";
     if (key === first) return null;
     if (key < first) return `${labelOf(key)} is before the first sale (${labelOf(first)}); start by closing ${labelOf(first)}`;
@@ -106,7 +111,7 @@ export async function closeMonth({ orgId, userId, year, month, now = new Date() 
     try {
         await runInTransaction(async (session) => {
             // Re-check inside the transaction (another owner may have closed meanwhile).
-            const again = await blockReason(orgId, key, now, session);
+            const again = await blockReason(orgId, key, now, { session });
             if (again) throw new AppError(again.includes("already closed") ? 409 : 400, again);
             await MonthClose.create(docs, { session, ordered: true });
         });
@@ -150,7 +155,7 @@ export async function monthCloseStatus(orgId, now = new Date()) {
 
     let next = null;
     if (nextKey) {
-        const reason = await blockReason(orgId, nextKey, now);
+        const reason = await blockReason(orgId, nextKey, now, { firstSale });
         const p = monthPeriod(nextKey);
         next = {
             year: +nextKey.slice(0, 4),

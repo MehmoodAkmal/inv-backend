@@ -1,10 +1,9 @@
 import mongoose from "mongoose";
 import StockTransfer from "../Schemas/stockTransfer.js";
-import StockMovement from "../Schemas/stockMovement.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
-import { removeStockFIFO, addStockLots, requireActiveBranch } from "./inventoryCore.js";
+import { removeStockFIFO, addStockLots, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { splitLots } from "./transferLots.js";
 import { assertQtyForUnit, roundQty, QTY_EPS } from "../utils/quantity.js";
 import { assertSameDetails, byKey, fingerprint, idKey, linesKey, saveOnce, textKey } from "../utils/requestKey.js";
@@ -151,7 +150,7 @@ async function sendInSession(input, session) {
         ...(idempotencyKey ? { clientRequestId: idempotencyKey, clientRequestHash: requestHash } : {}),
     }], { session });
 
-    await StockMovement.create(movements, { session, ordered: true });
+    await saveMovements(movements, session);
 
     // Ledger #11: stock leaves the sending branch into "in transit".
     await post(session, organizationId, ({ ledger }) => transferSendDraft({ transfer, ledger, userId }));
@@ -279,7 +278,7 @@ async function receiveInSession(input, session) {
     );
     if (!updated) throw new AppError(409, "Transfer was already received or cancelled");
 
-    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
+    await saveMovements(movements, session);
 
     // Ledger #12: transit cleared, shortfall to stock differences, stock in at the receiving branch.
     await post(session, organizationId, () => transferReceiveDraft({ transfer: updated, userId }));
@@ -348,7 +347,7 @@ async function cancelInSession(input, session) {
             createdBy: userId,
         });
     }
-    await StockMovement.create(movements, { session, ordered: true });
+    await saveMovements(movements, session);
 
     // Ledger #13: the reverse of the send.
     await post(session, organizationId, () => transferCancelDraft({ transfer: updated, userId }));

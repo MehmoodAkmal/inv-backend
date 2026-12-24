@@ -4,7 +4,6 @@ import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import Item from "../Schemas/item.js";
 import Branch from "../Schemas/branch.js";
-import StockMovement from "../Schemas/stockMovement.js";
 import MonthClose from "../Schemas/monthClose.js";
 import DayClose from "../Schemas/dayClose.js";
 import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
@@ -12,7 +11,7 @@ import { localDateString } from "../utils/period.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_MIN } from "../utils/quantity.js";
 import Organization from "../Schemas/organization.js";
 import { assertDiscountRules, assertNotBelowCost } from "./discountRules.js";
-import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch } from "./inventoryCore.js";
+import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
 import { saleDraft } from "./ledger/rules.js";
@@ -434,7 +433,7 @@ async function createSaleInSession(input, session) {
         ...at,
     }], { session });
 
-    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
+    await saveMovements(movements, session);
 
     // ── Customer ledger (credit sales) ─────────────────────────────────────
     if (paymentType === "credit") {

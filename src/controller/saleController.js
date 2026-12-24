@@ -7,6 +7,7 @@ import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
+import { allBranchIds } from "../services/branchService.js";
 import { SOLD_BEFORE_COUNT, stillToPutBack } from "../services/soldBeforeCount.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
@@ -170,6 +171,10 @@ const withoutCostFor = async (req, sale) => {
 };
 
 // ── 2. getSales ────────────────────────────────────────────────────────────
+// GET /sales. With `page` or a filter (dates, type, customer),
+// pagination.total is the exact number. Without them it is "the latest few"
+// (Home, Branch page): nothing is counted, so when there are more sales than
+// shown, total is only limit + 1 and pagination.hasMore is true.
 export const getSales = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
@@ -197,23 +202,36 @@ export const getSales = async (req, res) => {
             if (endDate)   filter.createdAt.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
         }
 
-        const [sales, total] = await Promise.all([
+        // Every branch: name them all, closed ones too, so the index on
+        // branch + date gives the newest first without sorting every sale.
+        // A customer's sales have their own index.
+        if (!filter.branchId && !customerId) filter.branchId = { $in: await allBranchIds(organizationId) };
+
+        const latestOnly = req.query.page === undefined
+            && !startDate && !endDate && !paymentType && !customerId;
+
+        const [found, counted] = await Promise.all([
             Sale.find(filter)
                 .populate("customerId", "name phone")
                 .populate("createdBy",  "firstName lastName")
                 .populate("moneyAccountId", "name moneyKind last4")
                 .sort({ createdAt: -1 })
                 .skip(skip)
-                .limit(limit)
+                .limit(latestOnly ? limit + 1 : limit)
                 .lean(),
-            Sale.countDocuments(filter),
+            latestOnly ? null : Sale.countDocuments(filter),
         ]);
+        const sales = found.slice(0, limit);
+        const total = counted ?? found.length;
 
         return res.status(200).json({
             success: true,
             message: "Sales fetched successfully",
             data:    stripWhen(!(await canSeeCost(req)), stripSaleCost, sales.map(withCreditAtSale)),
-            pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+            pagination: {
+                total, page, limit, totalPages: Math.ceil(total / limit),
+                ...(latestOnly ? { hasMore: found.length > limit } : {}),
+            },
         });
     } catch (err) {
         console.error("getSales error:", err);

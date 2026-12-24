@@ -47,6 +47,9 @@ const corsOptions = {
   // Lets the frontend (another origin) read the timing in DevTools, and how
   // long to wait after a 429
   exposedHeaders: ["Server-Timing", "Retry-After"],
+  // Browsers remember the preflight (OPTIONS) answer for 10 minutes, per
+  // address, instead of about 5 seconds: repeat calls make one trip, not two.
+  maxAge: 600,
 };
 
 app.use(serverTiming);

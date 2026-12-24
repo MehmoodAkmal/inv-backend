@@ -3,11 +3,10 @@ import Sale from "../Schemas/sale.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
-import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, round2 } from "../utils/transaction.js";
 import Item from "../Schemas/item.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_EPS } from "../utils/quantity.js";
-import { addStockLots, requireActiveBranch } from "./inventoryCore.js";
+import { addStockLots, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
@@ -326,7 +325,7 @@ async function createReturnInSession(input, session) {
         ...(closed ? { afterDayClose: true } : {}),
     }], { session });
 
-    if (movements.length) await StockMovement.create(movements, { session, ordered: true });
+    await saveMovements(movements, session);
     if (ledgerEntry) await LedgerEntry.create([ledgerEntry], { session });
     if (closed) {
         await logNowChange(closed, {

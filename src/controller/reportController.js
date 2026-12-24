@@ -11,6 +11,7 @@ import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../services/reportCore.js";
 import { todayTill } from "../services/dayCloseService.js";
+import { countLowStock, listLowStock } from "../services/lowStockService.js";
 import { canSeeCost } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
 import { trimReport } from "../utils/features.js";
@@ -365,50 +366,7 @@ export const getLowStockAlert = async (req, res) => {
             branchFilter = { branchId: new mongoose.Types.ObjectId(req.query.branchId) };
         }
 
-        // Single aggregation: $lookup Item and $lookup Branch, filter in pipeline
-        // — avoids N+1 queries entirely
-        const alerts = await Stock.aggregate([
-            { $match: { organizationId: orgId, ...branchFilter } },
-
-            // Join Item to get reorderLevel
-            { $lookup: {
-                from:         "items",
-                localField:   "itemId",
-                foreignField: "_id",
-                as:           "item",
-            }},
-            { $unwind: "$item" },
-
-            // Only keep stock where quantity <= reorderLevel and item is active
-            { $match: {
-                "item.isActive": true,
-                $expr: { $lte: ["$quantity", "$item.reorderLevel"] },
-            }},
-
-            // Join Branch for name
-            { $lookup: {
-                from:         "branches",
-                localField:   "branchId",
-                foreignField: "_id",
-                as:           "branch",
-            }},
-            { $unwind: { path: "$branch", preserveNullAndEmptyArrays: true } },
-
-            // Project only what the frontend needs
-            { $project: {
-                _id:             0,
-                itemId:          "$item._id",
-                itemName:        "$item.name",
-                sku:             "$item.sku",
-                unit:            "$item.unit",
-                branchId:        1,
-                branchName:      "$branch.name",
-                currentQuantity: "$quantity",
-                reorderLevel:    "$item.reorderLevel",
-            }},
-
-            { $sort: { currentQuantity: 1 } }, // most critical (lowest qty) first
-        ]);
+        const alerts = await listLowStock({ organizationId: orgId, ...branchFilter });
 
         return res.status(200).json({
             success: true,
@@ -477,14 +435,8 @@ export const getDashboardSummary = async (req, res) => {
                 }},
             ]),
 
-            // Low stock count — stock docs where quantity <= reorderLevel (via lookup)
-            Stock.aggregate([
-                { $match: { organizationId: orgId, ...(branchId ? { branchId } : {}) } },
-                { $lookup: { from: "items", localField: "itemId", foreignField: "_id", as: "item" } },
-                { $unwind: "$item" },
-                { $match: { "item.isActive": true, $expr: { $lte: ["$quantity", "$item.reorderLevel"] } } },
-                { $count: "total" },
-            ]),
+            // Low stock count: same source as GET /reports/low-stock
+            countLowStock({ organizationId: orgId, branchId }),
 
             // Outstanding credit total
             Customer.aggregate([
@@ -605,7 +557,7 @@ export const getDashboardSummary = async (req, res) => {
                     returns:     dashReturns(monthReturns),
                 },
                 trend7Days:            trend,
-                lowStockItemCount:      lowStockCount[0]?.total  ?? 0,
+                lowStockItemCount:      lowStockCount,
                 ...(req.disabledFeatures?.includes("udhaar")
                     ? {}
                     : { outstandingCreditTotal: r2(outstandingTotal[0]?.total ?? 0) }),

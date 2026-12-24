@@ -22,6 +22,15 @@ const QTY_EPSILON = 0.0005; // quantities are stored to 3 decimals
 const paisa = (rupees) => Math.round((Number(rupees) || 0) * 100);
 const rupees = (p) => (p === 0 ? 0 : p / 100);
 
+/**
+ * Every branch id of the organization, closed branches included. For "all
+ * branches" lists: most indexes have the branch before the date, so a query
+ * must name the branches to get its order from the index. Not cached: a new
+ * branch's sales must never be missing.
+ */
+export const allBranchIds = (organizationId, session = null) =>
+    Branch.find({ organizationId }).distinct("_id").session(session);
+
 /** One whitespace-collapsed, trimmed copy of a branch name. */
 export const cleanBranchName = (name) => String(name ?? "").trim().replace(/\s+/g, " ");
 
