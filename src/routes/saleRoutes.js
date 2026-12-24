@@ -20,6 +20,8 @@ const saleRouter = express.Router();
 // organization (reason other_branch when it is not the seller's own,
 // branch_closed when that branch is closed); otherwise the seller's own branch
 // is used and flagged other_branch. Online, staff always sell in their own.
+// Made before a stock count that was approved before it arrived: flagged
+// sold_before_count (services/soldBeforeCount.js).
 saleRouter.post(
     "/sales",
     authentication,
@@ -51,9 +53,12 @@ saleRouter.get(
     getSalesForReview
 );
 
-// POST /api/v1/sales/:id/review { resolution: "stock_corrected" | "accepted", note }
-// Records who decided and when; does not adjust stock. 409 if already reviewed.
-// Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, other_branch)
+// POST /api/v1/sales/:id/review { resolution: "stock_corrected" | "accepted" | "stock_put_back", leaveStock?, note }
+// Records who decided and when. 409 if already reviewed. Only stock_put_back
+// changes stock (sold_before_count sales only, else 400); any other decision on
+// such a sale needs leaveStock: true (else 409 APP_UPDATE_NEEDED).
+// Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, other_branch,
+// sold_before_count)
 // or 403 REVIEW_OWN_SALE (a sale they made themselves).
 saleRouter.post(
     "/sales/:id/review",

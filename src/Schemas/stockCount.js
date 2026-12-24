@@ -4,8 +4,16 @@ const countLineSchema = new mongoose.Schema({
     itemId:   { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
     itemName: { type: String, required: true, trim: true }, // snapshot
     countedQuantity:  { type: Number, default: null, min: 0 }, // null = not counted
-    expectedQuantity: { type: Number, default: null },          // snapshot of stock at submit
-    difference:       { type: Number, default: null },          // counted − expected (at submit)
+    // When it was counted: the last and the first edit of the number. Filled
+    // from what the app sends, else at submit. null = not counted (or a count
+    // approved before these times existed).
+    countedAt:      { type: Date, default: null },
+    firstCountedAt: { type: Date, default: null },
+    // Worked out at submit and again at approval (services/countMovements.js):
+    expectedQuantity: { type: Number, default: null },  // stock now − what moved after countedAt
+    difference:       { type: Number, default: null },  // counted − expected
+    movedAfterCount:  { type: Number, default: 0 },     // signed: sales are negative
+    countAgain:       { type: Boolean, default: false }, // goods moved while it was being counted: a warning
     // Filled on approval:
     appliedChange: { type: Number, default: null },  // change actually applied (may be clamped)
     adjustmentId:  { type: mongoose.Schema.Types.ObjectId, ref: "StockAdjustment", default: null },

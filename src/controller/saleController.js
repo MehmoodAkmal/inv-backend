@@ -7,6 +7,7 @@ import Stock from "../Schemas/stock.js";
 import StockBatch from "../Schemas/stockBatch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import * as saleService from "../services/saleService.js";
+import { SOLD_BEFORE_COUNT, stillToPutBack } from "../services/soldBeforeCount.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { failValidation } from "../utils/controllerHelpers.js";
@@ -120,14 +121,14 @@ export const createSale = async (req, res) => {
     }
 };
 
-// Reasons that say nothing about another branch's stock, costs or day close.
+// Reasons that say nothing about another branch's stock, stock counts, costs or day close.
 const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other_branch"];
 
 /**
  * What staff get back for a sale saved in a branch that is not theirs (an
  * offline sale from before they moved, or a repeat of it). Only what the
  * seller sent and the totals: what was short, the cost lots, the day-close
- * flag and the review would tell them about the other branch. Someone who did
+ * flag, a stock count and the review would tell them about the other branch. Someone who did
  * not make the sale only gets its id.
  */
 function otherBranchReceipt(sale, userId) {
@@ -256,6 +257,8 @@ const reviewListSchema = joi.object({
 
 const reviewSchema = joi.object({
     resolution: joi.string().valid(...saleService.REVIEW_RESOLUTIONS).required(),
+    // "I know this sale's stock was taken off twice, leave it": needed for sold_before_count.
+    leaveStock: joi.boolean().when("resolution", { is: "stock_put_back", then: joi.valid(false) }),
     note:       joi.string().max(500).optional().allow("", null),
 });
 
@@ -292,8 +295,12 @@ export const getSalesForReview = async (req, res) => {
         ]);
 
         const hideCost = !(await canSeeCost(req));
+        const putBack = await stillToPutBack(sales.filter((s) => s.reviewStatus === "pending"));
         const data = sales.map((s) => ({
             ...(hideCost ? stripSaleCost(s) : s),
+            // sold_before_count: what can be put back; after the review, what the sale took (or was put back).
+            ...(s.reviewReasons?.includes(SOLD_BEFORE_COUNT)
+                ? { countedItems: putBack.get(String(s._id)) ?? s.countedItems ?? [] } : {}),
             shortLines: s.items
                 .filter((l) => l.shortQuantity > 0)
                 .map((l) => ({ itemId: l.itemId, itemName: l.itemName, quantity: l.quantity, shortQuantity: l.shortQuantity })),
@@ -310,7 +317,7 @@ export const getSalesForReview = async (req, res) => {
     }
 };
 
-// POST /sales/:id/review { resolution: "stock_corrected" | "accepted", note }
+// POST /sales/:id/review { resolution: "stock_corrected" | "accepted" | "stock_put_back", leaveStock?, note }
 export const reviewSale = async (req, res) => {
     try {
         const { error, value } = validateInput(reviewSchema, req.body ?? {});
@@ -326,7 +333,7 @@ export const reviewSale = async (req, res) => {
 
         const sale = await saleService.reviewSale({
             organizationId, saleId: req.params.id, allowedBranchId, userId, role,
-            resolution: value.resolution, note: value.note,
+            resolution: value.resolution, note: value.note, leaveStock: value.leaveStock,
         });
         return res.status(200).json({ success: true, message: "Sale review recorded", data: await withoutCostFor(req, sale) });
     } catch (err) {
