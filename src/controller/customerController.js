@@ -9,6 +9,7 @@ import { failValidation } from "../utils/controllerHelpers.js";
 import { runInTransaction, AppError, round2, sendError } from "../utils/transaction.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
+import { personSearch } from "../utils/personSearch.js";
 import { post } from "../services/ledger/postingService.js";
 import { customerOpeningDraft } from "../services/ledger/rules.js";
 
@@ -70,7 +71,34 @@ export const createCustomer = async (req, res) => {
     }
 };
 
+/**
+ * Totals of every customer that matches `filter`, not only one page.
+ * totalBalance is what the shop has to receive: advances (balances below 0)
+ * are not taken off, same as "Total outstanding" on Payments.
+ */
+async function customerSummary(filter) {
+    const owes = { $gt: ["$currentBalance", 0] };
+    const [row] = await Customer.aggregate([
+        // aggregate() does not cast: the ids must be ObjectIds
+        { $match: Customer.find(filter).cast() },
+        { $group: {
+            _id: null,
+            totalBalance:     { $sum: { $cond: [owes, "$currentBalance", 0] } },
+            withBalanceCount: { $sum: { $cond: [owes, 1, 0] } },
+            activeCount:      { $sum: { $cond: [{ $eq: ["$isActive", true] }, 1, 0] } },
+            count:            { $sum: 1 },
+        } },
+    ]);
+    return {
+        totalBalance:     round2(row?.totalBalance ?? 0),
+        withBalanceCount: row?.withBalanceCount ?? 0,
+        activeCount:      row?.activeCount ?? 0,
+        count:            row?.count ?? 0,
+    };
+}
+
 // GET /customers — admin, manager, cashier
+// ?search= any part of the name, or the phone in any style
 export const getCustomers = async (req, res) => {
     try {
         const { organizationId, role } = req.user;
@@ -87,10 +115,8 @@ export const getCustomers = async (req, res) => {
 
         if (req.query.includeInactive !== "true") filter.isActive = true;
 
-        // Name search — prefix match within org
-        if (req.query.search) {
-            filter.name = { $regex: `^${req.query.search}`, $options: "i" };
-        }
+        const search = personSearch(req.query.search);
+        if (search) filter.$or = search;
 
         const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
 
@@ -98,17 +124,8 @@ export const getCustomers = async (req, res) => {
             .populate("branchId", "name")
             .sort({ name: 1 });
 
-        let customers;
-        let total = 0;
-
-        if (isPaginated) {
-            [customers, total] = await Promise.all([
-                query.skip(skip).limit(limit).lean(),
-                Customer.countDocuments(filter),
-            ]);
-        } else {
-            customers = await query.lean();
-        }
+        if (isPaginated) query = query.skip(skip).limit(limit);
+        const [customers, summary] = await Promise.all([query.lean(), customerSummary(filter)]);
 
         // Attach last transaction date for each customer on current page
         const customerIds = customers.map((c) => c._id);
@@ -136,10 +153,11 @@ export const getCustomers = async (req, res) => {
             success: true,
             message: "Customers fetched successfully",
             data,
+            summary,
         };
 
         if (isPaginated) {
-            response.pagination = formatPagination(total, page, limit);
+            response.pagination = formatPagination(summary.count, page, limit);
         }
 
         return res.status(200).json(response);

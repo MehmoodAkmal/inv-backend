@@ -27,7 +27,7 @@ export const updateItemSchema = joi.object({
     categoryId: joi.string().hex().length(24).optional(),
     name: joi.string().min(2).max(150).trim().optional(),
     sku: joi.string().max(50).trim().optional().allow(""),
-    barcode: joi.string().max(100).trim().optional().allow(""),
+    barcode: joi.string().max(100).trim().optional().allow("", null), // empty removes it
     unit: joi.string().valid(...UNITS).optional(),
     costPrice: joi.number().min(0).optional(),
     sellingPrice: joi.number().min(0).optional(),

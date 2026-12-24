@@ -8,6 +8,7 @@ import * as itemService from "../services/itemService.js";
 import { generateItemSku, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
+import { escapeRegex } from "../utils/escapeRegex.js";
 import { canSeeCost, stripItemCost, stripWhen } from "../utils/costVisibility.js";
 
 export { generateItemSku };
@@ -106,6 +107,35 @@ export const createItem = async (req, res) => {
     }
 };
 
+/**
+ * Totals of every product that matches `filter`, not only one page. The counts
+ * per category leave the category filter out, so choosing one category does
+ * not turn the others to 0. avgMargin (a percent of the selling prices, 1
+ * decimal) gives away the cost, so it is left out with `hideCost`.
+ */
+async function itemSummary(filter, hideCost) {
+    const { categoryId, ...rest } = filter;
+    const rows = await Item.aggregate([
+        // aggregate() does not cast: the ids must be ObjectIds
+        { $match: Item.find(rest).cast() },
+        { $group: {
+            _id: "$categoryId", count: { $sum: 1 },
+            selling: { $sum: "$sellingPrice" }, cost: { $sum: "$costPrice" },
+        } },
+        { $sort: { _id: 1 } },
+    ]);
+    const sum = (list, key) => list.reduce((total, r) => total + r[key], 0);
+    const chosen = categoryId ? rows.filter((r) => String(r._id) === String(categoryId)) : rows;
+    const selling = sum(chosen, "selling");
+    const margin = selling > 0 ? ((selling - sum(chosen, "cost")) / selling) * 100 : 0;
+    return {
+        count: sum(chosen, "count"),
+        allCategoriesCount: sum(rows, "count"),
+        byCategory: rows.map((r) => ({ categoryId: r._id, count: r.count })),
+        ...(hideCost ? {} : { avgMargin: Math.round(margin * 10) / 10 }),
+    };
+}
+
 // GET /items — admin + manager
 // ?categoryId=<id>        filter by category
 // ?includeInactive=true   include soft-deleted items
@@ -126,12 +156,10 @@ export const getItems = async (req, res) => {
             filter.barcode = req.query.barcode.trim();
         }
 
-        if (req.query.search) {
-            filter.$or = [
-                { name:    { $regex: req.query.search, $options: "i" } },
-                { sku:     { $regex: req.query.search, $options: "i" } },
-                { barcode: { $regex: req.query.search, $options: "i" } },
-            ];
+        const search = String(req.query.search ?? "").trim();
+        if (search) {
+            const contains = { $regex: escapeRegex(search), $options: "i" };
+            filter.$or = [{ name: contains }, { sku: contains }, { barcode: contains }];
         }
 
         const { isPaginated, page, limit, skip } = getPaginationParams(req.query, { defaultLimit: 20 });
@@ -144,16 +172,17 @@ export const getItems = async (req, res) => {
         const hideCost = !(await canSeeCost(req));
 
         if (isPaginated) {
-            const [items, total] = await Promise.all([
+            const [items, summary] = await Promise.all([
                 query.skip(skip).limit(limit).lean(),
-                Item.countDocuments(filter),
+                itemSummary(filter, hideCost),
             ]);
 
             return res.status(200).json({
                 success: true,
                 message: "Items fetched successfully",
                 data: stripWhen(hideCost, stripItemCost, items),
-                pagination: formatPagination(total, page, limit),
+                summary,
+                pagination: formatPagination(summary.count, page, limit),
             });
         }
 
@@ -229,23 +258,24 @@ export const updateItem = async (req, res) => {
             value.sku = sku;
         }
 
+        let unset;
         if (value.barcode !== undefined) {
-            const barcode = value.barcode ? value.barcode.trim() : null;
+            const { barcode } = value; // already trimmed
             if (barcode) {
                 const existingBarcode = await Item.findOne({ organizationId, barcode, _id: { $ne: id } });
                 if (existingBarcode) {
                     const message = `Barcode "${barcode}" is already in use by item "${existingBarcode.name}".`;
                     return fail(res, 400, message, { code: "DUPLICATE", errors: { barcode: message } });
                 }
-                value.barcode = barcode;
             } else {
-                value.barcode = undefined;
+                delete value.barcode;
+                unset = { barcode: 1 }; // empty = no barcode, so another product can have it
             }
         }
 
         const updated = await Item.findByIdAndUpdate(
             id,
-            { $set: value },
+            { $set: value, ...(unset ? { $unset: unset } : {}) },
             { returnDocument: "after", runValidators: true }
         ).populate("categoryId", "name");
 

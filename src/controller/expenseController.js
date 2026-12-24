@@ -1,7 +1,7 @@
 import joi from "joi";
 import Expense, { EXPENSE_CATEGORIES } from "../Schemas/expense.js";
 import { createExpenseSchema, updateExpenseSchema, deleteExpenseSchema } from "../validation/expense.js";
-import { assertId, fail, failValidation } from "../utils/controllerHelpers.js";
+import { assertId, fail, failValidation, dateFilter, queryDate } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { assertFeature } from "../utils/features.js";
 import { AppError, getIdempotencyKey, round2, runInTransaction, sendError } from "../utils/transaction.js";
@@ -16,8 +16,8 @@ import { postExpenseCreate, postExpenseDelete, postExpenseEdit } from "../servic
 const getQuerySchema = joi.object({
     branchId:  joi.string().hex().length(24).optional(),
     category:  joi.string().valid(...EXPENSE_CATEGORIES).optional(),
-    startDate: joi.date().iso().optional(),
-    endDate:   joi.date().iso().optional(),
+    startDate: queryDate().optional(),
+    endDate:   queryDate().optional(),
     page:      joi.number().integer().min(1).default(1),
     limit:     joi.number().integer().min(1).max(200).default(20),
 });
@@ -159,6 +159,21 @@ export const createExpense = async (req, res) => {
     }
 };
 
+/** Totals of every expense that matches `filter`, not only one page. */
+async function expenseSummary(filter) {
+    const rows = await Expense.aggregate([
+        // aggregate() does not cast: the ids must be ObjectIds
+        { $match: Expense.find(filter).cast() },
+        { $group: { _id: "$category", amount: { $sum: "$amount" }, count: { $sum: 1 } } },
+        { $sort: { amount: -1, _id: 1 } },
+    ]);
+    return {
+        totalAmount: round2(rows.reduce((sum, r) => sum + r.amount, 0)),
+        count:       rows.reduce((sum, r) => sum + r.count, 0),
+        byCategory:  rows.map((r) => ({ category: r._id, amount: round2(r.amount), count: r.count })),
+    };
+}
+
 // ── 2. getExpenses ─────────────────────────────────────────────────────────
 // GET /expenses — admin, manager
 export const getExpenses = async (req, res) => {
@@ -186,13 +201,10 @@ export const getExpenses = async (req, res) => {
 
         if (category) filter.category = category;
 
-        if (startDate || endDate) {
-            filter.date = {};
-            if (startDate) filter.date.$gte = new Date(startDate);
-            if (endDate)   filter.date.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
-        }
+        const dates = dateFilter(startDate, endDate);
+        if (dates) filter.date = dates;
 
-        const [expenses, total] = await Promise.all([
+        const [expenses, summary] = await Promise.all([
             Expense.find(filter)
                 .populate("createdBy", "firstName lastName")
                 .populate("branchId", "name")
@@ -200,13 +212,15 @@ export const getExpenses = async (req, res) => {
                 .skip(skip)
                 .limit(limit)
                 .lean(),
-            Expense.countDocuments(filter),
+            expenseSummary(filter),
         ]);
+        const total = summary.count;
 
         return res.status(200).json({
             success: true,
             message: "Expenses fetched successfully",
             data:    expenses,
+            summary,
             pagination: {
                 total,
                 page,

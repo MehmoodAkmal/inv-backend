@@ -52,6 +52,9 @@ const corsOptions = {
 app.use(serverTiming);
 app.use(helmet());
 app.use(cors(corsOptions));
+// A stock count can save thousands of lines at once; every other body keeps the
+// normal limit (100 KB). The parser below skips a body that is already read.
+app.put("/api/v1/stock-counts/:id/lines", express.json({ limit: "1mb" }));
 app.use(express.json());
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -99,6 +102,12 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   if (err.message && err.message.startsWith("Not allowed by CORS")) {
     return res.status(403).json({ success: false, message: err.message });
+  }
+  if (err.type === "entity.parse.failed") {
+    return res.status(400).json({ success: false, message: "The request could not be read. Please try again.", code: "INVALID_JSON" });
+  }
+  if (err.type === "entity.too.large") {
+    return res.status(413).json({ success: false, message: "This is too much to send at once. Send it in smaller parts.", code: "TOO_LARGE" });
   }
   console.error(err.stack);
   return res.status(500).json({ success: false, message: "Something went wrong" });

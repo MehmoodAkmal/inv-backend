@@ -11,6 +11,7 @@ import { authorization } from "../middleware/authorization.js";
 import { branchScope } from "../middleware/branchScope.js";
 import { checkPermission } from "../middleware/checkPermission.js";
 import joi from "joi";
+import { queryDate } from "../utils/controllerHelpers.js";
 import {
     getBusinessSummary,
     getBranchPerformance,
@@ -26,22 +27,19 @@ import {
 
 // ── Date range validator middleware ────────────────────────────────────────
 // Used on the two endpoints that require startDate + endDate.
-// Validates query params and attaches the parsed values back to req.query
-// so controllers can trust they are valid Date objects after this runs.
+// The controllers read the text themselves: a plain day and a full time mean
+// different things (see dayRange in utils/controllerHelpers.js).
 const dateRangeSchema = joi.object({
-    startDate: joi.date().iso().required(),
-    endDate:   joi.date().iso().min(joi.ref("startDate")).required()
+    startDate: queryDate().required(),
+    endDate:   queryDate().min(joi.ref("startDate")).required()
                .messages({ "date.min": "endDate must not be before startDate" }),
 }).unknown(true); // pass through other query params (branchId, etc.)
 
 const validateDateRange = (req, res, next) => {
-    const { error, value } = dateRangeSchema.validate(req.query);
+    const { error } = dateRangeSchema.validate(req.query);
     if (error) {
         return res.status(400).json({ success: false, message: error.message });
     }
-    // Replace raw query strings with parsed Date objects for controller use
-    req.query.startDate = value.startDate;
-    req.query.endDate   = value.endDate;
     next();
 };
 
@@ -103,7 +101,7 @@ reportRouter.get(
 // Asia/Karachi), not UTC: a sale at 20:30 UTC on 31 Jan belongs to 1 Feb.
 // Financial year starts in FY_START_MONTH (default 7 = July): Q1 Jul–Sep,
 // Q2 Oct–Dec, Q3 Jan–Mar, Q4 Apr–Jun; "FY 2026-27" = 1 Jul 2026 – 30 Jun 2027.
-// Weeks start Monday. (The older endpoints above still cut days in UTC.)
+// Weeks start Monday. (/reports/comprehensive still cuts days in UTC.)
 //
 // SHARED QUERY
 //   period     day | week | month | quarter | year | custom      (default month)

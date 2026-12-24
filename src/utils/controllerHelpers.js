@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import joi from "joi";
 import { AppError } from "./transaction.js";
 import { joiFieldErrors } from "./validation.js";
+import { addDays, localMidnight } from "./period.js";
 
 export const objectId = () => joi.string().hex().length(24);
 
@@ -35,24 +36,42 @@ export function resolveBranch(req, requestedBranchId, actionLabel = "act on") {
     return own;
 }
 
-/** createdAt filter from optional startDate/endDate (endDate covers the whole day, UTC). */
-export function dateFilter(startDate, endDate) {
-    if (!startDate && !endDate) return null;
-    const f = {};
-    if (startDate) f.$gte = new Date(startDate);
+/**
+ * joi rule for a startDate / endDate in a query. The text is checked but kept
+ * as typed (raw), because dayRange needs to know a plain day from a full time.
+ */
+export const queryDate = () => joi.date().iso().raw();
+
+const PLAIN_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * { start, end } from a queryDate() pair; `end` is EXCLUSIVE, a missing side is
+ * undefined. A plain YYYY-MM-DD is that whole day in the business time zone; a
+ * full ISO time is that exact moment (an end time itself is still included).
+ */
+export function dayRange(startDate, endDate) {
+    const range = {};
+    if (startDate) range.start = PLAIN_DAY.test(startDate) ? localMidnight(startDate) : new Date(startDate);
     if (endDate) {
-        const e = new Date(endDate);
-        e.setUTCHours(23, 59, 59, 999);
-        f.$lte = e;
+        range.end = PLAIN_DAY.test(endDate)
+            ? localMidnight(addDays(endDate, 1))
+            : new Date(new Date(endDate).getTime() + 1);
     }
-    return f;
+    return range;
+}
+
+/** Mongo condition on a date field for dayRange(), or null without dates. */
+export function dateFilter(startDate, endDate) {
+    const { start, end } = dayRange(startDate, endDate);
+    if (!start && !end) return null;
+    return { ...(start ? { $gte: start } : {}), ...(end ? { $lt: end } : {}) };
 }
 
 /** Common list query fields: status, branchId, startDate, endDate, page, limit. */
 export const listQueryFields = {
     branchId:  objectId().optional(),
-    startDate: joi.date().iso().optional(),
-    endDate:   joi.date().iso().optional(),
+    startDate: queryDate().optional(),
+    endDate:   queryDate().optional(),
     page:      joi.any().optional(),
     limit:     joi.any().optional(),
     paginate:  joi.any().optional(),

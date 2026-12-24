@@ -10,7 +10,7 @@ import * as saleService from "../services/saleService.js";
 import { SOLD_BEFORE_COUNT, stillToPutBack } from "../services/soldBeforeCount.js";
 import { AppError, getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
-import { failValidation } from "../utils/controllerHelpers.js";
+import { failValidation, dateFilter, queryDate } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 import { qty } from "../utils/quantity.js";
 import { maySee, viewerOf } from "../utils/requestKey.js";
@@ -51,8 +51,8 @@ const createSaleSchema = joi.object({
 
 const getSalesQuerySchema = joi.object({
     branchId:    objectId().optional(),
-    startDate:   joi.date().iso().optional(),
-    endDate:     joi.date().iso().optional(),
+    startDate:   queryDate().optional(),
+    endDate:     queryDate().optional(),
     paymentType: joi.string().valid("cash", "credit").optional(),
     customerId:  objectId().optional(),
     page:        joi.number().integer().min(1).default(1),
@@ -191,11 +191,8 @@ export const getSales = async (req, res) => {
         if (paymentType) filter.paymentType = paymentType;
         if (customerId)  filter.customerId  = customerId;
 
-        if (startDate || endDate) {
-            filter.createdAt = {};
-            if (startDate) filter.createdAt.$gte = new Date(startDate);
-            if (endDate)   filter.createdAt.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
-        }
+        const dates = dateFilter(startDate, endDate);
+        if (dates) filter.createdAt = dates;
 
         const [sales, total] = await Promise.all([
             Sale.find(filter)

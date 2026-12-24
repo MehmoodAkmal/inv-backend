@@ -587,7 +587,7 @@ describe("reports subtract returns", () => {
         const sale = await ctx.api.post("/sales", cashSale(ctx, item._id, 4)); // 600 revenue, 400 cost
         await ctx.api.post(`/sales/${sale.body.data._id}/returns`, { items: [{ itemId: item._id, quantity: 1 }] });
 
-        const today = new Date().toISOString().slice(0, 10);
+        const today = todayLocal();
         const pl = await ctx.api.get(`/reports/profit-loss?startDate=${today}&endDate=${today}`);
         assert.equal(pl.status, 200, pl.body.message);
         assert.equal(pl.body.data.totalRevenue, 450);
@@ -605,8 +605,7 @@ describe("reports subtract returns", () => {
         assert.equal(dash.body.data.today.cashSales, 450);
         assert.equal(dash.body.data.today.returns.amount, 150);
         assert.equal(dash.body.data.thisMonth.totalAmount, 450);
-        // The dashboard cuts days in the business time zone (Phase 5A); the
-        // other endpoints here still use UTC days.
+        // Days are cut in the business time zone; only the comprehensive report still uses UTC days.
         assert.equal(dash.body.data.trend7Days.find((d) => d.date === todayLocal())?.total, 450);
 
         const cmp = await ctx.api.get(`/reports/branch-comparison?startDate=${today}&endDate=${today}`);
@@ -615,7 +614,7 @@ describe("reports subtract returns", () => {
         assert.equal(row.totalRevenue, 450);
         assert.equal(row.grossProfit, 150);
 
-        const comp = await ctx.api.get(`/reports/comprehensive?interval=daily&date=${today}`);
+        const comp = await ctx.api.get(`/reports/comprehensive?interval=daily&date=${new Date().toISOString().slice(0, 10)}`);
         assert.equal(comp.status, 200, comp.body.message);
         assert.equal(comp.body.data.financials.totalRevenue, 450);
         assert.equal(comp.body.data.financials.totalCOGS, 300);
