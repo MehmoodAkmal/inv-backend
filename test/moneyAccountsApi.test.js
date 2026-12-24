@@ -450,7 +450,7 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal((await raw("SalaryPayment", res.body.data?._id ?? doc._id)).payments.length, 2);
     });
 
-    test("POST /sales/:id/returns: refundAccountId saved; replay keeps it; invalid → 400 errors.refundAccountId", async () => {
+    test("POST /sales/:id/returns: refundAccountId saved; same key replays, another account is refused; invalid → 400 errors.refundAccountId", async () => {
         const { ctx, A, jazz, bank, other } = await withStock();
         const sale = await ctx.api.post("/sales", cash(ctx.branch, [line(A._id, 4, 250)]));
         assert.equal(sale.status, 201);
@@ -460,7 +460,11 @@ describe("the 7 money endpoints save the account", () => {
         assert.equal(String((await raw("SaleReturn", res.body.data._id)).refundAccountId), id(jazz));
 
         const again = await ctx.api.post(`/sales/${sale.body.data._id}/returns`, { items: [{ itemId: id(A), quantity: 1 }], refundAccountId: id(bank) }, k);
-        assert.equal(again.status, 200);
+        assert.equal(again.status, 409); // other details with the same key (Phase 6)
+        assert.equal(again.body.code, "IDEMPOTENCY_KEY_REUSED");
+        const same = await ctx.api.post(`/sales/${sale.body.data._id}/returns`, { items: [{ itemId: id(A), quantity: 1 }], refundAccountId: id(jazz) }, k);
+        assert.equal(same.status, 200);
+        assert.equal(same.body.replayed, true);
         assert.equal(String((await raw("SaleReturn", res.body.data._id)).refundAccountId), id(jazz));
 
         const bad = await ctx.api.post(`/sales/${sale.body.data._id}/returns`, { items: [{ itemId: id(A), quantity: 1 }], refundAccountId: id(other) });
