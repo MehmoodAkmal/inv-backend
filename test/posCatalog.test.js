@@ -43,7 +43,7 @@ describe("GET /pos/catalog", () => {
 
         const a = d.items.find((i) => i.id === id(A));
         assert.deepEqual(a, {
-            id: id(A), name: "Alpha", sku: "ALP-1", barcode: "111", unit: "piece", sellingPrice: 150,
+            id: id(A), name: "Alpha", sku: "ALP-1", barcode: "111", unit: "piece", sellingPrice: 150, reorderLevel: 0,
             categoryId: id(ctx.category), categoryName: "General", stock: 8,
         });
         assert.equal(d.items.find((i) => i.id === id(B)).stock, 0, "B's stock is in the other branch");

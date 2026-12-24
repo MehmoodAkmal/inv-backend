@@ -73,7 +73,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
     const itemFilter = { organizationId, isActive: true };
     if (since) itemFilter.$or = [changed, { _id: { $in: changedStockItemIds } }];
     const items = await Item.find(itemFilter)
-        .select("name sku barcode unit sellingPrice categoryId")
+        .select("name sku barcode unit sellingPrice categoryId reorderLevel")
         .sort({ name: 1 })
         .lean();
 
@@ -113,6 +113,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
             barcode: i.barcode ?? null,
             unit: i.unit,
             sellingPrice: i.sellingPrice,
+            reorderLevel: i.reorderLevel ?? null, // "running low" on Check stock
             categoryId: i.categoryId ? String(i.categoryId) : null,
             categoryName: categoryName.get(String(i.categoryId)) ?? null,
             stock: qty.get(String(i._id)) ?? 0,
