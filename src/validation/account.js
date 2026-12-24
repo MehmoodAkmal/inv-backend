@@ -45,6 +45,8 @@ export const updateOrganizationSchema = joi.object({
   // Percent of the sale subtotal a manager / cashier may discount (0 = none).
   discountLimitManager: joi.number().min(0).max(100).optional(),
   discountLimitCashier: joi.number().min(0).max(100).optional(),
+  // May a branch sell on credit to, and collect from, another branch's customers?
+  shareCustomers: joi.boolean().optional(),
 });
 
 export const skipSetupStepSchema = joi.object({

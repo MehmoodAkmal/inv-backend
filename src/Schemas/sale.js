@@ -195,8 +195,9 @@ const saleSchema = new mongoose.Schema({
     // day that was already closed (day_closed, see afterDayClose), broke a
     // discount rule (discount_high, below_cost), arrived more than 7 days
     // late (late_sync), was sold in a branch that is not the seller's own
-    // (other_branch) or in a branch that is closed now (branch_closed), or
-    // was made before a stock count that was already approved when it arrived
+    // (other_branch) or in a branch that is closed now (branch_closed), gave
+    // credit to another branch's customer while the shop does not share
+    // customers (other_branch_customer), or was made before a stock count that was already approved when it arrived
     // (sold_before_count, see countedItems).
     needsReview:  { type: Boolean, default: false },
     reviewReasons: {
@@ -205,6 +206,7 @@ const saleSchema = new mongoose.Schema({
             enum: [
                 "short_stock", "price_changed", "day_closed", "discount_high", "below_cost",
                 "late_sync", "other_branch", "branch_closed", "sold_before_count",
+                "other_branch_customer",
             ],
         }],
         default: undefined,

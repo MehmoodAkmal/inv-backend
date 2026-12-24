@@ -89,6 +89,9 @@ const organizationSchema = new mongoose.Schema({
     // owner has no limit.
     discountLimitManager: { type: Number, min: 0, max: 100 },
     discountLimitCashier: { type: Number, min: 0, max: 100 },
+    // Do the branches share customers for credit sales and payments? ABSENT means
+    // yes, so old shops need no backfill (services/customerSharingService.js).
+    shareCustomers: { type: Boolean },
     // Features the client may use (plans/staff-access-and-features.md).
     // ABSENT means everything; [] means core only. default: undefined on
     // purpose: toggleOrganizationStatus does findById + save, and an array

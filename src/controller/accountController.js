@@ -15,6 +15,7 @@ import { resolvePhoneUpdate } from "../utils/phone.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { subscriptionSummary } from "../utils/subscriptionAccess.js";
+import { sharesCustomers } from "../services/customerSharingService.js";
 
 const STAFF_ROLES = ["manager", "cashier"];
 const tidyName = (name) => String(name ?? "").trim().replace(/\s+/g, " ");
@@ -88,6 +89,7 @@ export const getAccountProfile = async (req, res) => {
               adjustmentApprovalLimit: organization.adjustmentApprovalLimit ?? 10000,
               discountLimitManager: organization.discountLimitManager ?? 10,
               discountLimitCashier: organization.discountLimitCashier ?? 5,
+              shareCustomers: sharesCustomers(organization),
             }
           : null,
         ...(employee
@@ -249,7 +251,8 @@ export const changePassword = async (req, res) => {
 
 /**
  * PUT /account/organization
- * Admin-only endpoint to update organization details (name, currency code & symbol).
+ * Admin-only endpoint to update organization details (name, currency code & symbol,
+ * limits, shareCustomers). A setting that is not sent keeps its value.
  */
 export const updateOrganizationSettings = async (req, res) => {
   try {
@@ -271,7 +274,7 @@ export const updateOrganizationSettings = async (req, res) => {
     if (error) return failValidation(res, error);
 
     const { name, currency, currencyCode, currencySymbol, adjustmentApprovalLimit,
-      discountLimitManager, discountLimitCashier } = value;
+      discountLimitManager, discountLimitCashier, shareCustomers } = value;
     const resolvedCurrency = {
       code: (currency?.code || currencyCode || "PKR").toUpperCase().trim(),
       symbol: (currency?.symbol || currencySymbol || "Rs.").trim(),
@@ -285,6 +288,7 @@ export const updateOrganizationSettings = async (req, res) => {
         ...(adjustmentApprovalLimit !== undefined ? { adjustmentApprovalLimit } : {}),
         ...(discountLimitManager !== undefined ? { discountLimitManager } : {}),
         ...(discountLimitCashier !== undefined ? { discountLimitCashier } : {}),
+        ...(shareCustomers !== undefined ? { shareCustomers } : {}),
       },
       { returnDocument: "after" }
     ).lean();
@@ -306,6 +310,7 @@ export const updateOrganizationSettings = async (req, res) => {
         adjustmentApprovalLimit: updatedOrg.adjustmentApprovalLimit ?? 10000,
         discountLimitManager: updatedOrg.discountLimitManager ?? 10,
         discountLimitCashier: updatedOrg.discountLimitCashier ?? 5,
+        shareCustomers: sharesCustomers(updatedOrg),
       },
     });
   } catch (error) {

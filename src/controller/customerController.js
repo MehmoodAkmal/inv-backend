@@ -1,3 +1,4 @@
+import joi from "joi";
 import mongoose from "mongoose";
 import Customer from "../Schemas/customer.js";
 import Branch from "../Schemas/branch.js";
@@ -5,13 +6,14 @@ import LedgerEntry from "../Schemas/ledgerEntry.js";
 import { createCustomerSchema, updateCustomerSchema, reactivateCustomerSchema } from "../validation/customer.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { validateInput } from "../utils/validation.js";
-import { failValidation } from "../utils/controllerHelpers.js";
+import { failValidation, resolveBranch } from "../utils/controllerHelpers.js";
 import { runInTransaction, AppError, round2, sendError } from "../utils/transaction.js";
 import { assertNoDuplicatePerson, cleanName } from "../utils/duplicates.js";
 import { resolvePhoneUpdate } from "../utils/phone.js";
 import { personSearch } from "../utils/personSearch.js";
 import { post } from "../services/ledger/postingService.js";
 import { customerOpeningDraft } from "../services/ledger/rules.js";
+import { collectCustomer, isLongEnough, lookupCustomers } from "../services/customerSharingService.js";
 
 const fail = (res, status, message) =>
     res.status(status).json({ success: false, message });
@@ -164,6 +166,42 @@ export const getCustomers = async (req, res) => {
     } catch (err) {
         console.error("getCustomers error:", err);
         return fail(res, 500, "An unexpected error occurred");
+    }
+};
+
+const TOO_SHORT = "Type at least 2 letters of the name, or 4 digits of the phone number";
+const lookupSchema = joi.object({
+    search: joi.string().trim().max(100).required()
+        .custom((text, helpers) => (isLongEnough(text) ? text : helpers.message({ custom: TOO_SHORT })))
+        .messages({ "any.required": TOO_SHORT, "string.empty": TOO_SHORT }),
+});
+/** The branch staff collect for; null = the owner, for whom every branch is their own. */
+const collectingBranch = (req) => (req.user.role === "admin" ? null : resolveBranch(req, null));
+
+// GET /customers/lookup?search= — documented in routes/customerRoutes.js
+export const lookupShopCustomers = async (req, res) => {
+    try {
+        const { error, value } = validateInput(lookupSchema, req.query);
+        if (error) return failValidation(res, error);
+        const data = await lookupCustomers({
+            organizationId: req.user.organizationId, ownBranchId: collectingBranch(req), search: value.search,
+        });
+        return res.status(200).json({ success: true, message: "Customers found", data });
+    } catch (err) {
+        return sendError(res, err, "lookupShopCustomers");
+    }
+};
+
+// GET /customers/:id/collect — documented in routes/customerRoutes.js
+export const getCustomerToCollect = async (req, res) => {
+    try {
+        const data = await collectCustomer({
+            organizationId: req.user.organizationId, ownBranchId: collectingBranch(req),
+            userId: req.user.id, customerId: req.params.id,
+        });
+        return res.status(200).json({ success: true, message: "Customer fetched", data });
+    } catch (err) {
+        return sendError(res, err, "getCustomerToCollect");
     }
 };
 

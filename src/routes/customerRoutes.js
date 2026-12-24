@@ -1,5 +1,8 @@
 import express from "express";
-import { createCustomer, getCustomers, updateCustomer, deactivateCustomer, reactivateCustomer } from "../controller/customerController.js";
+import {
+    createCustomer, getCustomers, updateCustomer, deactivateCustomer, reactivateCustomer,
+    lookupShopCustomers, getCustomerToCollect,
+} from "../controller/customerController.js";
 import { createWriteOff, reverseWriteOff, listWriteOffs, getWriteOff } from "../controller/customerWriteOffController.js";
 import { authentication } from "../middleware/authentication.js";
 import { authorization } from "../middleware/authorization.js";
@@ -14,6 +17,17 @@ customerRouter.put(    "/customers/:id", authentication, authorization("admin", 
 customerRouter.delete( "/customers/:id", authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "deactivate"), branchScope, deactivateCustomer);
 // POST /customers/:id/reactivate { confirmDuplicate? }  customers.deactivate. 400 already active / branch closed; 409 DUPLICATE vs ACTIVE customers.
 customerRouter.post(   "/customers/:id/reactivate", authentication, authorization("admin", "manager", "cashier"), checkPermission("customers", "deactivate"), branchScope, reactivateCustomer);
+
+// Collecting from any customer of the shop: payments.record. plans/phase-11-contract.md
+// With sharing off (Organization.shareCustomers false) staff only find their own branch's customers.
+// GET /customers/lookup?search=  at least 2 letters or 4 digits, else 400 VALIDATION_ERROR (search)
+//   data [{ _id, name, phoneLast3, branch { _id, name }, ownBranch, isActive }], at most 20, switched-off ones last;
+//   ownBranch rows (for the owner: every row) also have phone and currentBalance.
+// GET /customers/:id/collect  the one picked: { _id, name, phoneLast3, branch, ownBranch, isActive, currentBalance, balanceAt }
+//   404; 403 CUSTOMERS_NOT_SHARED. A look at another branch's customer is written to the server log.
+const collect = [authentication, authorization("admin", "manager", "cashier"), checkPermission("payments", "record"), branchScope];
+customerRouter.get("/customers/lookup", ...collect, lookupShopCustomers);
+customerRouter.get("/customers/:id/collect", ...collect, getCustomerToCollect);
 
 // Customer write-off (bad debt), owner only. plans/customer-write-off.md
 // POST /customers/:id/write-off { amount, reason } + Idempotency-Key (required)
