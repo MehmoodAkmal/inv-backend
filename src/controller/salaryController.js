@@ -222,7 +222,7 @@ export const getSalaryPayments = async (req, res) => {
                 .populate("employeeId", "name designation monthlySalary branchId")
                 .populate("branchId", "name")
                 .populate("createdBy",  "firstName lastName")
-                .sort({ month: -1, createdAt: -1 })
+                .sort({ month: -1, createdAt: -1, _id: -1 }) // _id: no row twice or missing when loading page by page
                 .skip(skip)
                 .limit(limit)
                 .lean(),

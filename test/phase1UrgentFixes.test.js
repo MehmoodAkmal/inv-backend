@@ -333,7 +333,8 @@ describe("PERF-P3 / N5: customer statement", () => {
         assert.deepEqual(ids(await ctx.api.get(url)), all.slice(0, 20), "no limit and no page: as before");
         // Dates still filter; the newest of the range are given.
         const range = await ctx.api.get(`${url}?limit=5&startDate=2026-01-01T00:00:00Z&endDate=2026-01-02T00:00:00Z`);
-        const inRange = docs.filter((d) => d.createdAt <= new Date(new Date("2026-01-02T00:00:00Z").setHours(23, 59, 59, 999)));
+        // A full time is that exact moment (Phase 8), not the end of that day.
+        const inRange = docs.filter((d) => d.createdAt <= new Date("2026-01-02T00:00:00Z"));
         assert.equal(range.body.pagination.total, inRange.length);
         assert.deepEqual(ids(range), inRange.slice(-5).map((d) => String(d._id)));
     });

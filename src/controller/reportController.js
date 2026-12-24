@@ -13,6 +13,7 @@ import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../ser
 import { todayTill } from "../services/dayCloseService.js";
 import { canSeeCost } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
+import { dayRange, queryDate } from "../utils/controllerHelpers.js";
 import { trimReport } from "../utils/features.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -22,6 +23,7 @@ const fail = (res, status, message) =>
 
 const r2 = (n) => Math.round((n ?? 0) * 100) / 100;
 
+// UTC day edges: only the unused /reports/comprehensive still cuts days here.
 // Parse ISO date string to start of day (00:00:00.000 UTC)
 const dayStart = (iso) => new Date(`${iso}T00:00:00.000Z`);
 
@@ -30,8 +32,8 @@ const dayEnd   = (iso) => new Date(`${iso}T23:59:59.999Z`);
 
 // ── Date range validator (reused across endpoints) ─────────────────────────
 const dateRangeSchema = joi.object({
-    startDate: joi.date().iso().required(),
-    endDate:   joi.date().iso().min(joi.ref("startDate")).required()
+    startDate: queryDate().required(),
+    endDate:   queryDate().min(joi.ref("startDate")).required()
                .messages({ "date.min": "endDate must not be before startDate" }),
 }).unknown(true); // allow other query params to pass through
 
@@ -97,12 +99,11 @@ async function netSalePnL(saleMatch, returnMatch) {
 }
 
 /**
- * Stock lost / found in an inclusive [start, end] range (the old reports use
- * UTC day edges): one shared rule from reportCore. Returns
- * { total: {stockLost, stockFound}, byBranch: Map }.
+ * Stock lost / found in { start, end (exclusive) }: one shared rule from
+ * reportCore. Returns { total: {stockLost, stockFound}, byBranch: Map }.
  */
-async function legacyStockLoss(orgId, branchId, start, end) {
-    const byBranch = await stockLossByBranch(orgId, branchId, { start, end: new Date(end.getTime() + 1) });
+async function stockLossIn(orgId, branchId, range) {
+    const byBranch = await stockLossByBranch(orgId, branchId, range);
     const total = { stockLost: 0, stockFound: 0 };
     for (const v of byBranch.values()) { total.stockLost += v.stockLost; total.stockFound += v.stockFound; }
     return { total: { stockLost: r2(total.stockLost), stockFound: r2(total.stockFound) }, byBranch };
@@ -157,18 +158,18 @@ export const getProfitLoss = async (req, res) => {
             branchId = new mongoose.Types.ObjectId(req.query.branchId);
         }
 
-        const start = dayStart(value.startDate.toISOString().slice(0, 10));
-        const end   = dayEnd(value.endDate.toISOString().slice(0, 10));
+        const range  = dayRange(value.startDate, value.endDate);
+        const inside = { $gte: range.start, $lt: range.end };
 
         // Build match stages — branchId optional
         const baseMatch = branchId
             ? { organizationId: orgId, branchId }
             : { organizationId: orgId };
 
-        const saleMatcher    = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
-        const returnMatcher  = { ...baseMatch, createdAt: { $gte: start, $lte: end } };
-        const expenseMatcher = { ...baseMatch, date:      { $gte: start, $lte: end } };
-        const salaryMatcher  = { ...baseMatch, paidOn:    { $gte: start, $lte: end } };
+        const saleMatcher    = { ...baseMatch, createdAt: inside };
+        const returnMatcher  = { ...baseMatch, createdAt: inside };
+        const expenseMatcher = { ...baseMatch, date:      inside };
+        const salaryMatcher  = { ...baseMatch, paidOn:    inside };
         const creditFilter   = branchId
             ? { organizationId: orgId, branchId }
             : { organizationId: orgId };
@@ -179,7 +180,7 @@ export const getProfitLoss = async (req, res) => {
             totalExpensesAgg(expenseMatcher),
             totalSalariesAgg(salaryMatcher),
             outstandingCredit(creditFilter),
-            legacyStockLoss(orgId, branchId, start, end),
+            stockLossIn(orgId, branchId, range),
         ]);
         const { stockLost, stockFound } = stockLoss.total;
 
@@ -191,8 +192,8 @@ export const getProfitLoss = async (req, res) => {
             message: "Profit & loss report generated",
             data: {
                 branchId:             branchId ?? null,
-                startDate:            value.startDate,
-                endDate:              value.endDate,
+                startDate:            new Date(value.startDate),
+                endDate:              new Date(value.endDate),
                 // Revenue (net of returns recorded in the period)
                 totalRevenue:         pnl.totalRevenue,
                 totalCashSales:       pnl.totalCashSales,
@@ -234,12 +235,12 @@ export const getBranchComparison = async (req, res) => {
         const { organizationId } = req.user;
         const orgId = new mongoose.Types.ObjectId(organizationId);
 
-        const start = dayStart(value.startDate.toISOString().slice(0, 10));
-        const end   = dayEnd(value.endDate.toISOString().slice(0, 10));
+        const range  = dayRange(value.startDate, value.endDate);
+        const inside = { $gte: range.start, $lt: range.end };
 
         // ── Sales per branch ──────────────────────────────────────────────
         const salesByBranch = await Sale.aggregate([
-            { $match: { organizationId: orgId, createdAt: { $gte: start, $lte: end } } },
+            { $match: { organizationId: orgId, createdAt: inside } },
             { $facet: {
                 summary: [
                     { $group: {
@@ -262,24 +263,24 @@ export const getBranchComparison = async (req, res) => {
 
         // ── Returns per branch ────────────────────────────────────────────
         const returnsByBranch = await returnsBy(
-            { organizationId: orgId, createdAt: { $gte: start, $lte: end } },
+            { organizationId: orgId, createdAt: inside },
             "$branchId"
         );
 
         // ── Expenses per branch ───────────────────────────────────────────
         const expensesByBranch = await Expense.aggregate([
-            { $match: { organizationId: orgId, date: { $gte: start, $lte: end } } },
+            { $match: { organizationId: orgId, date: inside } },
             { $group: { _id: "$branchId", totalExpenses: { $sum: "$amount" } } },
         ]);
 
         // ── Salaries per branch ───────────────────────────────────────────
         const salariesByBranch = await SalaryPayment.aggregate([
-            { $match: { organizationId: orgId, paidOn: { $gte: start, $lte: end } } },
+            { $match: { organizationId: orgId, paidOn: inside } },
             { $group: { _id: "$branchId", totalSalaries: { $sum: "$amount" } } },
         ]);
 
         // ── Stock lost / found per branch ─────────────────────────────────
-        const stockLossMap = (await legacyStockLoss(orgId, null, start, end)).byBranch;
+        const stockLossMap = (await stockLossIn(orgId, null, range)).byBranch;
 
         // ── All branches for this org ─────────────────────────────────────
         const branches = await Branch.find({ organizationId: orgId }).lean();
@@ -338,8 +339,8 @@ export const getBranchComparison = async (req, res) => {
             success: true,
             message: "Branch comparison report generated",
             data: {
-                startDate: value.startDate,
-                endDate:   value.endDate,
+                startDate: new Date(value.startDate),
+                endDate:   new Date(value.endDate),
                 branches:  rows,
             },
         });
@@ -974,7 +975,7 @@ export const getComprehensiveReport = async (req, res) => {
                 : Promise.resolve(new Map()),
 
             // Stock lost / found (one shared rule, see reportCore.stockLossByBranch)
-            legacyStockLoss(orgId, targetBranchId, start, end),
+            stockLossIn(orgId, targetBranchId, { start, end: new Date(end.getTime() + 1) }),
         ]);
         const { stockLost, stockFound } = stockLoss.total;
 

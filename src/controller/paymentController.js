@@ -7,7 +7,8 @@ import { localMidnight, todayLocal } from "../utils/period.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import * as paymentService from "../services/paymentService.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
-import { failValidation } from "../utils/controllerHelpers.js";
+import { personSearch } from "../utils/personSearch.js";
+import { failValidation, dateFilter, queryDate } from "../utils/controllerHelpers.js";
 import { validateInput } from "../utils/validation.js";
 
 const objectId = () => joi.string().hex().length(24);
@@ -23,8 +24,8 @@ const recordPaymentSchema = joi.object({
 });
 
 const ledgerQuerySchema = joi.object({
-    startDate: joi.date().iso().optional(),
-    endDate:   joi.date().iso().optional(),
+    startDate: queryDate().optional(),
+    endDate:   queryDate().optional(),
     page:      joi.number().integer().min(1).default(1),
     limit:     joi.number().integer().min(1).max(200).default(20),
 });
@@ -101,11 +102,8 @@ export const getCustomerLedger = async (req, res) => {
         }
 
         const filter = { organizationId, customerId };
-        if (startDate || endDate) {
-            filter.createdAt = {};
-            if (startDate) filter.createdAt.$gte = new Date(startDate);
-            if (endDate)   filter.createdAt.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
-        }
+        const dates = dateFilter(startDate, endDate);
+        if (dates) filter.createdAt = dates;
 
         const [entries, total] = await Promise.all([
             LedgerEntry.find(filter)
@@ -165,11 +163,8 @@ export const getCustomersWithBalance = async (req, res) => {
         // The totals describe the whole branch scope, not the search result.
         const scopeFilter = { ...filter };
 
-        if (req.query.search && req.query.search.trim()) {
-            const escaped = req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const reg = new RegExp(escaped, "i");
-            filter.$or = [{ name: reg }, { phone: reg }];
-        }
+        const search = personSearch(req.query.search);
+        if (search) filter.$or = search;
 
         // aggregate() does not cast: organizationId / branchId must be ObjectIds
         // or nothing matches (QA item 10: Total outstanding was always 0).
