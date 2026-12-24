@@ -99,6 +99,18 @@
  *     (one document per key comes from _id, so the sign-in limits are already
  *      right before this runs; without it old counters are only not removed.)
  *     No backfill. Run --dry-run first; it should list only this.
+ *   - Purchase bills (Phase 13, Dec 2026): new Purchase collection, Purchase is
+ *     new to this list. Four new indexes, nothing dropped:
+ *       Purchase { organizationId, clientRequestId } unique,
+ *                partial { clientRequestId: { $type: "string" } }
+ *       Purchase { organizationId, billNumberKey, supplierId }
+ *                partial { billNumberKey: { $type: "string" } }
+ *       Purchase { organizationId, createdAt: -1 }
+ *       Purchase { organizationId, supplierId, createdAt: -1 }
+ *     (the new optional purchaseId fields on StockBatch and SupplierLedger need
+ *      no index.)
+ *     No backfill: older stock in has no bill. Run --dry-run first; it should
+ *     list only these. Run it BEFORE the backend goes live.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

@@ -122,7 +122,7 @@ async function seed() {
     await mongoose.connection.collection("stockmovements").deleteMany({});
     await mongoose.connection.collection("ledgerentries").deleteMany({});
     // Lots and the Phase 3 stock records go too, or they would point at deleted items
-    for (const name of ["stockbatches", "stocktransfers", "stockadjustments", "stockcounts", "salereturns"]) {
+    for (const name of ["stockbatches", "stocktransfers", "stockadjustments", "stockcounts", "salereturns", "purchases"]) {
         await mongoose.connection.collection(name).deleteMany({});
     }
     // Immutable models as well: clear through the raw collection

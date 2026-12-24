@@ -63,6 +63,12 @@ const stockBatchSchema = new mongoose.Schema({
         // Stock in: the money account the paid part came from. Absent = the
         // branch's cash drawer (or nothing paid). No default.
     },
+    purchaseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Purchase",
+        // The bill this lot came in on. Absent = not on a bill. No default, no
+        // index: the bill holds the batchId of each of its lines.
+    },
     clientRequestId: {
         type: String,
         trim: true,
