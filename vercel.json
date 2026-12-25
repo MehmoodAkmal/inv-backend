@@ -1,4 +1,9 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "dev": false
+    }
+  },
   "version": 2,
   "regions": ["bom1"],
   "functions": {
