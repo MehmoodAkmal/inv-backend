@@ -2,6 +2,9 @@
 // that duplicates stop it before anything is changed.
 import { test, before, after, describe } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import mongoose from "mongoose";
 import { startApp, stopApp } from "./helpers.js";
 import { INDEX_MODELS } from "../src/db/indexModels.js";
@@ -109,5 +112,24 @@ describe("migrate:indexes", () => {
         const plan = await migrationPlan(models);
         assert.deepEqual(plan.map((p) => p.create.map((c) => c.duplicates.groups)), [[1], [1], [1]]);
         assert.equal((await run({ dryRun: true, models })).text.includes("a@b.c"), false, "ids only, no personal details");
+    });
+
+    test("the script itself: a dry run on an empty database creates nothing, the real run creates all", async () => {
+        const [host] = mongoose.connection.getClient().options.hosts;
+        const db = mongoose.connection.useDb("migrate_script_test").db;
+        const script = fileURLToPath(new URL("../src/db/migrateIndexes.js", import.meta.url));
+        const runScript = async (...args) => (await promisify(execFile)(process.execPath, [script, ...args], {
+            env: { ...process.env, MONGODB_URI: `mongodb://${host}/migrate_script_test?directConnection=true` },
+        })).stdout;
+        const collections = async () => (await db.listCollections().toArray()).length;
+
+        const dry = await runScript("--dry-run");
+        assert.equal(await collections(), 0);
+        assert.match(dry, /Purchase:\n {2}CREATE/);
+        assert.match(dry, /LoginAttempt:\n {2}CREATE/);
+
+        await runScript();
+        assert.equal(await collections(), INDEX_MODELS.length);
+        assert.match(await runScript("--dry-run"), /Total: create 0, drop 0, blocked 0/);
     });
 });

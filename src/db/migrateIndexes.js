@@ -125,7 +125,10 @@ import { migrateIndexes } from "./migrationPlan.js";
 
 const dryRun = process.argv.includes("--dry-run");
 
-await mongoose.connect(process.env.MONGODB_URI);
+// Without these, connecting alone starts building every collection and index in
+// the background: the dry run would change the database, and a real run would
+// change it before the duplicate check.
+await mongoose.connect(process.env.MONGODB_URI, { autoIndex: false, autoCreate: false });
 try {
     const applied = await migrateIndexes({ dryRun });
     if (!dryRun && !applied) process.exitCode = 1;
