@@ -315,6 +315,8 @@ const catalogOf = async (who, branch, q = "") => ok(await who.api.get(`/pos/cata
 const SHORT = "&customers=short";
 
 describe("GET /pos/catalog", () => {
+    // These read the older app's answer by today's clock, so they end with it.
+    const olderAppEnded = Date.now() >= OLD_CATALOG_UNTIL.getTime() && "older apps are no longer served";
     const shortRow = (c, name, phoneLast3) =>
         ({ _id: id(c), id: id(c), name, phoneLast3, otherBranch: true, balanceHidden: true });
     const fullRow = (c, name, phone, balance) => ({ id: id(c), name, phone, balance });
@@ -340,7 +342,7 @@ describe("GET /pos/catalog", () => {
         assert.equal((await ctx.api.get(`/pos/catalog?branchId=${id(b1)}&customers=long`)).status, 400);
     });
 
-    test("an older app: as today, until OLD_CATALOG_UNTIL; from then no other branches' customers", async () => {
+    test("an older app: as today, until OLD_CATALOG_UNTIL; from then no other branches' customers", { skip: olderAppEnded }, async () => {
         const { ctx, b1, own, other, cashier } = await shop();
         const today = await catalogOf(cashier, b1);
         assert.equal("customersForm" in today, false);
@@ -365,7 +367,7 @@ describe("GET /pos/catalog", () => {
 
     // Refreshes a saved copy after each change and compares it with a fresh full load.
     for (const q of [SHORT, ""]) {
-        test(`a saved copy follows every change by \`since\` alone (${q || "older app"})`, async () => {
+        test(`a saved copy follows every change by \`since\` alone (${q || "older app"})`, { skip: !q && olderAppEnded }, async () => {
             const { ctx, b1, b2, own, other, cashier } = await shop();
             let d = await catalogOf(cashier, b1, q);
             let saved = merge({}, d);

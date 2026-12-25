@@ -8,13 +8,13 @@ import { disabledFeatures } from "../utils/features.js";
 import { phoneLast3, sharesCustomers } from "./customerSharingService.js";
 
 /**
- * SET THIS AT RELEASE: 30 days after the app that asks for customers=short goes
- * live, e.g. new Date("2027-02-15T00:00:00+05:00"). Until then older apps still
+ * 30 days after the app that asks for customers=short goes live (25 Dec 2026).
+ * If that release is later, move this date with it. Until then older apps still
  * get the phone and balance of every branch's customers, so that leak is NOT
  * closed. From this moment they get no customers of other branches at all: a
  * missing customer is safer than an old app showing "owes Rs 0".
  */
-export const OLD_CATALOG_UNTIL = new Date("2099-01-01T00:00:00+05:00");
+export const OLD_CATALOG_UNTIL = new Date("2027-01-25T00:00:00+05:00");
 
 /**
  * Everything the Counter needs to sell offline in one branch.
