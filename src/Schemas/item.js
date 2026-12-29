@@ -47,6 +47,11 @@ const itemSchema = new mongoose.Schema({
         // or a dedicated validation layer, not here, so it can be bypassed by
         // privileged roles (e.g. superAdmin) without touching the schema.
     },
+    // "Rate changes daily" (tomatoes, chicken). Absent = fixed price, so no default.
+    dailyRate: { type: Boolean },
+    // "YYYY-MM-DD" in Pakistan: the day this rate was last set or kept.
+    // Daily products only; the past rates are in RateSheet.
+    rateDay: { type: String },
     reorderLevel: {
         type: Number,
         default: 0,
@@ -85,6 +90,12 @@ itemSchema.index(
 itemSchema.index(
     { organizationId: 1, clientRequestId: 1 },
     { unique: true, partialFilterExpression: { clientRequestId: { $type: "string" } } }
+);
+// The daily products of a shop, by name (GET /rates). Fixed products stay outside
+// the index. A query must filter on dailyRate: true to use it.
+itemSchema.index(
+    { organizationId: 1, name: 1 },
+    { partialFilterExpression: { dailyRate: true } }
 );
 
 // Pre-save hook — intentionally left with no sellingPrice > costPrice enforcement.

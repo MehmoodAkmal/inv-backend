@@ -111,6 +111,15 @@
  *      no index.)
  *     No backfill: older stock in has no bill. Run --dry-run first; it should
  *     list only these. Run it BEFORE the backend goes live.
+ *   - Daily rates (Dec 2026): new RateSheet collection, RateSheet is new to this
+ *     list. Two new indexes, nothing dropped:
+ *       RateSheet { organizationId, createdAt: -1 }
+ *       Item      { organizationId, name } partial { dailyRate: true }
+ *     (the new optional Item fields dailyRate and rateDay have no default:
+ *      without them a product has a fixed price.)
+ *     No backfill. Run --dry-run first; it should list only these, plus those of
+ *     an earlier release that was not migrated yet. Without them the feature is
+ *     right, only slower.
  *
  * Mongoose's syncIndexes() drops indexes that are no longer in the schema
  * and creates the missing ones. Run with --dry-run first and check that

@@ -81,7 +81,7 @@ export const addStock = async (req, res) => {
         const data = await stockService.addStock({
             ...value, supplierId: value.supplierId || null, paidFromAccountId: value.paidFromAccountId || null,
             disabledFeatures: req.disabledFeatures,
-            organizationId, userId, idempotencyKey: getIdempotencyKey(req), viewer,
+            organizationId, userId, role, idempotencyKey: getIdempotencyKey(req), viewer,
         });
 
         const { replayed, ...all } = data;

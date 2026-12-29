@@ -37,7 +37,7 @@ export const createPurchase = async (req, res) => {
         const { purchase, supplier, replayed } = await purchaseService.createPurchase({
             ...value, branchId: resolveBranch(req, value.branchId, "add stock to"),
             supplierId: value.supplierId || null, paidFromAccountId: value.paidFromAccountId || null,
-            organizationId, userId, viewer, seesSuppliers: shown,
+            organizationId, userId, role: req.user.role, viewer, seesSuppliers: shown,
             disabledFeatures: req.disabledFeatures, idempotencyKey: getIdempotencyKey(req),
         });
         const data = maySee(viewer, purchase)

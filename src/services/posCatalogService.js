@@ -17,6 +17,13 @@ import { phoneLast3, sharesCustomers } from "./customerSharingService.js";
 export const OLD_CATALOG_UNTIL = new Date("2027-01-25T00:00:00+05:00");
 
 /**
+ * A rate is stamped (updatedAt) a moment before its transaction is saved. A
+ * catalog read in between misses it, and the next `since` is already later. So
+ * daily products are looked up this much further back (at worst sent twice).
+ */
+const RATE_LOOK_BACK_MS = 10_000;
+
+/**
  * Everything the Counter needs to sell offline in one branch.
  *
  * Full (no `since`): every active item with its stock in the branch, every
@@ -71,7 +78,13 @@ export async function buildCatalog({ organizationId, branch, since = null, short
     ]);
 
     const itemFilter = { organizationId, isActive: true };
-    if (since) itemFilter.$or = [changed, { _id: { $in: changedStockItemIds } }];
+    if (since) {
+        itemFilter.$or = [
+            changed,
+            { _id: { $in: changedStockItemIds } },
+            { dailyRate: true, updatedAt: { $gte: new Date(since.getTime() - RATE_LOOK_BACK_MS) } },
+        ];
+    }
     const items = await Item.find(itemFilter)
         .select("name sku barcode unit sellingPrice categoryId reorderLevel")
         .sort({ name: 1 })

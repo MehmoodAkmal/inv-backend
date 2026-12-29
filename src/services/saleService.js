@@ -10,7 +10,8 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_MIN } from "../utils/quantity.js";
 import Organization from "../Schemas/organization.js";
-import { assertDiscountRules, assertNotBelowCost } from "./discountRules.js";
+import { assertDiscountRules, assertNotBelowCost, lineFloor } from "./discountRules.js";
+import { ratesInForce, samePrice } from "./rateService.js";
 import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
@@ -325,7 +326,21 @@ async function createSaleInSession(input, session) {
 
     let anyShort = false;
     let anyPriceChanged = false;
-    let totalCost = 0;
+    let floor = 0; // what the sale must bring in, see lineFloor
+
+    // When an offline sale was really made, also when a closed month moved it.
+    const soldAt = offline ? timing?.soldAtOriginal ?? timing?.createdAt : null;
+    // Daily products sold at another rate than today's: was it right at that
+    // time? One query, only when there is such a line.
+    const olderRateIds = soldAt && !isOwner
+        ? items.filter((l) => {
+            const item = itemMap.get(l.itemId.toString());
+            return item.dailyRate === true && !samePrice(l.sellingPrice, item.sellingPrice);
+        }).map((l) => l.itemId.toString())
+        : [];
+    const olderRates = olderRateIds.length
+        ? await ratesInForce({ organizationId, itemIds: olderRateIds, soldAt, session })
+        : new Map();
 
     for (const [lineIndex, line] of items.entries()) {
         const item = itemMap.get(line.itemId.toString());
@@ -333,8 +348,11 @@ async function createSaleInSession(input, session) {
 
         // Price rights: online, a different price is refused; offline the
         // counter may have charged an older cached price, so the sale is kept
-        // and flagged with the server's current price for review.
-        const priceChanged = !canEditPrice && round2(line.sellingPrice) !== round2(item.sellingPrice);
+        // and flagged with the server's current price for review. A daily rate
+        // that was right when the sale was made is not another price.
+        const atRate = samePrice(line.sellingPrice, item.sellingPrice)
+            || Boolean(olderRates.get(String(item._id))?.some((rate) => samePrice(rate, line.sellingPrice)));
+        const priceChanged = !canEditPrice && !atRate;
         if (priceChanged && !offline) {
             throw new AppError(
                 403,
@@ -353,7 +371,13 @@ async function createSaleInSession(input, session) {
         const shortQty = taken.short;
         if (shortQty > 0) anyShort = true;
         const lineCost = taken.totalCost + round2(shortQty * item.costPrice);
-        totalCost += lineCost;
+        const lineTotal = lineAmount(qty, line.sellingPrice);
+        // At the owner's rate the line's own total is used, so rounding can
+        // never refuse a plain sale.
+        floor += lineFloor({
+            item, cost: lineCost,
+            rateAmount: atRate ? lineTotal : lineAmount(qty, item.sellingPrice),
+        });
 
         saleItems.push({
             itemId: item._id,
@@ -361,7 +385,7 @@ async function createSaleInSession(input, session) {
             quantity: qty,
             sellingPrice: line.sellingPrice,
             costPriceAtSale: round2(lineCost / qty),
-            lineTotal: lineAmount(qty, line.sellingPrice),
+            lineTotal,
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
             ...(priceChanged ? { listPrice: round2(item.sellingPrice) } : {}),
@@ -383,13 +407,13 @@ async function createSaleInSession(input, session) {
         }
     }
 
-    // Below cost (FIFO cost of what was taken): refused online for non-owners
+    // Below cost (FIFO cost of what was taken, or the owner's rate for a daily
+    // product priced at a loss): refused online for non-owners
     // (the transaction rolls the stock back), flagged offline.
-    const belowCost = assertNotBelowCost({ role, totalAmount, totalCost, offline });
+    const belowCost = assertNotBelowCost({ role, totalAmount, totalCost: floor, offline });
     // Made before a stock count that is already approved: these goods are now
     // taken off twice. Offline sales with a time only (one query); a sale that
     // arrives before the approval is handled there instead.
-    const soldAt = offline ? timing?.soldAtOriginal ?? timing?.createdAt : null;
     const countedAt = soldAt
         ? await countedAfter({ organizationId, branchId, itemIds: [...itemMap.keys()], soldAt, session })
         : new Map();

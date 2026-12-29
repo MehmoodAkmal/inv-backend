@@ -6,6 +6,8 @@ import { requireActiveBranch } from "./inventoryCore.js";
 import { addStockInSession } from "./stockService.js";
 import { assertQtyForUnit } from "../utils/quantity.js";
 import { byKey } from "../utils/requestKey.js";
+import { todayLocal } from "../utils/period.js";
+import { changedRate, recordRates, samePrice, toRate } from "./rateService.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -81,12 +83,74 @@ export const PRICE_BELOW_COST_MESSAGE = "Selling price can't be lower than cost 
 /**
  * A product may not sell below what it costs (equal is fine). Used when a
  * product is created or its prices are edited — never on stock in, where a
- * supplier raising the cost is real and must not block the stock.
+ * supplier raising the cost is real and must not block the stock, and never for
+ * a daily product, whose rate the owner may set at a loss.
  */
 export function assertPriceNotBelowCost({ costPrice, sellingPrice }) {
     if (typeof costPrice === "number" && typeof sellingPrice === "number" && sellingPrice < costPrice) {
         throw new AppError(400, PRICE_BELOW_COST_MESSAGE, { code: "BUSINESS_RULE", field: "sellingPrice" });
     }
+}
+
+const OWNER_SWITCHES_MESSAGE = "Only the owner can turn \"Rate changes daily\" on or off";
+
+/** 403 on dailyRate for anyone but the owner. */
+export function assertMaySwitchDailyRate(role) {
+    if (role !== "admin") throw new AppError(403, OWNER_SWITCHES_MESSAGE, { code: "BUSINESS_RULE", field: "dailyRate" });
+}
+
+/**
+ * Save an edit of a product that is, or becomes, a daily one. The product is
+ * read again inside the transaction, so a rate saved at the same moment is never
+ * overwritten by an older decision. `set` and `unset` are the checked changes.
+ *
+ *  - another price (or any price sent while the option is switched on) is
+ *    today's rate: rateDay and the history are saved with it;
+ *  - switched on without a price: no rateDay, so today's rate still has to be set;
+ *  - switched off: rateDay is removed, so it can't be wrong when the option is
+ *    switched on again, and the price must not be below cost any more.
+ */
+export async function updateDailyItem({ organizationId, userId, role, itemId, set, unset = {} }) {
+    return runInTransaction(async (session) => {
+        const item = await Item.findOne({ _id: itemId, organizationId }).session(session).lean();
+        if (!item) throw new AppError(404, "Item not found");
+
+        const wasDaily = item.dailyRate === true;
+        const isDaily = set.dailyRate ?? wasDaily;
+        if (isDaily !== wasDaily) assertMaySwitchDailyRate(role);
+
+        const { sellingPrice, ...changes } = set;
+        const remove = { ...unset };
+        const day = todayLocal();
+        let rate;
+        if (isDaily) {
+            rate = wasDaily
+                ? changedRate({ role, item, price: sellingPrice })
+                : sellingPrice === undefined ? undefined : toRate(sellingPrice);
+            if (rate !== undefined) Object.assign(changes, { sellingPrice: rate, rateDay: day });
+            else if (!wasDaily) remove.rateDay = 1;
+        } else {
+            const costPrice = set.costPrice ?? item.costPrice;
+            const newPrice = sellingPrice ?? item.sellingPrice;
+            if (wasDaily || costPrice !== item.costPrice || !samePrice(newPrice, item.sellingPrice)) {
+                assertPriceNotBelowCost({ costPrice, sellingPrice: newPrice });
+            }
+            if (sellingPrice !== undefined) changes.sellingPrice = sellingPrice;
+            remove.rateDay = 1;
+        }
+
+        const updated = await Item.findOneAndUpdate(
+            { _id: itemId, organizationId },
+            { $set: changes, ...(Object.keys(remove).length ? { $unset: remove } : {}) },
+            { returnDocument: "after", runValidators: true, session }
+        ).populate("categoryId", "name");
+        if (rate !== undefined) {
+            await recordRates(session, {
+                organizationId, userId, day, lines: [{ item: { ...item, name: updated.name }, rate }],
+            });
+        }
+        return updated;
+    });
 }
 
 /**
@@ -113,7 +177,7 @@ export async function createItem(input) {
     }
 
     // After the replay check, so a retried key still returns the first item.
-    assertPriceNotBelowCost(input.data);
+    if (input.data.dailyRate !== true) assertPriceNotBelowCost(input.data);
 
     try {
         const result = await runInTransaction((session) => createInSession(input, session));
@@ -201,12 +265,21 @@ async function createInSession(input, session) {
         assertQtyForUnit(value.unit || "piece", row.quantity, { field: `openingStock.${i}.quantity`, itemName: value.name });
     }
 
+    // A daily product starts with today's rate; a fixed one stores neither field.
+    if (value.dailyRate === true) Object.assign(value, { sellingPrice: toRate(value.sellingPrice), rateDay: todayLocal() });
+    else delete value.dailyRate;
+
     const [item] = await Item.create([{
         ...value,
         sku,
         organizationId,
         ...(idempotencyKey ? { clientRequestId: idempotencyKey } : {}),
     }], { session });
+    if (item.dailyRate === true) {
+        await recordRates(session, {
+            organizationId, userId, day: item.rateDay, lines: [{ item: { _id: item._id, name: item.name }, rate: item.sellingPrice }],
+        });
+    }
 
     const results = [];
     for (const row of openingStock) {
