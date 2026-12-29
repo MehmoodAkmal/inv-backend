@@ -59,7 +59,18 @@ export function assertDiscountRules({ role, org, subtotal, discount, totalAmount
 }
 
 /**
+ * What one line must at least bring in: its FIFO cost. For a daily product
+ * (plans/daily-rates.md section 4) the smaller of that and the line at the
+ * owner's rate, so staff may sell it at a loss the owner chose, but no lower.
+ * A price of 0 is a rate nobody set yet, so there the full cost counts.
+ */
+export const lineFloor = ({ item, cost, rateAmount }) => (
+    item.dailyRate === true && item.sellingPrice > 0 ? Math.min(cost, rateAmount) : cost
+);
+
+/**
  * Below-cost check (needs the FIFO cost, so it runs after stock is taken).
+ * `totalCost` is the sum of lineFloor, not always the real cost.
  * Returns true when an OFFLINE non-owner sale should be flagged "below_cost".
  */
 export function assertNotBelowCost({ role, totalAmount, totalCost, offline }) {

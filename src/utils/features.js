@@ -83,6 +83,7 @@ export const CORE_ROUTES = Object.freeze(new Set([
     "POST /categories", "POST /categories/bulk", "GET /categories",
     "PUT /categories/:id", "DELETE /categories/:id",
     "GET /items/generate-sku", "POST /items", "GET /items", "PUT /items/:id", "DELETE /items/:id",
+    "GET /rates", "PUT /rates", "GET /rates/history",
     "POST /stock/add", "GET /stock", "GET /stock/batches", "GET /stock/movements",
     "GET /stock/batches/:batchId/reverse-check", "POST /stock/batches/:batchId/reverse",
     // A shop without Suppliers still buys stock

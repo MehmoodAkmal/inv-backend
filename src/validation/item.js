@@ -12,6 +12,7 @@ export const createItemSchema = joi.object({
     costPrice: joi.number().min(0).required(),
     sellingPrice: joi.number().min(0).required(),
     reorderLevel: joi.number().min(0).default(0),
+    dailyRate: joi.boolean().optional(), // "Rate changes daily": only the owner may switch it
     // Stock the shop already has, added in the same transaction as the item
     // (same rules as POST /stock/add: any positive quantity).
     openingStock: joi.array().max(50).items(joi.object({
@@ -33,4 +34,5 @@ export const updateItemSchema = joi.object({
     sellingPrice: joi.number().min(0).optional(),
     reorderLevel: joi.number().min(0).optional(),
     isActive: joi.boolean().optional(),
+    dailyRate: joi.boolean().optional(),
 }).min(1);

@@ -62,6 +62,7 @@ export const createItem = async (req, res) => {
 
         const { organizationId, role, id: userId } = req.user;
         const { openingStock = [], ...data } = value;
+        if (data.dailyRate === true) itemService.assertMaySwitchDailyRate(role);
 
         if (openingStock.length > 0 && role !== "admin") {
             const perms = req.permissions
@@ -206,7 +207,7 @@ export const updateItem = async (req, res) => {
         if (error) return failValidation(res, error);
 
         const { id } = req.params;
-        const organizationId = req.user.organizationId;
+        const { organizationId, role, id: userId } = req.user;
 
         // Ownership check
         const item = await Item.findOne({ _id: id, organizationId });
@@ -214,10 +215,15 @@ export const updateItem = async (req, res) => {
             return res.status(404).json({ success: false, message: "Item not found" });
         }
 
+        // "Off" for a fixed product changes nothing. A product that is, or
+        // becomes, a daily one has its own price rules: updateDailyItem.
+        if (value.dailyRate === false && item.dailyRate !== true) delete value.dailyRate;
+        const daily = item.dailyRate === true || value.dailyRate === true;
+
         // Selling price can't go below cost — but only checked when a price
         // actually changes, so a legacy product already selling below cost
         // can still be renamed or re-categorised.
-        if (value.costPrice !== undefined || value.sellingPrice !== undefined) {
+        if (!daily && (value.costPrice !== undefined || value.sellingPrice !== undefined)) {
             const newCost = value.costPrice ?? item.costPrice;
             const newSell = value.sellingPrice ?? item.sellingPrice;
             const priceChanged = newCost !== item.costPrice || newSell !== item.sellingPrice;
@@ -273,11 +279,15 @@ export const updateItem = async (req, res) => {
             }
         }
 
-        const updated = await Item.findByIdAndUpdate(
-            id,
+        // dailyRate in the filter: the owner may have switched it on since the
+        // product was read above, and then its price is not this person's to change.
+        const saved = daily ? null : await Item.findOneAndUpdate(
+            { _id: id, organizationId, dailyRate: { $ne: true } },
             { $set: value, ...(unset ? { $unset: unset } : {}) },
             { returnDocument: "after", runValidators: true }
         ).populate("categoryId", "name");
+        const updated = saved
+            ?? await itemService.updateDailyItem({ organizationId, userId, role, itemId: id, set: value, unset });
 
         return res.status(200).json({
             success: true,
@@ -286,8 +296,7 @@ export const updateItem = async (req, res) => {
         });
     } catch (error) {
         if (error.code === 11000) return sendDuplicateItem(res, error);
-        console.error("updateItem error:", error);
-        return res.status(500).json({ success: false, message: "An unexpected error occurred" });
+        return sendError(res, error, "updateItem");
     }
 };
 

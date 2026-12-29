@@ -8,6 +8,8 @@ import { AppError, round2 } from "../utils/transaction.js";
 import { addStockTotals, saveMovements } from "./inventoryCore.js";
 import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { recordPurchase } from "./supplierService.js";
+import { changedRate, recordRates } from "./rateService.js";
+import { todayLocal } from "../utils/period.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { postMany } from "./ledger/postingService.js";
 import { stockInDraft } from "./ledger/rules.js";
@@ -111,6 +113,8 @@ function splitPaid(amounts, paid) {
  * does not depend on the number of lines.
  *
  *   paidAmount  paid to the supplier for all lines together, see splitPaid
+ *   role        of the person: only the owner ("admin") may change the price of a
+ *               daily product, and that price is then today's rate
  *   lotKey      the Idempotency-Key fields of a lot, for POST /stock/add
  *   bill        { _id, number }: the lines are a purchase bill. Its _id goes on
  *               the lots and supplier rows, its number in their notes, and an
@@ -123,7 +127,7 @@ function splitPaid(amounts, paid) {
  */
 export async function receiveLinesInSession(input, session) {
     const {
-        organizationId, userId, branchId, supplierId = null, paidAmount, paidFromAccountId = null, note, opening = false,
+        organizationId, userId, role, branchId, supplierId = null, paidAmount, paidFromAccountId = null, note, opening = false,
         lotKey = {}, bill = null,
     } = input;
     const lines = input.lines.map((l) => ({ ...l, quantity: roundQty(l.quantity) }));
@@ -141,7 +145,7 @@ export async function receiveLinesInSession(input, session) {
     }
 
     const items = new Map((await Item.find({ _id: { $in: lines.map((l) => l.itemId) }, organizationId, isActive: true })
-        .select("name unit costPrice sellingPrice").session(session).lean()).map((item) => [String(item._id), item]));
+        .select("name unit costPrice sellingPrice dailyRate").session(session).lean()).map((item) => [String(item._id), item]));
     for (const [i, line] of lines.entries()) {
         line.item = items.get(String(line.itemId).toLowerCase());
         if (!line.item) throw refuse(bill ? "This product was not found or is switched off" : "Invalid item", `lines.${i}.itemId`);
@@ -153,6 +157,11 @@ export async function receiveLinesInSession(input, session) {
         }
         line.cost = line.costPrice !== undefined ? Number(line.costPrice) : line.item.costPrice;
         line.amount = lineAmount(line.quantity, line.cost);
+        if (line.item.dailyRate === true) {
+            line.rate = changedRate({
+                role, item: line.item, price: line.sellingPrice, field: bill ? `lines.${i}.sellingPrice` : "sellingPrice",
+            });
+        }
     }
 
     const branch = await Branch.findOne({ _id: branchId, organizationId, isActive: true }).session(session).lean();
@@ -201,14 +210,19 @@ export async function receiveLinesInSession(input, session) {
 
     const stocks = await addStockTotals({ ...ids, lines, session });
 
-    const newPrices = lines.flatMap(({ item, cost, costPrice, sellingPrice }) => {
+    const newRates = lines.filter((l) => l.rate !== undefined);
+    const day = newRates.length ? todayLocal() : null;
+    const newPrices = lines.flatMap(({ item, cost, costPrice, sellingPrice, rate }) => {
+        const newSelling = item.dailyRate === true ? rate : sellingPrice;
         const set = {
             ...(costPrice !== undefined && cost !== item.costPrice ? { costPrice: cost } : {}),
-            ...(sellingPrice !== undefined && Number(sellingPrice) !== item.sellingPrice ? { sellingPrice: Number(sellingPrice) } : {}),
+            ...(newSelling !== undefined && Number(newSelling) !== item.sellingPrice ? { sellingPrice: Number(newSelling) } : {}),
+            ...(rate !== undefined ? { rateDay: day } : {}),
         };
         return Object.keys(set).length ? { updateOne: { filter: { _id: item._id, organizationId }, update: { $set: set } } } : [];
     });
     if (newPrices.length) await Item.bulkWrite(newPrices, { session });
+    await recordRates(session, { organizationId, userId, day, lines: newRates });
 
     let owed = null;
     if (supplier) {
