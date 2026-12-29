@@ -10,7 +10,9 @@ import { AppError, runInTransaction, round2 } from "../utils/transaction.js";
 import { localDateString } from "../utils/period.js";
 import { assertQtyForUnit, roundQty, lineAmount, QTY_MIN } from "../utils/quantity.js";
 import Organization from "../Schemas/organization.js";
-import { assertDiscountRules, assertNotBelowCost, lineFloor } from "./discountRules.js";
+import {
+    assertDiscountRules, assertNotBelowCost, assertNotBelowLowest, assertPriceGiven, checkOpenLine, lineAtLowest, lineFloor, lineLowest,
+} from "./discountRules.js";
 import { ratesInForce, samePrice } from "./rateService.js";
 import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
@@ -265,6 +267,16 @@ async function createSaleInSession(input, session) {
         return roundQty(l.quantity);
     });
 
+    // An open product has no price until the seller types one. Before the
+    // discount rules, which would call a sale of 0 "free".
+    const isOpen = (l) => itemMap.get(l.itemId.toString()).openPrice === true;
+    const hasOpen = items.some(isOpen);
+    if (hasOpen && !offline) {
+        for (const [index, l] of items.entries()) {
+            if (isOpen(l)) assertPriceGiven({ item: itemMap.get(l.itemId.toString()), index, price: l.sellingPrice });
+        }
+    }
+
     // ── Customer ───────────────────────────────────────────────────────────
     let customer = null;
     if (customerId) {
@@ -297,7 +309,9 @@ async function createSaleInSession(input, session) {
         ? await Organization.findById(organizationId)
             .select("discountLimitManager discountLimitCashier").session(session).lean()
         : null;
-    const discountReasons = assertDiscountRules({
+    // Offline, nothing but open lines at 0: no price was given, not a discount.
+    const noPriceGiven = offline && subtotal <= 0 && items.every(isOpen);
+    const discountReasons = noPriceGiven ? [] : assertDiscountRules({
         role, org: discountOrg, subtotal, discount, totalAmount, offline,
     });
 
@@ -327,6 +341,9 @@ async function createSaleInSession(input, session) {
     let anyShort = false;
     let anyPriceChanged = false;
     let floor = 0; // what the sale must bring in, see lineFloor
+    let lowest = 0; // the same with the lowest prices of open products, see lineLowest
+    let priceLow = false;
+    let openBelowCost = false;
 
     // When an offline sale was really made, also when a closed month moved it.
     const soldAt = offline ? timing?.soldAtOriginal ?? timing?.createdAt : null;
@@ -352,7 +369,9 @@ async function createSaleInSession(input, session) {
         // that was right when the sale was made is not another price.
         const atRate = samePrice(line.sellingPrice, item.sellingPrice)
             || Boolean(olderRates.get(String(item._id))?.some((rate) => samePrice(rate, line.sellingPrice)));
-        const priceChanged = !canEditPrice && !atRate;
+        // The price of an open product is the seller's to agree.
+        const open = item.openPrice === true;
+        const priceChanged = !open && !canEditPrice && !atRate;
         if (priceChanged && !offline) {
             throw new AppError(
                 403,
@@ -374,10 +393,19 @@ async function createSaleInSession(input, session) {
         const lineTotal = lineAmount(qty, line.sellingPrice);
         // At the owner's rate the line's own total is used, so rounding can
         // never refuse a plain sale.
-        floor += lineFloor({
+        const lineMin = lineFloor({
             item, cost: lineCost,
             rateAmount: atRate ? lineTotal : lineAmount(qty, item.sellingPrice),
         });
+        floor += lineMin;
+        if (hasOpen) lowest += lineLowest({ item, quantity: qty, cost: lineCost, floor: lineMin });
+        if (open) {
+            const low = checkOpenLine({
+                role, item, index: lineIndex, quantity: qty, price: line.sellingPrice, lineTotal, cost: lineCost, offline,
+            });
+            if (low.priceLow) priceLow = true;
+            if (low.belowCost) openBelowCost = true;
+        }
 
         saleItems.push({
             itemId: item._id,
@@ -389,6 +417,8 @@ async function createSaleInSession(input, session) {
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
             ...(priceChanged ? { listPrice: round2(item.sellingPrice) } : {}),
+            ...(open && item.sellingPrice > 0 ? { usualPrice: round2(item.sellingPrice) } : {}),
+            ...(open && lineTotal < lineAtLowest({ item, quantity: qty }) ? { lowestPrice: round2(item.minPrice) } : {}),
         });
 
         if (taken.taken > 0) {
@@ -410,7 +440,14 @@ async function createSaleInSession(input, session) {
     // Below cost (FIFO cost of what was taken, or the owner's rate for a daily
     // product priced at a loss): refused online for non-owners
     // (the transaction rolls the stock back), flagged offline.
-    const belowCost = assertNotBelowCost({ role, totalAmount, totalCost: floor, offline });
+    let belowCost;
+    if (hasOpen) {
+        const low = assertNotBelowLowest({
+            role, subtotal, totalAmount, totalCost: floor, totalLowest: lowest, flagged: priceLow || openBelowCost, offline,
+        });
+        belowCost = openBelowCost || low.belowCost;
+        priceLow ||= low.priceLow;
+    } else belowCost = assertNotBelowCost({ role, totalAmount, totalCost: floor, offline });
     // Made before a stock count that is already approved: these goods are now
     // taken off twice. Offline sales with a time only (one query); a sale that
     // arrives before the approval is handled there instead.
@@ -422,6 +459,7 @@ async function createSaleInSession(input, session) {
         ...(anyPriceChanged ? ["price_changed"] : []),
         ...(afterDayClose ? ["day_closed"] : []),
         ...discountReasons,
+        ...(priceLow ? ["price_low"] : []),
         ...(belowCost ? ["below_cost"] : []),
         ...(timing?.lateSync ? ["late_sync"] : []),
         ...place.reasons,
@@ -535,7 +573,7 @@ export async function incrementBalance(customerId, organizationId, delta, sessio
 export const REVIEW_RESOLUTIONS = ["stock_corrected", "accepted", "stock_put_back"];
 
 /** Only the owner decides a sale with one of these reasons. */
-export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "other_branch", "other_branch_customer", SOLD_BEFORE_COUNT];
+export const OWNER_ONLY_REASONS = ["discount_high", "below_cost", "price_low", "other_branch", "other_branch_customer", SOLD_BEFORE_COUNT];
 
 /**
  * Record the review decision on a sale flagged needsReview. Only a pending

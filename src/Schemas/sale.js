@@ -56,6 +56,10 @@ const saleItemSchema = new mongoose.Schema({
         // synced, stored when the counter charged a different price and the
         // seller had no right to change prices (sale flagged for review).
     },
+    // Open-price products only (Item.openPrice). No defaults: other lines and
+    // old sales store neither field.
+    usualPrice:  { type: Number },  // the usual price when saved; absent = none
+    lowestPrice: { type: Number },  // only when the line was sold below it
     shortQuantity: {
         type: Number,
         default: 0,
@@ -193,7 +197,8 @@ const saleSchema = new mongoose.Schema({
     // Offline sales to check: sold more than the branch had (short_stock),
     // charged a price the seller may not set (price_changed), landed on a
     // day that was already closed (day_closed, see afterDayClose), broke a
-    // discount rule (discount_high, below_cost), arrived more than 7 days
+    // discount rule (discount_high, below_cost), sold an open-price product
+    // below its lowest price or at 0 (price_low), arrived more than 7 days
     // late (late_sync), was sold in a branch that is not the seller's own
     // (other_branch) or in a branch that is closed now (branch_closed), gave
     // credit to another branch's customer while the shop does not share
@@ -206,7 +211,7 @@ const saleSchema = new mongoose.Schema({
             enum: [
                 "short_stock", "price_changed", "day_closed", "discount_high", "below_cost",
                 "late_sync", "other_branch", "branch_closed", "sold_before_count",
-                "other_branch_customer",
+                "other_branch_customer", "price_low",
             ],
         }],
         default: undefined,

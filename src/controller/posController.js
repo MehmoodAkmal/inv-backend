@@ -9,9 +9,11 @@ const catalogQuerySchema = joi.object({
     since:    joi.date().iso().optional(),
     // The form an app from Phase 11 on asks for; absent = an older app.
     customers: joi.string().valid("short").optional(),
+    // The form an app that knows open prices asks for; absent = an older app.
+    prices: joi.string().valid("open").optional(),
 });
 
-// GET /pos/catalog?branchId&since&customers=short — documented in routes/posRoutes.js
+// GET /pos/catalog?branchId&since&customers=short&prices=open — documented in routes/posRoutes.js
 export const getCatalog = async (req, res) => {
     try {
         const { error, value } = catalogQuerySchema.validate(req.query);
@@ -23,7 +25,10 @@ export const getCatalog = async (req, res) => {
             .select("name address phone").lean();
         if (!branch) throw new AppError(400, "Branch not found or inactive");
 
-        const data = await buildCatalog({ organizationId, branch, since: value.since ?? null, short: value.customers === "short" });
+        const data = await buildCatalog({
+            organizationId, branch, since: value.since ?? null,
+            short: value.customers === "short", openPrices: value.prices === "open",
+        });
         return res.status(200).json({ success: true, message: "Catalog fetched", data });
     } catch (err) {
         return sendError(res, err, "getCatalog");

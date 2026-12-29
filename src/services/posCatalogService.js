@@ -19,9 +19,12 @@ export const OLD_CATALOG_UNTIL = new Date("2027-01-25T00:00:00+05:00");
 /**
  * A rate is stamped (updatedAt) a moment before its transaction is saved. A
  * catalog read in between misses it, and the next `since` is already later. So
- * daily products are looked up this much further back (at worst sent twice).
+ * daily and open products are looked up this much further back (at worst sent twice).
  */
 const RATE_LOOK_BACK_MS = 10_000;
+
+/** An open product without a usual price (plans/open-price.md): the seller types it. */
+const noPrice = (item) => item.openPrice === true && !(item.sellingPrice > 0);
 
 /**
  * Everything the Counter needs to sell offline in one branch.
@@ -43,11 +46,16 @@ const RATE_LOOK_BACK_MS = 10_000;
  * lists the ones this branch should no longer have (moved to another branch,
  * sharing or udhaar switched off, the date passed).
  *
+ * Open products: `openPrices` (the new app) gets openPrice and minPrice on every
+ * item. An older app would sell a product without a price at Rs 0, so it never
+ * gets one: it is left out, and every delta lists it in `deactivated.items`, so
+ * it also leaves a copy that was saved while it still had a price.
+ *
  * The client stores `serverTime` and sends it back as `since` next time;
  * serverTime is taken before reading, so nothing written during the read is
  * missed (at worst it is sent twice).
  */
-export async function buildCatalog({ organizationId, branch, since = null, short = false, now = new Date() }) {
+export async function buildCatalog({ organizationId, branch, since = null, short = false, openPrices = false, now = new Date() }) {
     const branchId = branch._id;
     const serverTime = now;
     const changed = since ? { updatedAt: { $gte: since } } : {};
@@ -82,13 +90,16 @@ export async function buildCatalog({ organizationId, branch, since = null, short
         itemFilter.$or = [
             changed,
             { _id: { $in: changedStockItemIds } },
-            { dailyRate: true, updatedAt: { $gte: new Date(since.getTime() - RATE_LOOK_BACK_MS) } },
+            ...["dailyRate", "openPrice"].map((type) => (
+                { [type]: true, updatedAt: { $gte: new Date(since.getTime() - RATE_LOOK_BACK_MS) } }
+            )),
         ];
     }
-    const items = await Item.find(itemFilter)
-        .select("name sku barcode unit sellingPrice categoryId reorderLevel")
+    const found = await Item.find(itemFilter)
+        .select("name sku barcode unit sellingPrice openPrice minPrice categoryId reorderLevel")
         .sort({ name: 1 })
         .lean();
+    const items = openPrices ? found : found.filter((i) => !noPrice(i));
 
     const qty = new Map(stockRows.map((s) => [String(s.itemId), s.quantity]));
     const categoryName = new Map(categories.map((c) => [String(c._id), c.name]));
@@ -98,7 +109,9 @@ export async function buildCatalog({ organizationId, branch, since = null, short
         // Customers this branch should not have (any more), on top of the inactive ones.
         const notForThisBranch = noCustomers ? customerChanged : { branchId: { $ne: branchId }, ...customerChanged };
         const [items_, customers_, categories_] = await Promise.all([
-            Item.find({ organizationId, isActive: false, ...changed }).distinct("_id"),
+            Item.find(openPrices ? { organizationId, isActive: false, ...changed } : {
+                organizationId, $or: [{ isActive: false, ...changed }, { openPrice: true, sellingPrice: 0 }],
+            }).distinct("_id"),
             Customer.find({
                 organizationId,
                 $or: [{ isActive: false, ...changed }, ...(noCustomers || ownOnly ? [notForThisBranch] : [])],
@@ -119,6 +132,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
         since: since ?? null,
         full: !since,
         currency: org?.currency ?? { code: "PKR", symbol: "Rs." },
+        ...(openPrices ? { pricesForm: "open" } : {}),
         items: items.map((i) => ({
             id: String(i._id),
             name: i.name,
@@ -126,6 +140,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
             barcode: i.barcode ?? null,
             unit: i.unit,
             sellingPrice: i.sellingPrice,
+            ...(openPrices ? { openPrice: i.openPrice === true, minPrice: i.minPrice ?? null } : {}),
             reorderLevel: i.reorderLevel ?? null, // "running low" on Check stock
             categoryId: i.categoryId ? String(i.categoryId) : null,
             categoryName: categoryName.get(String(i.categoryId)) ?? null,

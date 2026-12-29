@@ -796,7 +796,11 @@ export const getComprehensiveReport = async (req, res) => {
                 { $group: {
                     _id: null,
                     stockValueAtCost:   { $sum: { $multiply: ["$quantity", { $ifNull: ["$itemDoc.costPrice", 0] }] } },
-                    stockValueAtRetail: { $sum: { $multiply: ["$quantity", { $ifNull: ["$itemDoc.sellingPrice", 0] }] } },
+                    stockValueAtRetail: { $sum: { $multiply: ["$quantity", { $ifNull: [{ $cond: [
+                        // An open product without a usual price counts at cost: no false loss
+                        { $and: [{ $eq: ["$itemDoc.openPrice", true] }, { $lte: ["$itemDoc.sellingPrice", 0] }] },
+                        "$itemDoc.costPrice", "$itemDoc.sellingPrice",
+                    ] }, 0] }] } },
                     totalQuantity:      { $sum: "$quantity" },
                     skuCount:           { $sum: 1 },
                     lowStockCount: {
