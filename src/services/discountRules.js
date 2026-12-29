@@ -1,4 +1,5 @@
 import { AppError, round2 } from "../utils/transaction.js";
+import { lineAmount } from "../utils/quantity.js";
 
 /**
  * Discount and below-cost rules for a sale (plans/qa-phase1-fixes.md, A2).
@@ -81,4 +82,77 @@ export function assertNotBelowCost({ role, totalAmount, totalCost, offline }) {
             { code: "BELOW_COST", field: "discount" });
     }
     return true;
+}
+
+// ── Open-price products (plans/open-price.md section 4) ────────────────────
+// The seller agrees the price, so each open line has its own floor before the
+// discount, and the whole sale must reach the sum of the floors after it. No
+// answer names the cost: only the lowest price, which staff may see.
+
+/** What an open line sold at its lowest price brings in (0 = no lowest price). */
+export const lineAtLowest = ({ item, quantity }) => lineAmount(quantity, item.minPrice ?? 0);
+
+/** What a line must bring in: for an open one the higher of its cost and its lowest price, else lineFloor (`floor`). */
+export const lineLowest = ({ item, quantity, cost, floor }) => (
+    item.openPrice === true ? Math.max(cost, lineAtLowest({ item, quantity })) : floor
+);
+
+const priceField = (index) => `items.${index}.sellingPrice`;
+
+/** Online nobody, not even the owner, sells an open product without a price. */
+export function assertPriceGiven({ item, index, price }) {
+    if (round2(price) > 0) return;
+    throw new AppError(400, `Write the price of "${item.name}".`, {
+        code: "PRICE_REQUIRED", field: priceField(index), details: { itemId: String(item._id), itemName: item.name },
+    });
+}
+
+/**
+ * One open line, before the discount. Online it refuses staff; the lowest price
+ * is named first, also when the line is below cost too. Offline it returns what
+ * to flag: { priceLow, belowCost }. A line without a price is flagged for
+ * everyone, the owner has no other limit.
+ */
+export function checkOpenLine({ role, item, index, quantity, price, lineTotal, cost, offline }) {
+    const noPrice = round2(price) <= 0;
+    if (role === "admin") return { priceLow: noPrice, belowCost: false };
+
+    const belowLowest = paisa(lineTotal) < paisa(lineAtLowest({ item, quantity }));
+    const belowCost = paisa(lineTotal) < paisa(cost);
+    if (offline) return { priceLow: noPrice || belowLowest, belowCost };
+    if (!belowLowest && !belowCost) return { priceLow: false, belowCost: false };
+
+    const lowestPrice = round2(item.minPrice);
+    throw new AppError(403, belowLowest
+        ? `"${item.name}" can't be sold below ${lowestPrice}.`
+        : `The price of "${item.name}" is too low. Ask for more, or ask the owner.`, {
+        code: "PRICE_TOO_LOW", field: priceField(index),
+        details: { itemId: String(item._id), itemName: item.name, ...(belowLowest ? { lowestPrice } : {}) },
+    });
+}
+
+/**
+ * The whole sale after the discount, for a cart with an open line; it takes the
+ * place of assertNotBelowCost. `totalLowest` is the sum of lineLowest,
+ * `totalCost` the sum of lineFloor. When the lines were already too low before
+ * the discount, a product of another type is below its cost: BELOW_COST, as in
+ * any other cart. Offline it returns what to flag: { priceLow, belowCost };
+ * `flagged` = a line already is.
+ */
+export function assertNotBelowLowest({ role, subtotal, totalAmount, totalCost, totalLowest, flagged, offline }) {
+    if (role === "admin") return { priceLow: false, belowCost: false };
+    const lowest = paisa(round2(totalLowest));
+    const cost = paisa(round2(totalCost));
+    const total = paisa(totalAmount);
+    const byDiscount = paisa(subtotal) >= lowest;
+    if (total >= lowest) return { priceLow: false, belowCost: false };
+    if (!offline) {
+        if (!byDiscount) return { priceLow: false, belowCost: assertNotBelowCost({ role, totalAmount, totalCost: totalLowest, offline }) };
+        throw new AppError(403, "This discount is too big for these products. Reduce it, or ask the owner.",
+            { code: "PRICE_TOO_LOW", field: "discount" });
+    }
+    return {
+        priceLow: byDiscount && lowest > cost,
+        belowCost: total < cost || (!byDiscount && !flagged),
+    };
 }

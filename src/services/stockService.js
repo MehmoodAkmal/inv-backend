@@ -8,7 +8,8 @@ import { AppError, round2 } from "../utils/transaction.js";
 import { addStockTotals, saveMovements } from "./inventoryCore.js";
 import { assertQtyForUnit, roundQty, lineAmount } from "../utils/quantity.js";
 import { recordPurchase } from "./supplierService.js";
-import { changedRate, recordRates } from "./rateService.js";
+import { changedRate, recordRates, samePrice } from "./rateService.js";
+import { assertUsualNotBelowLowest } from "./priceRules.js";
 import { todayLocal } from "../utils/period.js";
 import { resolveMoneyAccount } from "./moneyAccountService.js";
 import { postMany } from "./ledger/postingService.js";
@@ -114,7 +115,8 @@ function splitPaid(amounts, paid) {
  *
  *   paidAmount  paid to the supplier for all lines together, see splitPaid
  *   role        of the person: only the owner ("admin") may change the price of a
- *               daily product, and that price is then today's rate
+ *               daily product, and that price is then today's rate. For an open
+ *               product a price is the new usual price; 0 changes nothing
  *   lotKey      the Idempotency-Key fields of a lot, for POST /stock/add
  *   bill        { _id, number }: the lines are a purchase bill. Its _id goes on
  *               the lots and supplier rows, its number in their notes, and an
@@ -145,7 +147,7 @@ export async function receiveLinesInSession(input, session) {
     }
 
     const items = new Map((await Item.find({ _id: { $in: lines.map((l) => l.itemId) }, organizationId, isActive: true })
-        .select("name unit costPrice sellingPrice dailyRate").session(session).lean()).map((item) => [String(item._id), item]));
+        .select("name unit costPrice sellingPrice dailyRate openPrice minPrice").session(session).lean()).map((item) => [String(item._id), item]));
     for (const [i, line] of lines.entries()) {
         line.item = items.get(String(line.itemId).toLowerCase());
         if (!line.item) throw refuse(bill ? "This product was not found or is switched off" : "Invalid item", `lines.${i}.itemId`);
@@ -157,10 +159,15 @@ export async function receiveLinesInSession(input, session) {
         }
         line.cost = line.costPrice !== undefined ? Number(line.costPrice) : line.item.costPrice;
         line.amount = lineAmount(line.quantity, line.cost);
+        const field = bill ? `lines.${i}.sellingPrice` : "sellingPrice";
         if (line.item.dailyRate === true) {
-            line.rate = changedRate({
-                role, item: line.item, price: line.sellingPrice, field: bill ? `lines.${i}.sellingPrice` : "sellingPrice",
-            });
+            line.rate = changedRate({ role, item: line.item, price: line.sellingPrice, field });
+        } else if (line.item.openPrice === true) {
+            const usualPrice = round2(line.sellingPrice);
+            if (usualPrice > 0 && !samePrice(usualPrice, line.item.sellingPrice)) {
+                assertUsualNotBelowLowest({ usualPrice, minPrice: line.item.minPrice, field });
+                line.usualPrice = usualPrice;
+            }
         }
     }
 
@@ -212,8 +219,8 @@ export async function receiveLinesInSession(input, session) {
 
     const newRates = lines.filter((l) => l.rate !== undefined);
     const day = newRates.length ? todayLocal() : null;
-    const newPrices = lines.flatMap(({ item, cost, costPrice, sellingPrice, rate }) => {
-        const newSelling = item.dailyRate === true ? rate : sellingPrice;
+    const newPrices = lines.flatMap(({ item, cost, costPrice, sellingPrice, rate, usualPrice }) => {
+        const newSelling = item.dailyRate === true ? rate : item.openPrice === true ? usualPrice : sellingPrice;
         const set = {
             ...(costPrice !== undefined && cost !== item.costPrice ? { costPrice: cost } : {}),
             ...(newSelling !== undefined && Number(newSelling) !== item.sellingPrice ? { sellingPrice: Number(newSelling) } : {}),

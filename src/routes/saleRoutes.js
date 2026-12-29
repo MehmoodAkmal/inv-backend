@@ -26,6 +26,9 @@ const saleRouter = express.Router();
 // sold_before_count (services/soldBeforeCount.js).
 // Credit to another branch's customer while the shop does not share customers:
 // online 403 CUSTOMERS_NOT_SHARED; offline saved and flagged other_branch_customer.
+// Open-price products (services/discountRules.js), online only: 400 PRICE_REQUIRED for a line at 0 (everyone);
+// 403 PRICE_TOO_LOW for staff below the lowest price (with lowestPrice), below cost (without) or, on the
+// field discount, when the discount takes the sale too low. Offline saved and flagged price_low and/or below_cost.
 // Online with a customer, data also has customerBalanceNow and customerBalanceAt (the balance now and
 // when it was read), only for people who may see it (services/customerBalanceService.js).
 saleRouter.post(
@@ -65,8 +68,8 @@ saleRouter.get(
 // Records who decided and when. 409 if already reviewed. Only stock_put_back
 // changes stock (sold_before_count sales only, else 400); any other decision on
 // such a sale needs leaveStock: true (else 409 APP_UPDATE_NEEDED).
-// Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, other_branch,
-// other_branch_customer, sold_before_count)
+// Not the owner: 403 REVIEW_OWNER_ONLY (discount_high, below_cost, price_low,
+// other_branch, other_branch_customer, sold_before_count)
 // or 403 REVIEW_OWN_SALE (a sale they made themselves).
 saleRouter.post(
     "/sales/:id/review",

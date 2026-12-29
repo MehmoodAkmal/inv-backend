@@ -137,7 +137,7 @@ export const createSale = async (req, res) => {
 };
 
 // Reasons that say nothing about another branch's stock, stock counts, costs or day close.
-const SHAREABLE_REASONS = ["price_changed", "discount_high", "late_sync", "other_branch", "other_branch_customer"];
+const SHAREABLE_REASONS = ["price_changed", "price_low", "discount_high", "late_sync", "other_branch", "other_branch_customer"];
 
 /**
  * What staff get back for a sale saved in a branch that is not theirs (an

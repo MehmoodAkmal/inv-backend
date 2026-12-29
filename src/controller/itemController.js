@@ -63,6 +63,8 @@ export const createItem = async (req, res) => {
         const { organizationId, role, id: userId } = req.user;
         const { openingStock = [], ...data } = value;
         if (data.dailyRate === true) itemService.assertMaySwitchDailyRate(role);
+        if (data.openPrice === true) itemService.assertMaySwitchOpenPrice(role);
+        if (data.minPrice !== undefined) itemService.assertMaySetMinPrice(role);
 
         if (openingStock.length > 0 && role !== "admin") {
             const perms = req.permissions
@@ -108,11 +110,14 @@ export const createItem = async (req, res) => {
     }
 };
 
+const NO_USUAL_PRICE = { $and: [{ $eq: ["$openPrice", true] }, { $lte: ["$sellingPrice", 0] }] };
+
 /**
  * Totals of every product that matches `filter`, not only one page. The counts
  * per category leave the category filter out, so choosing one category does
  * not turn the others to 0. avgMargin (a percent of the selling prices, 1
- * decimal) gives away the cost, so it is left out with `hideCost`.
+ * decimal) gives away the cost, so it is left out with `hideCost`. An open
+ * product without a usual price has no margin, so its cost is not counted.
  */
 async function itemSummary(filter, hideCost) {
     const { categoryId, ...rest } = filter;
@@ -121,7 +126,7 @@ async function itemSummary(filter, hideCost) {
         { $match: Item.find(rest).cast() },
         { $group: {
             _id: "$categoryId", count: { $sum: 1 },
-            selling: { $sum: "$sellingPrice" }, cost: { $sum: "$costPrice" },
+            selling: { $sum: "$sellingPrice" }, cost: { $sum: { $cond: [NO_USUAL_PRICE, 0, "$costPrice"] } },
         } },
         { $sort: { _id: 1 } },
     ]);
@@ -215,15 +220,18 @@ export const updateItem = async (req, res) => {
             return res.status(404).json({ success: false, message: "Item not found" });
         }
 
-        // "Off" for a fixed product changes nothing. A product that is, or
-        // becomes, a daily one has its own price rules: updateDailyItem.
+        // "Off" for a product that is not of that type changes nothing. A
+        // product that is, or becomes, a daily or an open one has its own price
+        // rules: updateTypedItem.
         if (value.dailyRate === false && item.dailyRate !== true) delete value.dailyRate;
-        const daily = item.dailyRate === true || value.dailyRate === true;
+        if (value.openPrice === false && item.openPrice !== true) delete value.openPrice;
+        const typed = item.dailyRate === true || value.dailyRate === true
+            || item.openPrice === true || value.openPrice === true || value.minPrice !== undefined;
 
         // Selling price can't go below cost — but only checked when a price
         // actually changes, so a legacy product already selling below cost
         // can still be renamed or re-categorised.
-        if (!daily && (value.costPrice !== undefined || value.sellingPrice !== undefined)) {
+        if (!typed && (value.costPrice !== undefined || value.sellingPrice !== undefined)) {
             const newCost = value.costPrice ?? item.costPrice;
             const newSell = value.sellingPrice ?? item.sellingPrice;
             const priceChanged = newCost !== item.costPrice || newSell !== item.sellingPrice;
@@ -279,15 +287,15 @@ export const updateItem = async (req, res) => {
             }
         }
 
-        // dailyRate in the filter: the owner may have switched it on since the
-        // product was read above, and then its price is not this person's to change.
-        const saved = daily ? null : await Item.findOneAndUpdate(
-            { _id: id, organizationId, dailyRate: { $ne: true } },
+        // The types in the filter: the owner may have switched one on since the
+        // product was read above, and then other price rules apply.
+        const saved = typed ? null : await Item.findOneAndUpdate(
+            { _id: id, organizationId, dailyRate: { $ne: true }, openPrice: { $ne: true } },
             { $set: value, ...(unset ? { $unset: unset } : {}) },
             { returnDocument: "after", runValidators: true }
         ).populate("categoryId", "name");
         const updated = saved
-            ?? await itemService.updateDailyItem({ organizationId, userId, role, itemId: id, set: value, unset });
+            ?? await itemService.updateTypedItem({ organizationId, userId, role, itemId: id, set: value, unset });
 
         return res.status(200).json({
             success: true,

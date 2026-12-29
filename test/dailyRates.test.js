@@ -251,7 +251,9 @@ describe("PUT /rates", () => {
     test("the day changes at midnight in Pakistan, not in UTC", async (t) => {
         const { ctx, a } = await yesterday();
         // 18:59 UTC is 23:59 in Karachi; two minutes later it is the next day there
-        const utcDay = new Date(Date.now() - 24 * 60 * MINUTE).toISOString().slice(0, 10);
+        // Three days back, so neither day is the "yesterday" of the products, also
+        // between midnight and 5 in Karachi, when the UTC date is one behind.
+        const utcDay = new Date(Date.now() - 3 * 24 * 60 * MINUTE).toISOString().slice(0, 10);
         t.mock.timers.enable({ apis: ["Date"], now: new Date(`${utcDay}T18:59:00Z`) });
         assert.equal(ok(await put(ctx, line(a, 180, 180))).day, utcDay);
         assert.equal(ok(await put(ctx, line(a, 180, 180))).saved, 0);

@@ -1,13 +1,14 @@
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
 import StockMovement from "../Schemas/stockMovement.js";
-import { AppError, runInTransaction } from "../utils/transaction.js";
+import { AppError, round2, runInTransaction } from "../utils/transaction.js";
 import { requireActiveBranch } from "./inventoryCore.js";
 import { addStockInSession } from "./stockService.js";
 import { assertQtyForUnit } from "../utils/quantity.js";
 import { byKey } from "../utils/requestKey.js";
 import { todayLocal } from "../utils/period.js";
 import { changedRate, recordRates, samePrice, toRate } from "./rateService.js";
+import { assertUsualNotBelowLowest } from "./priceRules.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -92,61 +93,119 @@ export function assertPriceNotBelowCost({ costPrice, sellingPrice }) {
     }
 }
 
-const OWNER_SWITCHES_MESSAGE = "Only the owner can turn \"Rate changes daily\" on or off";
+const ownerOnly = (role, field, message) => {
+    if (role !== "admin") throw new AppError(403, message, { code: "BUSINESS_RULE", field });
+};
 
 /** 403 on dailyRate for anyone but the owner. */
-export function assertMaySwitchDailyRate(role) {
-    if (role !== "admin") throw new AppError(403, OWNER_SWITCHES_MESSAGE, { code: "BUSINESS_RULE", field: "dailyRate" });
-}
+export const assertMaySwitchDailyRate = (role) =>
+    ownerOnly(role, "dailyRate", "Only the owner can turn \"Rate changes daily\" on or off");
+
+/** 403 on openPrice for anyone but the owner. */
+export const assertMaySwitchOpenPrice = (role) =>
+    ownerOnly(role, "openPrice", "Only the owner can choose if the price is agreed with the customer");
+
+/** 403 on minPrice for anyone but the owner. */
+export const assertMaySetMinPrice = (role) =>
+    ownerOnly(role, "minPrice", "Only the owner can set the lowest price");
+
+/** minPrice as it is stored: 2 decimals, or undefined for none (null and 0). */
+const storedMinPrice = (price) => round2(price) || undefined;
+
+/** 400 on minPrice for a product that is not open (null, nothing to clear, is fine). */
+const assertOpenForMinPrice = (isOpen, minPrice) => {
+    if (!isOpen && typeof minPrice === "number") {
+        throw new AppError(400, "A lowest price is only for products whose price is agreed with the customer",
+            { code: "BUSINESS_RULE", field: "minPrice" });
+    }
+};
 
 /**
- * Save an edit of a product that is, or becomes, a daily one. The product is
- * read again inside the transaction, so a rate saved at the same moment is never
- * overwritten by an older decision. `set` and `unset` are the checked changes.
+ * Save an edit of a product that is, or becomes, a daily or an open one, or
+ * stops being one. The product is read again inside the transaction, so a price
+ * or a switch saved at the same moment is never overwritten by an older
+ * decision. `set` and `unset` are the checked changes. Every write removes the
+ * fields of the types the product does not have.
  *
+ * Daily:
  *  - another price (or any price sent while the option is switched on) is
  *    today's rate: rateDay and the history are saved with it;
  *  - switched on without a price: no rateDay, so today's rate still has to be set;
  *  - switched off: rateDay is removed, so it can't be wrong when the option is
  *    switched on again, and the price must not be below cost any more.
+ * Open: sellingPrice is the usual price, 0 = none. Leaving open needs a price.
  */
-export async function updateDailyItem({ organizationId, userId, role, itemId, set, unset = {} }) {
+export async function updateTypedItem({ organizationId, userId, role, itemId, set, unset = {} }) {
     return runInTransaction(async (session) => {
         const item = await Item.findOne({ _id: itemId, organizationId }).session(session).lean();
         if (!item) throw new AppError(404, "Item not found");
 
+        const { sellingPrice, openPrice, minPrice, ...changes } = set;
         const wasDaily = item.dailyRate === true;
-        const isDaily = set.dailyRate ?? wasDaily;
+        const wasOpen = item.openPrice === true;
+        const isOpen = set.dailyRate === true ? false : openPrice ?? wasOpen;
+        const isDaily = isOpen ? false : set.dailyRate ?? wasDaily;
+        if (minPrice !== undefined) assertMaySetMinPrice(role);
+        if (openPrice !== undefined && isOpen !== wasOpen) assertMaySwitchOpenPrice(role);
         if (isDaily !== wasDaily) assertMaySwitchDailyRate(role);
+        assertOpenForMinPrice(isOpen, minPrice);
 
-        const { sellingPrice, ...changes } = set;
+        const costPrice = set.costPrice ?? item.costPrice;
+        const newPrice = sellingPrice ?? item.sellingPrice;
+        if (wasOpen && !isOpen && round2(newPrice) <= 0) {
+            throw new AppError(400, "Enter a price first", { code: "BUSINESS_RULE", field: "sellingPrice" });
+        }
+
         const remove = { ...unset };
         const day = todayLocal();
         let rate;
-        if (isDaily) {
-            rate = wasDaily
-                ? changedRate({ role, item, price: sellingPrice })
-                : sellingPrice === undefined ? undefined : toRate(sellingPrice);
-            if (rate !== undefined) Object.assign(changes, { sellingPrice: rate, rateDay: day });
-            else if (!wasDaily) remove.rateDay = 1;
-        } else {
-            const costPrice = set.costPrice ?? item.costPrice;
-            const newPrice = sellingPrice ?? item.sellingPrice;
-            if (wasDaily || costPrice !== item.costPrice || !samePrice(newPrice, item.sellingPrice)) {
-                assertPriceNotBelowCost({ costPrice, sellingPrice: newPrice });
+        if (isOpen) {
+            const usualPrice = round2(newPrice);
+            const usualChanged = !samePrice(usualPrice, item.sellingPrice);
+            const lowest = minPrice !== undefined ? storedMinPrice(minPrice) : wasOpen ? item.minPrice : undefined;
+            const switched = !wasOpen;
+            // The lowest price first: staff know that one, but not the cost
+            if (switched || usualChanged || lowest !== item.minPrice) {
+                assertUsualNotBelowLowest({
+                    usualPrice, minPrice: lowest, field: usualChanged || minPrice === undefined ? "sellingPrice" : "minPrice",
+                });
             }
-            if (sellingPrice !== undefined) changes.sellingPrice = sellingPrice;
-            remove.rateDay = 1;
+            if (usualPrice > 0 && (switched || usualChanged || costPrice !== item.costPrice)) {
+                assertPriceNotBelowCost({ costPrice, sellingPrice: usualPrice });
+            }
+            changes.openPrice = true;
+            if (switched || usualChanged) changes.sellingPrice = usualPrice;
+            if (lowest) changes.minPrice = lowest;
+            else remove.minPrice = 1;
+            delete changes.dailyRate;
+            Object.assign(remove, { dailyRate: 1, rateDay: 1 });
+        } else {
+            Object.assign(remove, { openPrice: 1, minPrice: 1 });
+            if (isDaily) {
+                rate = wasDaily
+                    ? changedRate({ role, item, price: sellingPrice })
+                    : sellingPrice === undefined ? undefined : toRate(sellingPrice);
+                if (rate !== undefined) Object.assign(changes, { sellingPrice: rate, rateDay: day });
+                else if (!wasDaily) remove.rateDay = 1;
+            } else {
+                if (wasDaily || wasOpen || costPrice !== item.costPrice || !samePrice(newPrice, item.sellingPrice)) {
+                    assertPriceNotBelowCost({ costPrice, sellingPrice: newPrice });
+                }
+                if (sellingPrice !== undefined) changes.sellingPrice = sellingPrice;
+                remove.rateDay = 1;
+            }
         }
 
         const updated = await Item.findOneAndUpdate(
             { _id: itemId, organizationId },
-            { $set: changes, ...(Object.keys(remove).length ? { $unset: remove } : {}) },
+            { $set: changes, $unset: remove },
             { returnDocument: "after", runValidators: true, session }
         ).populate("categoryId", "name");
         if (rate !== undefined) {
+            // An open product without a usual price had no price before: 0 is not an older rate
+            const before = wasOpen && !(item.sellingPrice > 0) ? { ...item, sellingPrice: undefined } : item;
             await recordRates(session, {
-                organizationId, userId, day, lines: [{ item: { ...item, name: updated.name }, rate }],
+                organizationId, userId, day, lines: [{ item: { ...before, name: updated.name }, rate }],
             });
         }
         return updated;
@@ -177,7 +236,7 @@ export async function createItem(input) {
     }
 
     // After the replay check, so a retried key still returns the first item.
-    if (input.data.dailyRate !== true) assertPriceNotBelowCost(input.data);
+    assertNewPrices(input.data);
 
     try {
         const result = await runInTransaction((session) => createInSession(input, session));
@@ -191,6 +250,13 @@ export async function createItem(input) {
         }
         throw err;
     }
+}
+
+/** The price rules of a new product, by its type. An open one may have no usual price (0). */
+function assertNewPrices({ costPrice, sellingPrice, dailyRate, openPrice, minPrice }) {
+    assertOpenForMinPrice(openPrice === true, minPrice);
+    if (openPrice === true) assertUsualNotBelowLowest({ usualPrice: round2(sellingPrice), minPrice });
+    if (dailyRate !== true && !(openPrice === true && round2(sellingPrice) <= 0)) assertPriceNotBelowCost({ costPrice, sellingPrice });
 }
 
 async function replay(organizationId, idempotencyKey) {
@@ -268,6 +334,11 @@ async function createInSession(input, session) {
     // A daily product starts with today's rate; a fixed one stores neither field.
     if (value.dailyRate === true) Object.assign(value, { sellingPrice: toRate(value.sellingPrice), rateDay: todayLocal() });
     else delete value.dailyRate;
+    // The same for an open one: a lowest price only when there is one.
+    const lowest = storedMinPrice(value.minPrice);
+    delete value.minPrice;
+    if (value.openPrice === true) Object.assign(value, { sellingPrice: round2(value.sellingPrice), ...(lowest ? { minPrice: lowest } : {}) });
+    else delete value.openPrice;
 
     const [item] = await Item.create([{
         ...value,

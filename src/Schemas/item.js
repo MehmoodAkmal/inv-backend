@@ -52,6 +52,12 @@ const itemSchema = new mongoose.Schema({
     // "YYYY-MM-DD" in Pakistan: the day this rate was last set or kept.
     // Daily products only; the past rates are in RateSheet.
     rateDay: { type: String },
+    // "Agreed with the customer": the seller types the price at the Counter.
+    // Absent = not an open-price product, so no default. Never together with
+    // dailyRate. sellingPrice is then the usual price; 0 = no usual price.
+    openPrice: { type: Boolean },
+    // Lowest price for staff. Open products only; absent = none.
+    minPrice: { type: Number, min: 0 },
     reorderLevel: {
         type: Number,
         default: 0,
