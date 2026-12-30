@@ -19,9 +19,11 @@ const stockMovementSchema = new mongoose.Schema({
     type: {
         type: String,
         required: true,
-        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return", "purchase_reversal"],
+        enum: ["purchase", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return", "purchase_reversal", "repack_out", "repack_in"],
         // sale_return — goods a customer brought back (SaleReturn), stock goes up
         // purchase_reversal — a wrong stock in was undone, stock goes down; refId and batchId = its lot
+        // repack_out / repack_in — stock of a "bag" product moved to its loose product,
+        // on the old and the new product; refId = the entry in Item.repacks of the old one
     },
     quantity: {
         type: Number,
@@ -56,8 +58,8 @@ const stockMovementSchema = new mongoose.Schema({
     },
     value: {
         type: Number,
-        // purchase_reversal only: the cost taken back, in rupees (what the
-        // supplier row and the books use). Hidden like costPrice.
+        // purchase_reversal: the cost taken back, in rupees (what the
+        // supplier row and the books use). repack_*: the cost moved. Hidden like costPrice.
     },
     supplierId: {
         type: mongoose.Schema.Types.ObjectId,

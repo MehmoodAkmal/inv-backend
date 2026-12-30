@@ -1,5 +1,37 @@
 import mongoose from "mongoose";
 
+export const PACK_NAMES = ["bag", "carton", "can", "packet"];
+/** Runs kept in Item.repacks, newest last. */
+export const REPACKS_KEPT = 10;
+
+// "1 bag = 50 kg". Always saved as a whole.
+const packSchema = new mongoose.Schema({
+    name:  { type: String, required: true, enum: PACK_NAMES },
+    size:  { type: Number, required: true, min: 0.001 }, // in the product's unit
+    price: { type: Number, min: 0 }, // price of a whole one; absent = size x sellingPrice
+}, { _id: false });
+
+// One "sell this loose" run on the old product (POST /items/:id/repack). Its
+// _id is the refId of the run's stock movements. The Idempotency-Key is looked
+// up inside its own product, so it needs no index; every run writes this
+// product, so two requests at once can't both go through.
+const repackSchema = new mongoose.Schema({
+    at:       { type: Date, required: true },
+    by:       { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    toItemId: { type: mongoose.Schema.Types.ObjectId, ref: "Item", required: true },
+    size:     { type: Number, required: true, min: 0.001 },
+    // What moved, for the answer to a repeated request. quantity is in the old
+    // unit (new = quantity x size); value is cost.
+    branches: [{
+        _id: false,
+        branchId: { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true },
+        quantity: { type: Number, required: true, min: 0 },
+        value:    { type: Number, required: true, min: 0 },
+    }],
+    clientRequestId:   { type: String, trim: true, maxlength: 100 },
+    clientRequestHash: { type: String },
+});
+
 const itemSchema = new mongoose.Schema({
     organizationId: {
         type: mongoose.Schema.Types.ObjectId,
@@ -58,6 +90,12 @@ const itemSchema = new mongoose.Schema({
     openPrice: { type: Boolean },
     // Lowest price for staff. Open products only; absent = none.
     minPrice: { type: Number, min: 0 },
+    // Bought in bags or cartons. Absent = no pack, so no default; remove it
+    // with $unset, never null. Stock, cost and prices stay per unit.
+    pack: { type: packSchema },
+    // Hidden: it has cost values and request keys. Read it with .select("+repacks"),
+    // add with $push { $each: [run], $slice: -REPACKS_KEPT }.
+    repacks: { type: [repackSchema], default: undefined, select: false },
     reorderLevel: {
         type: Number,
         default: 0,
