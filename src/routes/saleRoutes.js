@@ -26,6 +26,10 @@ const saleRouter = express.Router();
 // sold_before_count (services/soldBeforeCount.js).
 // Credit to another branch's customer while the shop does not share customers:
 // online 403 CUSTOMERS_NOT_SHARED; offline saved and flagged other_branch_customer.
+// A line is { itemId, quantity, sellingPrice }, plus for one sold by amount { amount } (kg and litre: the line
+// total) or for whole packs { packs, packPrice } (quantity = packs x the product's pack size; sellingPrice is
+// not used). Online: 400 AMOUNT_MISMATCH on items.N.amount, 400 PACK_CHANGED on items.N.packs, 403 for staff who
+// send another pack price. Offline nothing of it is refused: price_changed (services/saleLines.js).
 // Open-price products (services/discountRules.js), online only: 400 PRICE_REQUIRED for a line at 0 (everyone);
 // 403 PRICE_TOO_LOW for staff below the lowest price (with lowestPrice), below cost (without) or, on the
 // field discount, when the discount takes the sale too low. Offline saved and flagged price_low and/or below_cost.
@@ -92,6 +96,8 @@ saleRouter.get(
 );
 
 // POST /api/v1/sales/:id/returns — goods brought back by the customer
+// items [{ itemId, quantity, saleLineId? }]: saleLineId (the _id of a sale line) picks the line, else the lines of
+// the product are filled in order. An amount or pack line refunds a share of its total.
 // With a customer, data also has customerBalanceNow and customerBalanceAt.
 saleRouter.post(
     "/sales/:id/returns",

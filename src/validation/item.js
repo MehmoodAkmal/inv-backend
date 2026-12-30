@@ -20,8 +20,13 @@ const pack = () => joi.object({
             "number.positive": "The size must be more than 0",
             "pack.decimals": "The size can have at most 3 decimal places",
         }),
-    // TODO release 4 (own price for a whole bag): until then it is never saved.
-    price: joi.any().forbidden().messages({ "any.unknown": "A price for a whole pack can't be saved yet" }),
+    // Own price of a whole pack, fixed products only (services/itemService.js). None = size x selling price.
+    price: joi.number().positive().empty(null)
+        .custom((value, helpers) => (Math.abs(value * 100 - Math.round(value * 100)) < 1e-4 ? value : helpers.error("pack.paisa")))
+        .messages({
+            "number.positive": "The price must be more than 0",
+            "pack.paisa": "The price can have at most 2 decimal places",
+        }),
 }).allow(null);
 
 export const createItemSchema = joi.object({

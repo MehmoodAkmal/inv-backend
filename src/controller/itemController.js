@@ -273,6 +273,8 @@ export const updateItem = async (req, res) => {
             value.sku = sku;
         }
 
+        if (!typed) itemService.assertPackPrice({ pack: value.pack, costPrice: value.costPrice ?? item.costPrice, before: item });
+
         let unset;
         // The size of a pack is in the product's unit, so another unit without
         // a new pack removes it. null removes it too.

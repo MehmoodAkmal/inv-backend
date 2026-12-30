@@ -5,9 +5,10 @@ import Customer from "../Schemas/customer.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import { AppError, round2 } from "../utils/transaction.js";
 import Item from "../Schemas/item.js";
-import { assertQtyForUnit, roundQty, lineAmount, QTY_EPS } from "../utils/quantity.js";
+import { assertQtyForUnit, roundQty, QTY_EPS } from "../utils/quantity.js";
 import { addStockLots, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { incrementBalance } from "./saleService.js";
+import { returnedMoney } from "./saleLines.js";
 import { closedToday, logNowChange } from "./dayLockService.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
@@ -23,7 +24,8 @@ import { assertSameDetails, byKey, fingerprint, idKey, linesKey, saveOnce, textK
  *     sale used (newest allocation first), with a "sale_return" movement;
  *     unless restock is false (default for damaged / expired): then no batch,
  *     no movement, the return stores restocked:false and writtenOffCost;
- *   - refund = qty × line price − proportional share of the sale discount;
+ *   - refund = qty × line price − proportional share of the sale discount; a line
+ *     sold by amount or in packs gives back a share of its total (saleLines.js);
  *   - credit sale: the customer's balance goes down (never below 0) with a
  *     "return" ledger entry, any extra is refunded in cash; cash sale: cash.
  *
@@ -120,15 +122,22 @@ async function createReturnInSession(input, session) {
     });
 
     const returnId = new mongoose.Types.ObjectId();
-    const returnedNow = new Map(); // sale line _id → qty returned by this request
-    const plan = [];               // [{ line, qty, prevReturned }]
+    const plan = new Map(); // sale line _id → { line, qty, prevReturned }, qty returned by this request
+    const plannedOf = (line) => plan.get(line._id.toString())?.qty ?? 0;
 
     // ── Validate and spread each requested item over its sale lines ───────
-    for (const req of items) {
-        const lines = sale.items.filter((l) => l.itemId.toString() === req.itemId.toString());
-        if (!lines.length) throw new AppError(400, `Item ${req.itemId} is not part of this sale`);
+    // Requests that name a line go first: the others take what is left.
+    const requests = items.map((r, i) => ({ ...r, i })).sort((a, b) => Boolean(b.saleLineId) - Boolean(a.saleLineId));
+    for (const req of requests) {
+        const ofItem = sale.items.filter((l) => l.itemId.toString() === req.itemId.toString());
+        if (!ofItem.length) throw new AppError(400, `Item ${req.itemId} is not part of this sale`);
+        const lines = req.saleLineId ? ofItem.filter((l) => l._id.toString() === req.saleLineId.toLowerCase()) : ofItem;
+        if (!lines.length) {
+            throw new AppError(400, `This line of "${ofItem[0].itemName}" is not part of this sale`,
+                { code: "BUSINESS_RULE", field: `items.${req.i}.saleLineId` });
+        }
 
-        const returnable = roundQty(lines.reduce((s, l) => s + (l.quantity - (l.returnedQuantity || 0)), 0));
+        const returnable = roundQty(lines.reduce((s, l) => s + (l.quantity - (l.returnedQuantity || 0) - plannedOf(l)), 0));
         const reqQty = roundQty(req.quantity);
         if (reqQty > returnable + QTY_EPS) {
             throw new AppError(
@@ -141,10 +150,10 @@ async function createReturnInSession(input, session) {
         for (const line of lines) {
             if (left <= 0) break;
             const prevReturned = roundQty(line.returnedQuantity || 0);
-            const take = roundQty(Math.min(line.quantity - prevReturned, left));
+            const planned = plannedOf(line);
+            const take = roundQty(Math.min(line.quantity - prevReturned - planned, left));
             if (take <= 0) continue;
-            plan.push({ line, qty: take, prevReturned });
-            returnedNow.set(line._id.toString(), take);
+            plan.set(line._id.toString(), { line, qty: roundQty(planned + take), prevReturned });
             left = roundQty(left - take);
         }
     }
@@ -152,7 +161,7 @@ async function createReturnInSession(input, session) {
     const returnLines = [];
     const movements = [];
 
-    for (const { line, qty, prevReturned } of plan) {
+    for (const { line, qty, prevReturned } of plan.values()) {
         // Conditional: only if this line still has `qty` units not yet returned.
         const upd = await Sale.updateOne(
             {
@@ -196,8 +205,7 @@ async function createReturnInSession(input, session) {
             })
             : { totalCost: lots.reduce((c, l) => c + l.quantity * l.costPrice, 0), batches: [] };
 
-        const grossAmount = lineAmount(qty, line.sellingPrice);
-        const discountShare = sale.subtotal > 0 ? round2((sale.discount || 0) * grossAmount / sale.subtotal) : 0;
+        const { gross: grossAmount, discountShare } = returnedMoney({ sale, line, before: prevReturned, quantity: qty });
 
         returnLines.push({
             itemId: line.itemId,
@@ -232,7 +240,7 @@ async function createReturnInSession(input, session) {
 
     // ── Totals; a return that completes the sale refunds exactly what is left ──
     const fullyReturned = sale.items.every((l) =>
-        roundQty((l.returnedQuantity || 0) + (returnedNow.get(l._id.toString()) || 0)) >= roundQty(l.quantity));
+        roundQty((l.returnedQuantity || 0) + plannedOf(l)) >= roundQty(l.quantity));
     let totalRefund = round2(returnLines.reduce((s, l) => s + l.refundAmount, 0));
     if (fullyReturned) {
         const remaining = round2(sale.totalAmount - (sale.returnedAmount || 0));

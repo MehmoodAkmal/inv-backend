@@ -99,6 +99,21 @@ export function assertPriceNotBelowCost({ costPrice, sellingPrice }) {
     }
 }
 
+/**
+ * The own price of a whole pack ("1 bag = 50 kg for 7,700"): only for a fixed
+ * product, and not below what the pack costs. `before` is the saved product: like
+ * the selling price, a pack and a cost that did not change are not checked again.
+ */
+export function assertPackPrice({ pack, costPrice, dailyRate, openPrice, before = null }) {
+    if (typeof pack?.price !== "number") return;
+    const refuse = (message) => { throw new AppError(400, message, { code: "BUSINESS_RULE", field: "pack.price" }); };
+    if (dailyRate === true || openPrice === true) {
+        refuse("A whole pack can have its own price only when the product has a fixed price");
+    }
+    if (before && costPrice === before.costPrice && pack.price === before.pack?.price && pack.size === before.pack?.size) return;
+    if (isBelowCost({ costPrice: costPrice * pack.size, sellingPrice: pack.price })) refuse(PRICE_BELOW_COST_MESSAGE);
+}
+
 const ownerOnly = (role, field, message) => {
     if (role !== "admin") throw new AppError(403, message, { code: "BUSINESS_RULE", field });
 };
@@ -140,6 +155,7 @@ const assertOpenForMinPrice = (isOpen, minPrice) => {
  *  - switched off: rateDay is removed, so it can't be wrong when the option is
  *    switched on again, and the price must not be below cost any more.
  * Open: sellingPrice is the usual price, 0 = none. Leaving open needs a price.
+ * Both: a pack keeps its size but has no own price.
  */
 export async function updateTypedItem({ organizationId, userId, role, itemId, set, unset = {} }) {
     return runInTransaction(async (session) => {
@@ -163,6 +179,8 @@ export async function updateTypedItem({ organizationId, userId, role, itemId, se
         }
 
         const remove = { ...unset };
+        assertPackPrice({ pack: set.pack, costPrice, dailyRate: isDaily, openPrice: isOpen, before: item });
+        if ((isDaily || isOpen) && !set.pack && !remove.pack) remove["pack.price"] = 1;
         const day = todayLocal();
         let rate;
         if (isOpen) {
@@ -244,6 +262,7 @@ export async function createItem(input) {
     // After the replay check, so a retried key still returns the first item.
     assertNewPrices(input.data);
     assertPackForUnit(input.data.unit, input.data.pack);
+    assertPackPrice(input.data);
 
     try {
         const result = await runInTransaction((session) => createInSession(input, session));

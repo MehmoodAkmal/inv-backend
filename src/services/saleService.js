@@ -14,6 +14,7 @@ import {
     assertDiscountRules, assertNotBelowCost, assertNotBelowLowest, assertPriceGiven, checkOpenLine, lineAtLowest, lineFloor, lineLowest,
 } from "./discountRules.js";
 import { ratesInForce, samePrice } from "./rateService.js";
+import { amountFits, givenPrice, lineMoney, packFits, packPriceAt, readOfflineLines } from "./saleLines.js";
 import { removeStockFIFO, removeAvailableStockFIFO, requireActiveBranch, saveMovements } from "./inventoryCore.js";
 import { resolveMoneyAccount, moneyBranchOf } from "./moneyAccountService.js";
 import { post } from "./ledger/postingService.js";
@@ -98,14 +99,58 @@ function saleFingerprint({ branchId, paymentType, customerId, items, amountPaid,
     const paid = settledPaid({ paymentType, items, discount, totalAmount, paid: round2(amountPaid), offline: false });
     return fingerprint({
         branchId: idKey(branchId), paymentType, customerId: idKey(customerId),
-        items: items.map((l) => [idKey(l.itemId), roundQty(l.quantity), round2(l.sellingPrice)]),
+        // amount and packs only when sent, so the keys of older sales still
+        // match. The price per unit of a pack line is not used, so not compared.
+        items: items.map((l) => [
+            idKey(l.itemId), roundQty(l.quantity), l.packs ? null : round2(l.sellingPrice),
+            ...(l.amount ? ["amount", round2(l.amount)] : []),
+            ...(l.packs ? ["packs", l.packs, round2(l.packPrice)] : []),
+        ]),
         paid, discount: round2(discount), note: textKey(note),
         moneyAccountId: paid > 0 ? idKey(moneyAccountId) : null, // ignored when nothing is paid
     });
 }
 
+/** Does the line belong to the product as it is now? True for a plain line. */
+const soldAsFits = ({ item, line, quantity }) => {
+    if (line.broken) return false;
+    if (line.packs) return packFits({ item, line, quantity });
+    return line.amount === undefined || line.amount === null
+        || amountFits({ unit: item.unit, quantity, price: line.sellingPrice, amount: line.amount });
+};
+
+/** Online: 400 for an amount or a pack that does not belong to the line. */
+function assertSoldAs({ items, lineQty, itemMap }) {
+    for (const [i, line] of items.entries()) {
+        const item = itemMap.get(line.itemId.toString());
+        if (soldAsFits({ item, line, quantity: lineQty[i] })) continue;
+        throw line.packs
+            ? new AppError(400, `The pack of "${item.name}" was changed. Remove this line and add it again.`,
+                { code: "PACK_CHANGED", field: `items.${i}.packs` })
+            : new AppError(400, `The amount of "${item.name}" does not match its weight. Enter it again.`,
+                { code: "AMOUNT_MISMATCH", field: `items.${i}.amount` });
+    }
+}
+
+/** Was the line sold at the product's price, with `rate` as its price per unit? */
+const pricedAt = (item, line, rate) => (line.packs
+    ? Boolean(item.pack) && samePrice(line.packPrice, packPriceAt(item, rate))
+    : samePrice(line.sellingPrice, rate));
+
+/** What is saved of an amount or pack line; the pack is a copy, so an old sale never changes. */
+function soldAsFields({ item, line, quantity }) {
+    if (line.packs) {
+        const packSize = packFits({ item, line, quantity }) ? item.pack.size : roundQty(quantity / line.packs);
+        return {
+            packs: line.packs, packPrice: line.packPrice,
+            ...(item.pack ? { packName: item.pack.name } : {}), ...(packSize > 0 ? { packSize } : {}),
+        };
+    }
+    return line.amount === undefined || line.amount === null ? {} : { amount: round2(line.amount) };
+}
+
 const saleTotals = (items, quantities, discount) => {
-    const subtotal = round2(items.reduce((s, l, i) => s + lineAmount(quantities[i], l.sellingPrice), 0));
+    const subtotal = round2(items.reduce((s, l, i) => s + lineMoney(l, quantities[i]), 0));
     return { subtotal, totalAmount: round2(subtotal - discount) };
 };
 
@@ -208,14 +253,14 @@ function settledPaid({ paymentType, items, discount, totalAmount, paid, offline 
     if (paid <= 0 && !offline) return paid;
     if (paymentType === "cash") return totalAmount;
 
-    const counterSubtotal = items.reduce((s, l) => s + paisa(l.quantity * l.sellingPrice), 0);
+    const counterSubtotal = items.reduce((s, l) => s + paisa(lineMoney(l, l.quantity, (q, price) => q * price)), 0);
     return paisa(paid) === counterSubtotal - paisa(discount) ? totalAmount : paid;
 }
 
 async function createSaleInSession(input, session) {
     const {
         organizationId, userId, paymentType, customerId, ownBranchId = null,
-        items, amountPaid, discount = 0, note, idempotencyKey,
+        amountPaid, discount = 0, note, idempotencyKey,
         offline = false, timing = null, canEditPrice = true, moneyAccountId = null,
         role = "cashier", requestHash = null,
     } = input;
@@ -247,7 +292,7 @@ async function createSaleInSession(input, session) {
     }).session(session));
 
     // ── Items ──────────────────────────────────────────────────────────────
-    const requestedIds = items.map((l) => l.itemId.toString());
+    const requestedIds = input.items.map((l) => l.itemId.toString());
     // An offline sale already happened at the counter: an item or customer
     // deactivated since the Counter last synced is still accepted.
     const activeOnly = offline ? {} : { isActive: true };
@@ -260,12 +305,17 @@ async function createSaleInSession(input, session) {
     // Quantities: a whole-unit item (piece, bag, box) takes whole numbers.
     // An offline sale already happened at the counter, so it is never refused
     // for this; its quantity is just rounded to 3 decimals (never to zero).
-    const lineQty = items.map((l, i) => {
+    const lineQty = input.items.map((l, i) => {
         if (offline) return Math.max(QTY_MIN, roundQty(l.quantity));
         const item = itemMap.get(l.itemId.toString());
         assertQtyForUnit(item.unit, l.quantity, { field: `items.${i}.quantity`, itemName: item.name });
         return roundQty(l.quantity);
     });
+
+    const items = offline
+        ? readOfflineLines({ items: input.items, quantities: lineQty, paymentType, amountPaid: round2(amountPaid), discount })
+        : input.items;
+    if (!offline) assertSoldAs({ items, lineQty, itemMap });
 
     // An open product has no price until the seller types one. Before the
     // discount rules, which would call a sale of 0 "free".
@@ -273,7 +323,7 @@ async function createSaleInSession(input, session) {
     const hasOpen = items.some(isOpen);
     if (hasOpen && !offline) {
         for (const [index, l] of items.entries()) {
-            if (isOpen(l)) assertPriceGiven({ item: itemMap.get(l.itemId.toString()), index, price: l.sellingPrice });
+            if (isOpen(l)) assertPriceGiven({ item: itemMap.get(l.itemId.toString()), index, price: givenPrice(l) });
         }
     }
 
@@ -340,6 +390,7 @@ async function createSaleInSession(input, session) {
 
     let anyShort = false;
     let anyPriceChanged = false;
+    let unreadable = false;
     let floor = 0; // what the sale must bring in, see lineFloor
     let lowest = 0; // the same with the lowest prices of open products, see lineLowest
     let priceLow = false;
@@ -352,7 +403,7 @@ async function createSaleInSession(input, session) {
     const olderRateIds = soldAt && !isOwner
         ? items.filter((l) => {
             const item = itemMap.get(l.itemId.toString());
-            return item.dailyRate === true && !samePrice(l.sellingPrice, item.sellingPrice);
+            return item.dailyRate === true && !pricedAt(item, l, item.sellingPrice);
         }).map((l) => l.itemId.toString())
         : [];
     const olderRates = olderRateIds.length
@@ -367,18 +418,24 @@ async function createSaleInSession(input, session) {
         // counter may have charged an older cached price, so the sale is kept
         // and flagged with the server's current price for review. A daily rate
         // that was right when the sale was made is not another price.
-        const atRate = samePrice(line.sellingPrice, item.sellingPrice)
-            || Boolean(olderRates.get(String(item._id))?.some((rate) => samePrice(rate, line.sellingPrice)));
+        const atRate = pricedAt(item, line, item.sellingPrice)
+            || Boolean(olderRates.get(String(item._id))?.some((rate) => pricedAt(item, line, rate)));
+        // Offline only (online it was refused above): an amount that does not
+        // belong to the weight, or a pack the product does not have (any more).
+        const misfit = offline && !soldAsFits({ item, line, quantity: qty });
         // The price of an open product is the seller's to agree.
         const open = item.openPrice === true;
         const priceChanged = !open && !canEditPrice && !atRate;
         if (priceChanged && !offline) {
             throw new AppError(
                 403,
-                `You can't change the price of "${item.name}". Its price is ${round2(item.sellingPrice)}.`
+                `You can't change the price of "${item.name}". ${line.packs
+                    ? `The price of a whole ${item.pack.name} is ${round2(packPriceAt(item, item.sellingPrice))}.`
+                    : `Its price is ${round2(item.sellingPrice)}.`}`
             );
         }
-        if (priceChanged) anyPriceChanged = true;
+        if (priceChanged || misfit) anyPriceChanged = true;
+        if (line.broken) unreadable = true;
 
         // Online: take stock only if enough is left (atomic, no oversell).
         // Offline: take what the branch has (never below zero); the rest is
@@ -395,18 +452,18 @@ async function createSaleInSession(input, session) {
         // the line total. The exact cost of the same weight can be a paisa more
         // or less each time, and a sale at cost must not be refused for that.
         const ruleCost = round2(taken.allocations.reduce((s, a) => s + a.quantity * a.costPrice, 0)) + shortCost;
-        const lineTotal = lineAmount(qty, line.sellingPrice);
+        const lineTotal = lineMoney(line, qty);
         // At the owner's rate the line's own total is used, so rounding can
         // never refuse a plain sale.
         const lineMin = lineFloor({
             item, cost: ruleCost,
-            rateAmount: atRate ? lineTotal : lineAmount(qty, item.sellingPrice),
+            rateAmount: atRate && !misfit ? lineTotal : lineAmount(qty, item.sellingPrice),
         });
         floor += lineMin;
         if (hasOpen) lowest += lineLowest({ item, quantity: qty, cost: ruleCost, floor: lineMin });
         if (open) {
             const low = checkOpenLine({
-                role, item, index: lineIndex, quantity: qty, price: line.sellingPrice, lineTotal, cost: ruleCost, offline,
+                role, item, index: lineIndex, quantity: qty, price: givenPrice(line), lineTotal, cost: ruleCost, offline,
             });
             if (low.priceLow) priceLow = true;
             if (low.belowCost) openBelowCost = true;
@@ -416,14 +473,16 @@ async function createSaleInSession(input, session) {
             itemId: item._id,
             itemName: item.name,
             quantity: qty,
-            sellingPrice: line.sellingPrice,
+            // A pack line: the price per unit that was really paid, in full.
+            sellingPrice: line.packs ? lineTotal / qty : line.sellingPrice,
             // Not rounded: quantity x this gives the line's cost to the paisa in
             // the books and every report.
             costPriceAtSale: lineCost / qty,
             lineTotal,
+            ...soldAsFields({ item, line, quantity: qty }),
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
-            ...(priceChanged ? { listPrice: round2(item.sellingPrice) } : {}),
+            ...(priceChanged || (misfit && !open) ? { listPrice: round2(item.sellingPrice) } : {}),
             ...(open && item.sellingPrice > 0 ? { usualPrice: round2(item.sellingPrice) } : {}),
             ...(open && lineTotal < lineAtLowest({ item, quantity: qty }) ? { lowestPrice: round2(item.minPrice) } : {}),
         });
@@ -473,7 +532,10 @@ async function createSaleInSession(input, session) {
         ...(customerNotShared ? ["other_branch_customer"] : []),
         ...(countedAt.size ? [SOLD_BEFORE_COUNT] : []),
     ];
-    const offlineNote = [timing?.offlineNote, place.note].filter(Boolean).join(". ") || null;
+    const offlineNote = [
+        timing?.offlineNote, place.note,
+        unreadable ? "The amount or pack of a line could not be read; its total was worked out from the money paid" : null,
+    ].filter(Boolean).join(". ") || null;
 
     const balanceDue = round2(totalAmount - paid);
 

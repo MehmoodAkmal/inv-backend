@@ -86,7 +86,7 @@ describe("the pack of a product", () => {
             [kg, { name: "bag", size: 0 }, "pack.size"], [kg, { name: "bag", size: -5 }, "pack.size"],
             [kg, { name: "bag", size: 1.2345 }, "pack.size"], [kg, { name: "bag" }, "pack.size"],
             [kg, { size: 50 }, "pack.name"], [kg, { name: "sack", size: 50 }, "pack.name"],
-            [kg, { name: "bag", size: 50, price: 7700 }, "pack.price"], [kg, { name: "bag", size: 50, price: 0 }, "pack.price"],
+            [kg, { name: "bag", size: 50, price: 7700.005 }, "pack.price"], [kg, { name: "bag", size: 50, price: 0 }, "pack.price"],
             [piece, { name: "carton", size: 2.5 }, "pack.size"], [bagged, { name: "carton", size: 1.5 }, "pack.size"],
             [bagged, { name: "bag", size: 2 }, "pack.name"],
         ];
@@ -95,7 +95,6 @@ describe("the pack of a product", () => {
             refused(await ctx.api.post("/items", body(ctx, { unit: item.unit, pack })), 400, "VALIDATION_ERROR", field);
         }
         assert.deepEqual([(await raw(kg)).pack, "pack" in await raw(piece)], [BAG, false]);
-        assert.match(refused(await ctx.api.put(`/items/${id(kg)}`, { pack: { ...BAG, price: 7700 } }), 400, "VALIDATION_ERROR").message, /can't be saved yet/);
     });
 
     test("another unit removes the pack, unless a new one is sent; that one is checked against the new unit", async () => {
