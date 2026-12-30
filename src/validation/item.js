@@ -1,5 +1,6 @@
 import joi from "joi";
-import { qty } from "../utils/quantity.js";
+import { PACK_NAMES } from "../Schemas/item.js";
+import { hasValidDecimals, qty } from "../utils/quantity.js";
 
 const UNITS = ["kg", "bag", "piece", "litre", "box"];
 
@@ -8,6 +9,20 @@ const UNITS = ["kg", "bag", "piece", "litre", "box"];
 const openPrice = () => joi.boolean().when("dailyRate", { is: true, then: joi.valid(false) })
     .messages({ "any.only": "A product can't have a daily rate and an agreed price together" });
 const minPrice = () => joi.number().min(0).allow(null); // null = no lowest price
+
+// "1 bag = 50 kg", always sent as a whole; null = no pack. What depends on the
+// unit is checked in services/priceRules.js (assertPackForUnit).
+const pack = () => joi.object({
+    name: joi.string().valid(...PACK_NAMES).required(),
+    size: joi.number().positive().required()
+        .custom((value, helpers) => (hasValidDecimals(value) ? value : helpers.error("pack.decimals")))
+        .messages({
+            "number.positive": "The size must be more than 0",
+            "pack.decimals": "The size can have at most 3 decimal places",
+        }),
+    // TODO release 4 (own price for a whole bag): until then it is never saved.
+    price: joi.any().forbidden().messages({ "any.unknown": "A price for a whole pack can't be saved yet" }),
+}).allow(null);
 
 export const createItemSchema = joi.object({
     categoryId: joi.string().hex().length(24).required(),
@@ -22,6 +37,7 @@ export const createItemSchema = joi.object({
     dailyRate: joi.boolean().optional(), // "Rate changes daily": only the owner may switch it
     openPrice: openPrice(),
     minPrice: minPrice(),
+    pack: pack(),
     // Stock the shop already has, added in the same transaction as the item
     // (same rules as POST /stock/add: any positive quantity).
     openingStock: joi.array().max(50).items(joi.object({
@@ -46,4 +62,5 @@ export const updateItemSchema = joi.object({
     dailyRate: joi.boolean().optional(),
     openPrice: openPrice(),
     minPrice: minPrice(),
+    pack: pack(),
 }).min(1);

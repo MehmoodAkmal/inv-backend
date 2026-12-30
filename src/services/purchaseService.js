@@ -23,7 +23,10 @@ const purchaseHash = (p) => fingerprint({
     billNumber: textKey(p.billNumber), billDate: textKey(p.billDate), note: textKey(p.note),
     paidAmount: p.paidAmount ?? null, paidFromAccountId: idKey(p.paidFromAccountId),
     lines: p.lines.map((l) => [
-        idKey(l.itemId), roundQty(l.quantity), l.costPrice, l.sellingPrice ?? null, textKey(l.batchNumber)?.toUpperCase() ?? null,
+        idKey(l.itemId), ...(l.packs ? [null, null] : [roundQty(l.quantity), l.costPrice]),
+        l.sellingPrice ?? null, textKey(l.batchNumber)?.toUpperCase() ?? null,
+        // Only on a line typed in packs, so the keys of older bills still match.
+        ...(l.packs ? [l.packs, l.packSize, l.packCost] : []),
     ]),
 });
 
@@ -93,9 +96,10 @@ async function savePurchase(input, session) {
     const [purchase] = await Purchase.create([{
         _id, organizationId, branchId: branch._id, supplierId: supplier?.id ?? null, createdBy: userId,
         billNumber: billNumber || undefined, billDate: input.billDate || null, note: input.note || null,
-        lines: lines.map(({ item, batch, amount, paid }) => ({
+        lines: lines.map(({ item, batch, amount, paid, pack }) => ({
             itemId: item._id, name: item.name, unit: item.unit,
             quantity: batch.initialQuantity, costPrice: batch.costPrice, amount, paid, batchId: batch._id,
+            ...pack, // what was typed, and the product's pack as it was then
         })),
         total: round2(lines.reduce((sum, l) => sum + l.amount, 0)),
         paidAmount: round2(lines.reduce((sum, l) => sum + l.paid, 0)),

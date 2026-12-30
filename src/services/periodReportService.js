@@ -292,7 +292,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
                 value: { $sum: { $multiply: ["$remainingQuantity", "$costPrice"] } },
             }},
         ]),
-        Item.find({ organizationId: orgId }).select("name sku unit costPrice reorderLevel isActive").lean(),
+        Item.find({ organizationId: orgId }).select("name sku unit pack costPrice reorderLevel isActive").lean(),
         StockMovement.aggregate([
             { $match: { ...base, type: "sale", createdAt: { $gte: since } } },
             { $group: { _id: { b: "$branchId", i: "$itemId" } } },
@@ -346,7 +346,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
         if (!item.isActive) continue;
 
         const entry = {
-            itemId: String(item._id), itemName: item.name, sku: item.sku ?? null, unit: item.unit,
+            itemId: String(item._id), itemName: item.name, sku: item.sku ?? null, unit: item.unit, ...(item.pack ? { pack: item.pack } : {}),
             branchId: String(s.branchId), branchName: row.branchName,
             quantity: s.quantity, reorderLevel: item.reorderLevel ?? 0,
         };

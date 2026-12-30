@@ -6,6 +6,7 @@ import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
 import * as itemService from "../services/itemService.js";
 import { generateItemSku, isBelowCost, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
+import { assertPackForUnit } from "../services/priceRules.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
@@ -273,6 +274,13 @@ export const updateItem = async (req, res) => {
         }
 
         let unset;
+        // The size of a pack is in the product's unit, so another unit without
+        // a new pack removes it. null removes it too.
+        if (value.pack) assertPackForUnit(value.unit ?? item.unit, value.pack);
+        else if (value.pack === null || (value.unit !== undefined && value.unit !== item.unit)) {
+            delete value.pack;
+            unset = { pack: 1 };
+        }
         if (value.barcode !== undefined) {
             const { barcode } = value; // already trimmed
             if (barcode) {
@@ -283,7 +291,7 @@ export const updateItem = async (req, res) => {
                 }
             } else {
                 delete value.barcode;
-                unset = { barcode: 1 }; // empty = no barcode, so another product can have it
+                unset = { ...unset, barcode: 1 }; // empty = no barcode, so another product can have it
             }
         }
 

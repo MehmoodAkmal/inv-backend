@@ -212,8 +212,8 @@ export function isFoundBatch(batchNumber, since = 0) {
  * Value of FIFO allocations [{ batchNumber, quantity, costPrice, value? }]:
  * { total, found } in rupees, `found` = the part from gap batches (see
  * isFoundBatch). Each is rounded once, over the whole list. `value` is the
- * exact cost taken from the lot; sales from before it existed, and transfers
- * and adjustments, do not store it and use quantity x cost.
+ * exact cost taken from the lot; adjustments, and older sales and transfers,
+ * do not store it and use quantity x cost.
  */
 export function allocationValue(allocations = [], since = 0) {
     let total = 0;
@@ -310,8 +310,14 @@ export function returnDraft({ saleReturn, customer, money }) {
 }
 
 /**
+ * What a stock in is worth: the saved amount, the same as on the bill and in
+ * the supplier's account. An older lot has none: quantity x cost, as it was posted.
+ */
+export const stockInValue = (batch) => batch.value ?? round2(batch.initialQuantity * batch.costPrice);
+
+/**
  * #5/#6 Stock in (also product-create opening stock).
- *   Dr Inventory (quantity x cost, the batch's branch)
+ *   Dr Inventory (stockInValue, the batch's branch)
  *   with a supplier: Cr AP (HO); when paid also Dr AP / Cr money (`paid`)
  *   no supplier + a non-drawer account: Cr that account
  *   no supplier + drawer or none: Cr Owner capital (owner decision: the
@@ -320,7 +326,7 @@ export function returnDraft({ saleReturn, customer, money }) {
  * `money` = { moneyAccountId, branchId } of batch.paidFromAccountId, null when absent.
  */
 export function stockInDraft({ batch, supplier, paid = 0, money = null, userId }) {
-    const value = round2(batch.initialQuantity * batch.costPrice);
+    const value = stockInValue(batch);
     if (!(value > 0)) return null;
     const branchId = batch.branchId;
     const lines = [line("inventory", branchId, value, 0)];
@@ -435,7 +441,7 @@ const receivedValue = (transfer) => sum2(transfer.items, (line_) => {
     const qty = line_.receivedQuantity ?? line_.quantity;
     const fallback = line_.quantity > 0 ? line_.costValue / line_.quantity : 0;
     return splitLots(line_.batchAllocations ?? [], qty, fallback)
-        .received.reduce((s, l) => s + l.quantity * l.costPrice, 0);
+        .received.reduce((s, l) => s + (l.value ?? l.quantity * l.costPrice), 0);
 });
 
 /**
@@ -468,7 +474,7 @@ export function transferCancelDraft({ transfer, userId }) {
     const branchId = transfer.fromBranchId;
     const transit = round2(transfer.totalValue);
     const inventory = sum2(transfer.items, (l) => (l.batchAllocations?.length
-        ? l.batchAllocations.reduce((s, a) => s + a.quantity * a.costPrice, 0)
+        ? l.batchAllocations.reduce((s, a) => s + (a.value ?? a.quantity * a.costPrice), 0)
         : l.costValue));
     return {
         date: transfer.cancelledAt,

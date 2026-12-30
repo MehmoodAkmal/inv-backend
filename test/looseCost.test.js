@@ -4,6 +4,7 @@
 process.env.LEDGER_STRICT = "1";
 import { test, before, after, describe } from "node:test";
 import assert from "node:assert/strict";
+import mongoose from "mongoose";
 import { startApp, stopApp, seedOrg, createItem, stockIn, addBranch, staffUser } from "./helpers.js";
 import { assertLedgerInvariants, ledgerState } from "./ledgerInvariant.js";
 import { startLedger } from "../src/services/ledger/startLedger.js";
@@ -161,7 +162,7 @@ describe("a bag of 48 kg at Rs 7,000", () => {
             await stockIn(ctx, item._id, kg, cost);
             const sale = await sell(ctx, item, Array(Math.round(kg / portion)).fill(portion));
             assertExact(sale);
-            assert.equal(costOf(sale), round2(kg * cost), `${kg} kg at ${cost}`);
+            assert.equal(costOf(sale), lineAmount(kg, cost), `${kg} kg at ${cost}`);
         }
         assert.deepEqual([await booksOf(ctx, "inventory"), await lotsValue(ctx)], [0, 0]);
         await assertChecks(ctx);
@@ -241,7 +242,7 @@ describe("goods that come back, move or are corrected", () => {
         await assertReposts(ctx);
     });
 
-    test("transfer sent, received short, and cancelled: about a paisa each", async () => {
+    test("transfer sent, received short, sent back: no paisa is lost on the way", async () => {
         const s = await shop();
         const { ctx, sugar } = s;
         const to = await addBranch(ctx, "Gulshan");
@@ -252,18 +253,105 @@ describe("goods that come back, move or are corrected", () => {
         }), 201);
 
         const first = await send(17.25);
-        await assertDrift(ctx, 1);
         const raw = await StockTransfer.findById(first._id).lean();
-        assert.equal("value" in raw.items[0].batchAllocations[0], false, "a transfer line does not store it");
+        assert.equal(raw.items[0].batchAllocations[0].value, raw.totalValue);
+        assert.equal(await booksOf(ctx, "stock_differences"), 0);
         ok(await ctx.api.post(`/transfers/${first._id}/receive`, { items: [{ itemId: id(sugar), receivedQuantity: 17 }] }));
-        await assertDrift(ctx, 1, to);
+        const got = await StockTransfer.findById(first._id).lean();
         assert.equal(await booksOf(ctx, "inventory", to), 2479.17);
+        assert.equal(got.totalShortfallValue, round2(raw.totalValue - 2479.17));
+        assert.equal(await booksOf(ctx, "stock_differences"), got.totalShortfallValue, "only the missing goods");
 
         const second = await send(48);
         ok(await ctx.api.post(`/transfers/${second._id}/cancel`, { reason: "wrong" }));
-        await assertDrift(ctx, 2);
+        assert.equal(await booksOf(ctx, "stock_in_transit"), 0);
+        await assertDrift(ctx, 1);
         await assertChecks(ctx);
         await assertReposts(ctx);
+
+        // Everything is sold: both branches end at exactly zero.
+        await sell(ctx, sugar, 222.5);
+        await sell(ctx, sugar, 17, { branchId: id(to) });
+        assert.deepEqual([await booksOf(ctx, "inventory"), await booksOf(ctx, "inventory", to)], [0, 0]);
+        assert.equal(await booksOf(ctx, "stock_differences"), got.totalShortfallValue);
+        await assertChecks(ctx);
+    });
+
+    test("192 small transfers of one bag do not add up to a difference", async () => {
+        const s = await shop();
+        const { ctx, sugar } = s;
+        const to = await addBranch(ctx, "Gulshan");
+        await bill(s, sugar, 48);
+        for (let i = 0; i < 192; i += 1) {
+            const { _id } = ok(await ctx.api.post("/transfers", {
+                fromBranchId: id(ctx.branch), toBranchId: id(to), items: [{ itemId: id(sugar), quantity: 0.25 }],
+            }), 201);
+            ok(await ctx.api.post(`/transfers/${_id}/receive`, {}));
+        }
+        assert.deepEqual([await booksOf(ctx, "inventory"), await booksOf(ctx, "inventory", to)], [0, 7000]);
+        assert.equal(await booksOf(ctx, "stock_differences"), 0);
+        await sell(ctx, sugar, Array(96).fill(0.5), { branchId: id(to) });
+        assert.deepEqual([await booksOf(ctx, "inventory", to), await booksOf(ctx, "cogs", to)], [0, 7000]);
+        await assertChecks(ctx);
+    });
+
+    test("a transfer sent before lots had a value is received, cancelled and reposted as before", async () => {
+        const s = await shop();
+        const { ctx, sugar } = s;
+        const to = await addBranch(ctx, "Gulshan");
+        await bill(s, sugar, 48);
+        const old = [];
+        for (let i = 0; i < 2; i += 1) {
+            const { _id } = ok(await ctx.api.post("/transfers", {
+                fromBranchId: id(ctx.branch), toBranchId: id(to), items: [{ itemId: id(sugar), quantity: 0.25 }],
+            }), 201);
+            await StockTransfer.collection.updateOne({ _id: new mongoose.Types.ObjectId(_id) }, { $unset: { "items.0.batchAllocations.0.value": "" } });
+            await JournalEntry.collection.deleteOne({ organizationId: ctx.org._id, postingKey: `trf-send:${_id}` });
+            old.push(_id);
+        }
+        await repostMissing({ organizationId: ctx.org._id });
+        ok(await ctx.api.post(`/transfers/${old[0]}/receive`, {}));
+        ok(await ctx.api.post(`/transfers/${old[1]}/cancel`, {}));
+        assert.equal(await booksOf(ctx, "inventory", to), 36.46, "0.25 x 145.8333, rounded");
+        const lots = await StockBatch.find({ organizationId: ctx.org._id, batchNumber: /^TRF-/ }).lean();
+        assert.deepEqual(lots.map((l) => ["value" in l, l.costPrice]), [[false, BAG], [false, BAG]]);
+        await assertChecks(ctx);
+        await assertReposts(ctx);
+    });
+
+    test("2.5 kg at 19.99: bill, supplier, books, lot, sales and undo all say 49.98", async () => {
+        const s = await shop();
+        const { ctx } = s;
+        const item = await createItem(ctx, { unit: "kg", costPrice: 19.99, sellingPrice: 160 });
+        const owed = async () => (await Supplier.findById(s.supplier._id).lean()).currentBalance;
+        await bill(s, item, 2.5, 19.99);
+        assert.deepEqual([await owed(), await booksOf(ctx, "inventory"), await booksOf(ctx, "ap", null)], [49.98, 49.98, -49.98]);
+        assert.equal(ok(await ctx.api.get("/reports/period/stock")).movements.total.purchased.value, 49.98);
+        const sale = await sell(ctx, item, Array(10).fill(0.25));
+        assert.deepEqual([costOf(sale), await booksOf(ctx, "inventory")], [49.98, 0]);
+        const second = await bill(s, item, 2.5, 19.99);
+        ok(await ctx.api.post(`/purchases/${second.purchase._id}/reverse`, { reason: "twice" }, key()));
+        assert.deepEqual([await owed(), await booksOf(ctx, "inventory")], [49.98, 0]);
+        await assertChecks(ctx);
+        await assertReposts(ctx);
+    });
+
+    test("an older lot without a value keeps its old entry and is not shown as changed", async () => {
+        const s = await shop();
+        const { ctx } = s;
+        const item = await createItem(ctx, { unit: "kg", costPrice: 19.99, sellingPrice: 160 });
+        await bill(s, item, 2.5, 19.99);
+        const lot = await StockBatch.findOne({ organizationId: ctx.org._id }).lean();
+        await StockBatch.collection.updateOne({ _id: lot._id }, { $unset: { value: "" } });
+        await JournalEntry.collection.deleteOne({ organizationId: ctx.org._id, postingKey: `stockin:${lot._id}` });
+        assert.equal((await repostMissing({ organizationId: ctx.org._id })).posted, 1);
+        assert.equal(await booksOf(ctx, "inventory"), 49.97, "as it was posted before");
+        await sell(ctx, item, Array(10).fill(0.25));
+        assert.equal(await booksOf(ctx, "inventory"), 0);
+        const { checks } = await runChecksSection({ organizationId: ctx.org._id, section: "sources" });
+        assert.deepEqual(checks.map((c) => c.status), ["ok", "ok", "ok", "ok"]);
+        const books = (await runChecksSection({ organizationId: ctx.org._id, section: "books" })).checks.filter((c) => c.status !== "ok");
+        assert.deepEqual(books.map((c) => [c.key, c.difference]), [["ap", -0.01]], "the old paisa stays");
     });
 
     test("corrections and a stock count use the exact cost and leave nothing behind", async () => {

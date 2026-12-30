@@ -61,10 +61,10 @@ export const stripStockRowCost = (row) => {
     return { ...row, itemId: stripPopulatedItem(row.itemId) };
 };
 
-/** StockBatch: costPrice, plus the populated item's costPrice. */
+/** StockBatch: costPrice and value, plus the populated item's costPrice. */
 export const stripBatchCost = (batch) => {
     if (!batch) return batch;
-    const out = omit(batch, ["costPrice"]);
+    const out = omit(batch, ["costPrice", "value"]);
     if (out.reversals) out.reversals = mapLines(out.reversals, (r) => omit(r, ["value"]));
     if (out.itemId !== undefined) out.itemId = stripPopulatedItem(out.itemId);
     return out;

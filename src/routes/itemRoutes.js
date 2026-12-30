@@ -13,6 +13,8 @@ import { branchScope } from "../middleware/branchScope.js";
 
 const itemRouter = express.Router();
 
+// POST and PUT /items: pack { name: bag | carton | can | packet, size } ("1 bag = 50 kg"), always as a whole;
+// null removes it, and so does another unit without a pack. Errors on pack.name, pack.size, pack.price.
 itemRouter.get("/items/generate-sku", authentication, authorization("admin", "manager", "cashier"), checkPermission("items", "view"), getNextSku);
 itemRouter.post("/items",     authentication, authorization("admin", "manager", "cashier"), checkPermission("items", "create"), branchScope, createItem);
 itemRouter.get("/items",      authentication, authorization("admin", "manager", "cashier"), checkPermission("items", "view"), getItems);

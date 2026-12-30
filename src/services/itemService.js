@@ -8,7 +8,7 @@ import { assertQtyForUnit } from "../utils/quantity.js";
 import { byKey } from "../utils/requestKey.js";
 import { todayLocal } from "../utils/period.js";
 import { changedRate, recordRates, samePrice, toRate } from "./rateService.js";
-import { assertUsualNotBelowLowest } from "./priceRules.js";
+import { assertPackForUnit, assertUsualNotBelowLowest } from "./priceRules.js";
 
 /**
  * Auto-generate a unique, human-friendly SKU for an organization item.
@@ -243,6 +243,7 @@ export async function createItem(input) {
 
     // After the replay check, so a retried key still returns the first item.
     assertNewPrices(input.data);
+    assertPackForUnit(input.data.unit, input.data.pack);
 
     try {
         const result = await runInTransaction((session) => createInSession(input, session));
@@ -303,6 +304,7 @@ async function createInSession(input, session) {
     }
 
     const value = { ...data };
+    if (value.pack === null) delete value.pack;
     let sku = value.sku ? value.sku.trim().toUpperCase() : "";
 
     if (sku) {

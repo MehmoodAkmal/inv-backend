@@ -58,8 +58,9 @@ const stockMovementSchema = new mongoose.Schema({
     },
     value: {
         type: Number,
-        // purchase_reversal: the cost taken back, in rupees (what the
-        // supplier row and the books use). repack_*: the cost moved. Hidden like costPrice.
+        // In rupees, the same amount as the supplier row and the books.
+        // purchase: what the lot came in for (absent on older rows: quantity x
+        // costPrice). purchase_reversal: the cost taken back. repack_*: the cost moved. Hidden like costPrice.
     },
     supplierId: {
         type: mongoose.Schema.Types.ObjectId,

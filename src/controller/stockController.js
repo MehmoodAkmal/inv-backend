@@ -139,7 +139,7 @@ export const getStockByBranch = async (req, res) => {
         let query = Stock.find(filter)
             .populate({
                 path: "itemId",
-                select: "name sku unit costPrice sellingPrice reorderLevel isActive categoryId",
+                select: "name sku unit pack costPrice sellingPrice reorderLevel isActive categoryId",
                 populate: {
                     path: "categoryId",
                     select: "name",

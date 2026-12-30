@@ -3,7 +3,7 @@ import StockBatch from "../Schemas/stockBatch.js";
 import Branch from "../Schemas/branch.js";
 import StockMovement from "../Schemas/stockMovement.js";
 import { AppError, round2 } from "../utils/transaction.js";
-import { roundQty, QTY_EPS } from "../utils/quantity.js";
+import { lineAmount, roundQty, QTY_EPS } from "../utils/quantity.js";
 
 /**
  * Low-level stock building blocks shared by sales, transfers, adjustments,
@@ -130,6 +130,15 @@ export async function addStockTotals({ organizationId, branchId, lines, session 
 }
 
 /**
+ * What `quantity` units still in a lot are worth, in whole paisa. A lot with a
+ * saved `value` starts at exactly that and is never worth more.
+ */
+function lotValue(lot, quantity) {
+    if (lot.value === undefined || lot.value === null) return round2(lot.costPrice * quantity);
+    return quantity >= lot.initialQuantity ? lot.value : Math.min(lot.value, lineAmount(quantity, lot.costPrice));
+}
+
+/**
  * Allocate `qty` units (already taken off the stock total) over the branch's
  * active batches, oldest first. Stock that predates batches is covered by an
  * auto-created GAPFILL- batch (older ones were called OPENING-) at the item's cost price.
@@ -170,14 +179,14 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
     for (const b of batches) {
         if (needed <= 0) break;
         const take = roundQty(Math.min(b.remainingQuantity, needed));
-        const before = round2(b.costPrice * b.remainingQuantity);
+        const before = lotValue(b, b.remainingQuantity);
         b.remainingQuantity = roundQty(b.remainingQuantity - take);
         if (b.remainingQuantity <= 0) {
             b.remainingQuantity = 0;
             b.status = "depleted";
         }
         await b.save({ session });
-        const value = round2(before - round2(b.costPrice * b.remainingQuantity));
+        const value = round2(before - lotValue(b, b.remainingQuantity));
         allocations.push({ batchId: b._id, batchNumber: b.batchNumber, quantity: take, costPrice: b.costPrice, value });
         totalCost += value;
         needed = roundQty(needed - take);
@@ -229,17 +238,23 @@ export async function removeAvailableStockFIFO({ organizationId, branchId, item,
  * Put stock into a branch as new batches, one per lot, keeping each lot's
  * cost price. Lots with the same cost are merged into one batch.
  *
- * lots: [{ quantity, costPrice }] in the order they should be consumed later.
+ * lots: [{ quantity, costPrice, value? }] in the order they should be consumed
+ * later. value = the exact cost of that lot; without it, quantity x cost.
  * Returns { previousQuantity, newQuantity, batches, totalCost, quantity }.
  */
 export async function addStockLots({ organizationId, branchId, itemId, lots, batchPrefix, note, userId, session }) {
     const merged = [];
     for (const raw of lots) {
-        const lot = { quantity: roundQty(raw.quantity), costPrice: raw.costPrice };
+        const lot = {
+            quantity: roundQty(raw.quantity), costPrice: raw.costPrice,
+            ...(raw.value === undefined || raw.value === null ? {} : { value: raw.value }),
+        };
         if (!(lot.quantity > 0)) continue;
         const last = merged[merged.length - 1];
-        if (last && last.costPrice === lot.costPrice) last.quantity = roundQty(last.quantity + lot.quantity);
-        else merged.push({ quantity: lot.quantity, costPrice: lot.costPrice });
+        if (last && last.costPrice === lot.costPrice && ("value" in last) === ("value" in lot)) {
+            last.quantity = roundQty(last.quantity + lot.quantity);
+            if ("value" in lot) last.value = round2(last.value + lot.value);
+        } else merged.push(lot);
     }
     const quantity = roundQty(merged.reduce((s, l) => s + l.quantity, 0));
     if (quantity <= 0) throw new AppError(400, "Nothing to add");
@@ -248,6 +263,7 @@ export async function addStockLots({ organizationId, branchId, itemId, lots, bat
         organizationId, branchId, itemId,
         batchNumber: makeBatchCode(batchPrefix, i),
         costPrice: lot.costPrice,
+        ...("value" in lot ? { value: lot.value } : {}),
         initialQuantity: lot.quantity,
         remainingQuantity: lot.quantity,
         status: "active",
@@ -267,7 +283,7 @@ export async function addStockLots({ organizationId, branchId, itemId, lots, bat
         newQuantity,
         batches,
         quantity,
-        totalCost: round2(merged.reduce((s, l) => s + l.quantity * l.costPrice, 0)),
+        totalCost: round2(merged.reduce((s, l) => s + (l.value ?? l.quantity * l.costPrice), 0)),
     };
 }
 
