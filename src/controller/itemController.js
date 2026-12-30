@@ -1,9 +1,10 @@
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
-import { createItemSchema, updateItemSchema } from "../validation/item.js";
+import { createItemSchema, repackCheckSchema, repackSchema, updateItemSchema } from "../validation/item.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
+import * as repackService from "../services/repackService.js";
 import * as itemService from "../services/itemService.js";
 import { generateItemSku, isBelowCost, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
 import { assertPackForUnit } from "../services/priceRules.js";
@@ -315,6 +316,36 @@ export const updateItem = async (req, res) => {
     } catch (error) {
         if (error.code === 11000) return sendDuplicateItem(res, error);
         return sendError(res, error, "updateItem");
+    }
+};
+
+// GET /items/:id/repack-check — owner only
+export const getRepackCheck = async (req, res) => {
+    try {
+        const { error, value } = validateInput(repackCheckSchema, req.query);
+        if (error) return failValidation(res, error);
+        const data = await repackService.repackCheck({ ...value, organizationId: req.user.organizationId, itemId: req.params.id });
+        return res.status(200).json({ success: true, message: "Move checked", data });
+    } catch (error) {
+        return sendError(res, error, "getRepackCheck");
+    }
+};
+
+// POST /items/:id/repack — owner only
+export const repackItem = async (req, res) => {
+    try {
+        const { error, value } = validateInput(repackSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const { replayed, ...data } = await repackService.repackItem({
+            ...value, organizationId: req.user.organizationId, userId: req.user.id,
+            itemId: req.params.id, idempotencyKey: getIdempotencyKey(req),
+        });
+        return res.status(200).json({
+            success: true, message: replayed ? "This stock was already moved" : "Stock moved", replayed, data,
+        });
+    } catch (error) {
+        if (error.code === 11000) return sendDuplicateItem(res, error);
+        return sendError(res, error, "repackItem");
     }
 };
 

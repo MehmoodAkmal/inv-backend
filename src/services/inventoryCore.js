@@ -133,7 +133,7 @@ export async function addStockTotals({ organizationId, branchId, lines, session 
  * What `quantity` units still in a lot are worth, in whole paisa. A lot with a
  * saved `value` starts at exactly that and is never worth more.
  */
-function lotValue(lot, quantity) {
+export function lotValue(lot, quantity) {
     if (lot.value === undefined || lot.value === null) return round2(lot.costPrice * quantity);
     return quantity >= lot.initialQuantity ? lot.value : Math.min(lot.value, lineAmount(quantity, lot.costPrice));
 }

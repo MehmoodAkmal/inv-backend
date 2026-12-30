@@ -216,7 +216,7 @@ reportRouter.get("/reports/period/profit-loss", ...periodReport(["reports", "pro
 //   slowMoverDays: 60,
 //   movements: {                  IN THE PERIOD
 //     total: { purchased { units, value }, purchaseUndone { units, value } (stock in taken back), sold { units }, transferredIn { units },
-//              transferredOut { units }, transferCancelledBack { units }, returnedByCustomers { units },
+//              transferredOut { units }, transferCancelledBack { units }, returnedByCustomers { units }, repackedOut { units }, repackedIn { units },
 //              adjusted { added, removed, net, valueAdded, valueRemoved,
 //                         byReason [{ reason, added, removed, valueAdded, valueRemoved }] } },
 //              (adjustments = applied ones, by appliedAt)

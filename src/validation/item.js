@@ -29,6 +29,25 @@ const pack = () => joi.object({
         }),
 }).allow(null);
 
+const repackSize = () => joi.number().positive()
+    .custom((value, helpers) => (hasValidDecimals(value) ? value : helpers.error("pack.decimals")))
+    .messages({
+        "number.positive": "The size must be more than 0",
+        "pack.decimals": "The size can have at most 3 decimal places",
+    });
+
+/** POST /items/:id/repack */
+export const repackSchema = joi.object({
+    toItemId: joi.string().hex().length(24).required(),
+    size: repackSize().required(),
+    moveBarcode: joi.boolean().default(false),
+});
+/** GET /items/:id/repack-check */
+export const repackCheckSchema = joi.object({
+    toItemId: joi.string().hex().length(24),
+    size: repackSize(),
+});
+
 export const createItemSchema = joi.object({
     categoryId: joi.string().hex().length(24).required(),
     name: joi.string().min(2).max(150).trim().required(),

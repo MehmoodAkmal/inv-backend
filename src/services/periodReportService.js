@@ -188,6 +188,10 @@ const emptyMovements = () => ({
     transferredOut: { units: 0 },
     transferCancelledBack: { units: 0 },
     returnedByCustomers: { units: 0 },
+    // Moved to a product sold loose: the same goods, so neither bought, sold nor lost.
+    // Out is in the old unit (bags), in is in the new one (kg).
+    repackedOut: { units: 0 },
+    repackedIn: { units: 0 },
     adjusted: { added: 0, removed: 0, net: 0, valueAdded: 0, valueRemoved: 0, byReason: [] },
 });
 
@@ -245,7 +249,7 @@ async function stockMovements(orgId, branchId, range) {
     const KIND = {
         purchase: "purchased", opening: "openingStock", sale: "sold", transfer_in: "transferredIn", transfer_out: "transferredOut",
         transfer_cancelled: "transferCancelledBack", sale_return: "returnedByCustomers",
-        purchase_reversal: "purchaseUndone",
+        purchase_reversal: "purchaseUndone", repack_out: "repackedOut", repack_in: "repackedIn",
     };
     for (const m of moves) {
         const field = KIND[m._id.k];
