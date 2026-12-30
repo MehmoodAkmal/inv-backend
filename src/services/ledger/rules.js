@@ -209,15 +209,17 @@ export function isFoundBatch(batchNumber, since = 0) {
 }
 
 /**
- * Value of FIFO allocations [{ batchNumber, quantity, costPrice }]:
+ * Value of FIFO allocations [{ batchNumber, quantity, costPrice, value? }]:
  * { total, found } in rupees, `found` = the part from gap batches (see
- * isFoundBatch). Each is rounded once, over the whole list.
+ * isFoundBatch). Each is rounded once, over the whole list. `value` is the
+ * exact cost taken from the lot; sales from before it existed, and transfers
+ * and adjustments, do not store it and use quantity x cost.
  */
 export function allocationValue(allocations = [], since = 0) {
     let total = 0;
     let found = 0;
     for (const a of allocations) {
-        const v = a.quantity * a.costPrice;
+        const v = a.value ?? a.quantity * a.costPrice;
         total += v;
         if (isFoundBatch(a.batchNumber, since)) found += v;
     }
@@ -231,9 +233,11 @@ const sum2 = (rows, fn) => round2(rows.reduce((s, r) => s + fn(r), 0));
  *   Dr money (amountPaid)  Dr AR (balanceDue, the customer's home branch)
  *   Dr Discounts given     Cr Sales (subtotal)
  *   Dr COGS = sum of round2(qty x costPriceAtSale)
- *   Cr Inventory = round2(sum of allocation qty x cost)
+ *     (costPriceAtSale is not rounded, so this is the line's exact cost)
+ *   Cr Inventory = the value of the allocations (allocationValue)
  *   Stock differences takes COGS - Inventory (short-sold units are in COGS
- *   but never left the shelf: a credit; rounding: a few paisa either way)
+ *   but never left the shelf: a credit; older sales, whose costPriceAtSale was
+ *   rounded: a few paisa either way)
  *   gap guard: Dr Inventory / Cr Stock differences for found stock.
  * `money` = { moneyAccountId (null = drawer), branchId } of the paid part.
  * `ledger.startedAt` feeds the gap guard. Date = sale.createdAt (soldAt for

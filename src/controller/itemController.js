@@ -5,7 +5,7 @@ import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
 import * as itemService from "../services/itemService.js";
-import { generateItemSku, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
+import { generateItemSku, isBelowCost, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
@@ -235,7 +235,7 @@ export const updateItem = async (req, res) => {
             const newCost = value.costPrice ?? item.costPrice;
             const newSell = value.sellingPrice ?? item.sellingPrice;
             const priceChanged = newCost !== item.costPrice || newSell !== item.sellingPrice;
-            if (priceChanged && newSell < newCost) {
+            if (priceChanged && isBelowCost({ costPrice: newCost, sellingPrice: newSell })) {
                 return fail(res, 400, PRICE_BELOW_COST_MESSAGE, {
                     code: "BUSINESS_RULE",
                     errors: { sellingPrice: PRICE_BELOW_COST_MESSAGE },

@@ -82,13 +82,19 @@ export const generateItemSku = async (organizationId, itemName, categoryName, se
 export const PRICE_BELOW_COST_MESSAGE = "Selling price can't be lower than cost price";
 
 /**
+ * Both in whole paisa: the cost per kg of a bag is kept in full (145.8333...),
+ * and a price of 145.83 is what the owner sees as equal to it.
+ */
+export const isBelowCost = ({ costPrice, sellingPrice }) => round2(sellingPrice) < round2(costPrice);
+
+/**
  * A product may not sell below what it costs (equal is fine). Used when a
  * product is created or its prices are edited — never on stock in, where a
  * supplier raising the cost is real and must not block the stock, and never for
  * a daily product, whose rate the owner may set at a loss.
  */
 export function assertPriceNotBelowCost({ costPrice, sellingPrice }) {
-    if (typeof costPrice === "number" && typeof sellingPrice === "number" && sellingPrice < costPrice) {
+    if (typeof costPrice === "number" && typeof sellingPrice === "number" && isBelowCost({ costPrice, sellingPrice })) {
         throw new AppError(400, PRICE_BELOW_COST_MESSAGE, { code: "BUSINESS_RULE", field: "sellingPrice" });
     }
 }

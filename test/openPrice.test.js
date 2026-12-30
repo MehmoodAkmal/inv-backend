@@ -173,7 +173,7 @@ describe("sales: the worked examples", () => {
         hidesCost(refused(await sell(cashier, ctx, [[DAP, 4, 1000]]), 403, "PRICE_TOO_LOW", "items.0.sellingPrice"), 950, 1080, 1015, 4060);
         assert.equal(await left(ctx, DAP), 12);
         const data = ok(await sell(cashier, ctx, [[DAP, 3, 1000]]), 201);
-        assert.equal((await Sale.findById(data._id).lean()).items[0].costPriceAtSale, 993.33);
+        assert.equal((await Sale.findById(data._id).lean()).items[0].costPriceAtSale, 2980 / 3); // not rounded
     });
 
     test("15: 2.345 kg at 333.33, cost 300", async () => {

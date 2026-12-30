@@ -33,7 +33,7 @@ describe("sales", () => {
         assert.equal(res.status, 201, res.body.message);
 
         const line = res.body.data.items[0];
-        assert.equal(line.costPriceAtSale, 105.71); // (5×100 + 2×120) / 7
+        assert.equal(line.costPriceAtSale, 740 / 7); // (5×100 + 2×120) / 7, not rounded
         assert.deepEqual(line.batchAllocations.map((b) => b.quantity), [5, 2]);
         assert.equal(await stockQty(ctx, item._id), 3);
 

@@ -58,7 +58,8 @@ export async function requireActiveBranch(organizationId, branchId, session, lab
  * the stock total, then FIFO allocation over the branch's batches.
  *
  * Returns { previousQuantity, newQuantity, allocations, totalCost }.
- * allocations: [{ batchId, batchNumber, quantity, costPrice }] oldest first.
+ * allocations: [{ batchId, batchNumber, quantity, costPrice, value }] oldest
+ * first; value is the cost taken from that lot, see allocateFIFO.
  * Throws AppError 400 when there is not enough stock.
  */
 export async function removeStockFIFO({ organizationId, branchId, item, qty: rawQty, userId, session }) {
@@ -132,7 +133,12 @@ export async function addStockTotals({ organizationId, branchId, lines, session 
  * Allocate `qty` units (already taken off the stock total) over the branch's
  * active batches, oldest first. Stock that predates batches is covered by an
  * auto-created GAPFILL- batch (older ones were called OPENING-) at the item's cost price.
- * Returns { allocations, totalCost }.
+ *
+ * The cost taken from a lot is its value before minus its value after, each in
+ * whole paisa. However many small parts a lot is sold in, they add up to
+ * exactly what it came in for. A plain quantity x cost would round every part
+ * the same way, and the books would leave the stock lots behind.
+ * Returns { allocations, totalCost }, totalCost = the sum of the values.
  */
 async function allocateFIFO({ organizationId, branchId, item, qty, userId, session }) {
     const batches = await StockBatch.find({
@@ -164,14 +170,16 @@ async function allocateFIFO({ organizationId, branchId, item, qty, userId, sessi
     for (const b of batches) {
         if (needed <= 0) break;
         const take = roundQty(Math.min(b.remainingQuantity, needed));
+        const before = round2(b.costPrice * b.remainingQuantity);
         b.remainingQuantity = roundQty(b.remainingQuantity - take);
         if (b.remainingQuantity <= 0) {
             b.remainingQuantity = 0;
             b.status = "depleted";
         }
         await b.save({ session });
-        allocations.push({ batchId: b._id, batchNumber: b.batchNumber, quantity: take, costPrice: b.costPrice });
-        totalCost += take * b.costPrice;
+        const value = round2(before - round2(b.costPrice * b.remainingQuantity));
+        allocations.push({ batchId: b._id, batchNumber: b.batchNumber, quantity: take, costPrice: b.costPrice, value });
+        totalCost += value;
         needed = roundQty(needed - take);
     }
 

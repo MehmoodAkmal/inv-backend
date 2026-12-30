@@ -49,6 +49,53 @@ describe("assertPriceNotBelowCost", () => {
         assertPriceNotBelowCost({ costPrice: 10, sellingPrice: 11 });
         assertPriceNotBelowCost({ costPrice: 0, sellingPrice: 0 });
     });
+
+    test("compares whole paisa: a cost kept in full equals its 2-decimal price", () => {
+        const below = (costPrice, sellingPrice) => assert.throws(() => assertPriceNotBelowCost({ costPrice, sellingPrice }), { message: MESSAGE });
+        assertPriceNotBelowCost({ costPrice: 7000 / 48, sellingPrice: 145.83 });
+        below(7000 / 48, 145.82);
+        assertPriceNotBelowCost({ costPrice: 1000 / 24, sellingPrice: 41.67 });
+        below(1000 / 24, 41.66);
+        assertPriceNotBelowCost({ costPrice: 1000 / 24, sellingPrice: 1000 / 24 });
+    });
+});
+
+describe("a cost of 145.8333 a kg (a 48 kg bag at 7,000)", () => {
+    const COST = 7000 / 48;
+    const make = (ctx, sellingPrice, extra = {}) => ctx.api.post("/items", {
+        categoryId: id(ctx.category), name: `Sugar ${Math.random()}`, unit: "kg", costPrice: COST, sellingPrice, ...extra,
+    });
+    const refusedPlainly = (res) => {
+        assert.equal(res.status, 400);
+        assert.deepEqual(res.body, EXPECTED);
+    };
+
+    test("fixed and open products: 145.83 is saved, 145.82 is refused, on create and on edit", async () => {
+        const ctx = await seedOrg();
+        for (const extra of [{}, { openPrice: true, minPrice: 145 }]) {
+            refusedPlainly(await make(ctx, 145.82, extra));
+            const made = await make(ctx, 145.83, extra);
+            assert.equal(made.status, 201, made.body.message);
+            assert.equal((await Item.findById(made.body.data._id).lean()).costPrice, COST, "the cost stays in full");
+
+            const other = (await make(ctx, 160, extra)).body.data;
+            refusedPlainly(await ctx.api.put(`/items/${other._id}`, { sellingPrice: 145.82 }));
+            const saved = await ctx.api.put(`/items/${other._id}`, { sellingPrice: 145.83 });
+            assert.equal(saved.status, 200, saved.body.message);
+            assert.equal(saved.body.data.sellingPrice, 145.83);
+        }
+    });
+
+    test("raising the cost to 145.8333 under a price of 145.83 is fine; daily to fixed too", async () => {
+        const ctx = await seedOrg();
+        const item = await createItem(ctx, { unit: "kg", costPrice: 140, sellingPrice: 145.83 });
+        assert.equal((await ctx.api.put(`/items/${item._id}`, { costPrice: COST })).status, 200);
+        refusedPlainly(await ctx.api.put(`/items/${item._id}`, { costPrice: 7001 / 48 }));
+
+        const daily = (await make(ctx, 145.82, { dailyRate: true })).body.data;
+        refusedPlainly(await ctx.api.put(`/items/${daily._id}`, { dailyRate: false }));
+        assert.equal((await ctx.api.put(`/items/${daily._id}`, { dailyRate: false, sellingPrice: 145.83 })).status, 200);
+    });
 });
 
 describe("POST /items price rule", () => {

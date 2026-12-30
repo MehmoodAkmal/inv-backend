@@ -389,19 +389,24 @@ async function createSaleInSession(input, session) {
             : { ...(await removeStockFIFO({ organizationId, branchId, item, qty, userId, session })), taken: qty, short: 0 };
         const shortQty = taken.short;
         if (shortQty > 0) anyShort = true;
-        const lineCost = taken.totalCost + round2(shortQty * item.costPrice);
+        const shortCost = round2(shortQty * item.costPrice);
+        const lineCost = round2(taken.totalCost + shortCost);
+        // The below-cost rules compare with quantity x cost, rounded once like
+        // the line total. The exact cost of the same weight can be a paisa more
+        // or less each time, and a sale at cost must not be refused for that.
+        const ruleCost = round2(taken.allocations.reduce((s, a) => s + a.quantity * a.costPrice, 0)) + shortCost;
         const lineTotal = lineAmount(qty, line.sellingPrice);
         // At the owner's rate the line's own total is used, so rounding can
         // never refuse a plain sale.
         const lineMin = lineFloor({
-            item, cost: lineCost,
+            item, cost: ruleCost,
             rateAmount: atRate ? lineTotal : lineAmount(qty, item.sellingPrice),
         });
         floor += lineMin;
-        if (hasOpen) lowest += lineLowest({ item, quantity: qty, cost: lineCost, floor: lineMin });
+        if (hasOpen) lowest += lineLowest({ item, quantity: qty, cost: ruleCost, floor: lineMin });
         if (open) {
             const low = checkOpenLine({
-                role, item, index: lineIndex, quantity: qty, price: line.sellingPrice, lineTotal, cost: lineCost, offline,
+                role, item, index: lineIndex, quantity: qty, price: line.sellingPrice, lineTotal, cost: ruleCost, offline,
             });
             if (low.priceLow) priceLow = true;
             if (low.belowCost) openBelowCost = true;
@@ -412,7 +417,9 @@ async function createSaleInSession(input, session) {
             itemName: item.name,
             quantity: qty,
             sellingPrice: line.sellingPrice,
-            costPriceAtSale: round2(lineCost / qty),
+            // Not rounded: quantity x this gives the line's cost to the paisa in
+            // the books and every report.
+            costPriceAtSale: lineCost / qty,
             lineTotal,
             batchAllocations: taken.allocations,
             ...(shortQty > 0 ? { shortQuantity: shortQty } : {}),
