@@ -27,6 +27,13 @@ const stockBatchSchema = new mongoose.Schema({
         required: true,
         min: 0,
     },
+    value: {
+        type: Number,
+        min: 0,
+        // What the whole lot came in for, in rupees: the amount on the bill, in
+        // the supplier's account and in the books, or what a transfer sent. Cost,
+        // so hidden like costPrice. Absent on older and other lots: quantity x cost.
+    },
     initialQuantity: {
         type: Number,
         required: true,

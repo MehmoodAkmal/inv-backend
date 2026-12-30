@@ -184,7 +184,7 @@ describe("a bill leaves what the same lines through /stock/add leave", () => {
         });
     }
 
-    test("2.5 kg at 19.99: the supplier row and the books differ by a paisa, as through /stock/add, never more", async () => {
+    test("2.5 kg at 19.99: the supplier row and the books have the same amount, as through /stock/add", async () => {
         const [one, many] = [await shop(), await shop()];
         const lines = (s) => [1, 2].map((i) => ({ itemId: id(s.items[i]), quantity: 2.5, costPrice: 19.99 }));
         ok(await save(one, { lines: lines(one), paidAmount: 60 }), 201);
@@ -192,7 +192,7 @@ describe("a bill leaves what the same lines through /stock/add leave", () => {
         const a = await everything(one);
         assert.deepEqual(a, await everything(many));
         assert.deepEqual(a.SupplierLedger.filter((r) => r.type === "purchase").map((r) => r.amount), [49.98, 49.98]);
-        assert.deepEqual(a.JournalEntry.filter((e) => e.sourceType === "stock_in").map((e) => e.lines[0].debit), [49.97, 49.97]);
+        assert.deepEqual(a.JournalEntry.filter((e) => e.sourceType === "stock_in").map((e) => e.lines[0].debit), [49.98, 49.98]);
     });
 });
 
@@ -223,7 +223,7 @@ describe("POST /purchases", () => {
         const rows = await M("SupplierLedger").find({ purchaseId: _id }).sort({ _id: 1 }).lean();
         assert.deepEqual(rows.map((r) => [r.type, r.note]), [
             ["purchase", "Bill INV-4521: 10 × Soap @ 100"], ["payment", "Paid at stock in"],
-            ["purchase", "Bill INV-4521: 2.5 × Sugar @ 19.992"], ["payment", "Paid at stock in"],
+            ["purchase", "Bill INV-4521: 2.5 × Sugar @ 19.99"], ["payment", "Paid at stock in"],
             ["purchase", "Bill INV-4521: 1.005 × Oil @ 33.33"],
         ]);
         assert.ok(rows.every((r) => r.createdAt.toISOString() === createdAt));

@@ -188,6 +188,10 @@ const emptyMovements = () => ({
     transferredOut: { units: 0 },
     transferCancelledBack: { units: 0 },
     returnedByCustomers: { units: 0 },
+    // Moved to a product sold loose: the same goods, so neither bought, sold nor lost.
+    // Out is in the old unit (bags), in is in the new one (kg).
+    repackedOut: { units: 0 },
+    repackedIn: { units: 0 },
     adjusted: { added: 0, removed: 0, net: 0, valueAdded: 0, valueRemoved: 0, byReason: [] },
 });
 
@@ -245,7 +249,7 @@ async function stockMovements(orgId, branchId, range) {
     const KIND = {
         purchase: "purchased", opening: "openingStock", sale: "sold", transfer_in: "transferredIn", transfer_out: "transferredOut",
         transfer_cancelled: "transferCancelledBack", sale_return: "returnedByCustomers",
-        purchase_reversal: "purchaseUndone",
+        purchase_reversal: "purchaseUndone", repack_out: "repackedOut", repack_in: "repackedIn",
     };
     for (const m of moves) {
         const field = KIND[m._id.k];
@@ -292,7 +296,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
                 value: { $sum: { $multiply: ["$remainingQuantity", "$costPrice"] } },
             }},
         ]),
-        Item.find({ organizationId: orgId }).select("name sku unit costPrice reorderLevel isActive").lean(),
+        Item.find({ organizationId: orgId }).select("name sku unit pack costPrice reorderLevel isActive").lean(),
         StockMovement.aggregate([
             { $match: { ...base, type: "sale", createdAt: { $gte: since } } },
             { $group: { _id: { b: "$branchId", i: "$itemId" } } },
@@ -346,7 +350,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
         if (!item.isActive) continue;
 
         const entry = {
-            itemId: String(item._id), itemName: item.name, sku: item.sku ?? null, unit: item.unit,
+            itemId: String(item._id), itemName: item.name, sku: item.sku ?? null, unit: item.unit, ...(item.pack ? { pack: item.pack } : {}),
             branchId: String(s.branchId), branchName: row.branchName,
             quantity: s.quantity, reorderLevel: item.reorderLevel ?? 0,
         };

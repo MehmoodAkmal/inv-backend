@@ -45,6 +45,12 @@ const lineSchema = new mongoose.Schema({
     quantity: { type: Number, required: true, min: 0.001 },
     costPrice: { type: Number, required: true, min: 0 },
     amount: { type: Number, required: true, min: 0 },
+    // Bought in bags: what was typed, with copies of the product's pack.
+    // quantity and costPrice stay per unit. Absent on a line typed in units.
+    packs: { type: Number, min: 1, validate: { validator: Number.isInteger, message: "packs must be a whole number" } },
+    packName: { type: String, trim: true },
+    packSize: { type: Number, min: 0.001 },
+    packCost: { type: Number, min: 0 },
     // This line's share of paidAmount.
     paid: { type: Number, default: 0, min: 0 },
     batchId: { type: ObjectId, ref: "StockBatch", required: true },

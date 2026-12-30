@@ -7,6 +7,9 @@ const allocationSchema = new mongoose.Schema({
     batchNumber: { type: String },
     quantity:    { type: Number, required: true },
     costPrice:   { type: Number, required: true },
+    // Exact cost taken from the lot, in rupees, as on Sale. The lot made on
+    // receive or cancel is worth this much. Absent on older transfers.
+    value:       { type: Number, min: 0 },
 }, { _id: false });
 
 const transferLineSchema = new mongoose.Schema({

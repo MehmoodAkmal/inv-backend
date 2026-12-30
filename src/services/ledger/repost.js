@@ -228,7 +228,7 @@ export async function collectDrafts({
     count("stock_in", batches.length);
     const paidOf = new Map(paidRows.map((p) => [String(p.refId), round2(p.amount)]));
     for (const b of batches) {
-        const value = round2(b.initialQuantity * b.costPrice);
+        const value = rules.stockInValue(b);
         wrap("stock_in", b._id, () => rules.stockInDraft({
             batch: b, supplier: b.supplierId ? { _id: b.supplierId } : null,
             paid: b.supplierId ? Math.min(paidOf.get(String(b._id)) ?? 0, value) : 0,

@@ -18,8 +18,10 @@ const owner = [authentication, authorization("admin"), checkPermission("stock", 
 // POST /api/v1/purchases   Idempotency-Key supported
 //   { branchId, supplierId?, billNumber?, billDate? "YYYY-MM-DD", note?, paidAmount?, paidFromAccountId?, confirmDuplicate?,
 //     lines [{ itemId, quantity, costPrice, sellingPrice?, batchNumber? }] }   1 to 100 lines, each product once
+//   or in packs: { itemId, packs, packSize, packCost, sellingPrice?, batchNumber? }, 5 bags of 50 at 7,000.
+//   The answer's line then has packs, packName, packSize, packCost next to quantity and costPrice.
 //   201 (replay 200) { replayed, data { purchase, supplier { id, name, currentBalance, afterDayClose? } | null } }
-//   400 VALIDATION_ERROR | BUSINESS_RULE, 403 BUSINESS_RULE | FEATURE_NOT_AVAILABLE,
+//   400 VALIDATION_ERROR | BUSINESS_RULE | PACK_CHANGED (lines.N.packSize), 403 BUSINESS_RULE | FEATURE_NOT_AVAILABLE,
 //   409 BILL_ALREADY_ENTERED data.existing | IDEMPOTENCY_KEY_REUSED data.saved; a line's field is "lines.3.quantity"
 purchaseRouter.post("/purchases", ...staff, createPurchase);
 

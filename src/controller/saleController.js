@@ -21,6 +21,16 @@ import { canSeeCost, plain, stripSaleCost, stripWhen } from "../utils/costVisibi
 
 const objectId = () => joi.string().hex().length(24);
 
+const tooLong = (v) => Math.abs(v * 100 - Math.round(v * 100)) >= 1e-4;
+/** Money typed at the counter: at most 2 decimals. */
+const money = () => joi.number().custom((v, helpers) => (tooLong(v) ? helpers.error("money.decimals") : v))
+    .messages({ "money.decimals": "Money can have at most 2 decimal places" });
+/**
+ * amount, packs and packPrice of a line. Offline anything is accepted: the
+ * customer has paid, so services/saleLines.js reads what it can and flags the rest.
+ */
+const online = (schema) => joi.when("/offline", { is: true, then: joi.any(), otherwise: schema });
+
 const createSaleSchema = joi.object({
     branchId:    objectId().optional(),
     paymentType: joi.string().valid("cash", "credit").required(),
@@ -36,6 +46,13 @@ const createSaleSchema = joi.object({
                 otherwise: qty().required(),
             }),
             sellingPrice: joi.number().min(0).required(),
+            // Sold by amount ("Rs 50 of sugar"): the line total.
+            amount: online(money().positive().when("packs", { is: joi.exist(), then: joi.forbidden() })
+                .messages({ "any.unknown": "A line is sold by amount or in packs, not both" })),
+            // Sold as whole packs: quantity = packs x the product's pack size.
+            packs: online(joi.number().integer().min(1)),
+            packPrice: online(money().min(0).when("packs", { is: joi.exist(), then: joi.required(), otherwise: joi.forbidden() })
+                .messages({ "any.unknown": "This needs the number of packs too" })),
         })
     ).min(1).required(),
     amountPaid: joi.number().min(0).required(),
@@ -153,7 +170,8 @@ function otherBranchReceipt(sale) {
     return {
         ...pick(s, ["_id", "organizationId", "branchId", "customerId", "paymentType", "subtotal", "discount", "totalAmount",
             "amountPaid", "balanceDue", "createdBy", "note", "offline", "soldAtOriginal", "syncedAt", "createdAt"]),
-        items: s.items.map((l) => pick(l, ["_id", "itemId", "itemName", "quantity", "sellingPrice", "lineTotal"])),
+        items: s.items.map((l) => pick(l, ["_id", "itemId", "itemName", "quantity", "sellingPrice", "lineTotal",
+            "amount", "packs", "packName", "packSize", "packPrice"])),
         ...(reviewReasons.length ? { needsReview: true, reviewReasons } : {}),
     };
 }

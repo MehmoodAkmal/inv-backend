@@ -22,8 +22,10 @@ export const fingerprint = (details) => crypto.createHash("sha256").update(JSON.
 /** Ids and texts written the same way every time: absent, null and "" are the same. */
 export const idKey = (id) => (id ? String(id).toLowerCase() : null);
 export const textKey = (text) => String(text ?? "").trim() || null;
-/** Lines of { itemId, quantity }, each item once, in any order. */
-export const linesKey = (lines) => lines.map((l) => [idKey(l.itemId), roundQty(l.quantity)]).sort();
+/** Lines of { itemId, quantity, saleLineId? }, each once, in any order. saleLineId only when sent, so older keys still match. */
+export const linesKey = (lines) => lines.map((l) => [
+    idKey(l.itemId), roundQty(l.quantity), ...(l.saleLineId ? [idKey(l.saleLineId)] : []),
+]).sort();
 
 /**
  * The clientRequestId filter. $type looks redundant but is needed: the index is

@@ -209,15 +209,17 @@ export function isFoundBatch(batchNumber, since = 0) {
 }
 
 /**
- * Value of FIFO allocations [{ batchNumber, quantity, costPrice }]:
+ * Value of FIFO allocations [{ batchNumber, quantity, costPrice, value? }]:
  * { total, found } in rupees, `found` = the part from gap batches (see
- * isFoundBatch). Each is rounded once, over the whole list.
+ * isFoundBatch). Each is rounded once, over the whole list. `value` is the
+ * exact cost taken from the lot; adjustments, and older sales and transfers,
+ * do not store it and use quantity x cost.
  */
 export function allocationValue(allocations = [], since = 0) {
     let total = 0;
     let found = 0;
     for (const a of allocations) {
-        const v = a.quantity * a.costPrice;
+        const v = a.value ?? a.quantity * a.costPrice;
         total += v;
         if (isFoundBatch(a.batchNumber, since)) found += v;
     }
@@ -231,9 +233,11 @@ const sum2 = (rows, fn) => round2(rows.reduce((s, r) => s + fn(r), 0));
  *   Dr money (amountPaid)  Dr AR (balanceDue, the customer's home branch)
  *   Dr Discounts given     Cr Sales (subtotal)
  *   Dr COGS = sum of round2(qty x costPriceAtSale)
- *   Cr Inventory = round2(sum of allocation qty x cost)
+ *     (costPriceAtSale is not rounded, so this is the line's exact cost)
+ *   Cr Inventory = the value of the allocations (allocationValue)
  *   Stock differences takes COGS - Inventory (short-sold units are in COGS
- *   but never left the shelf: a credit; rounding: a few paisa either way)
+ *   but never left the shelf: a credit; older sales, whose costPriceAtSale was
+ *   rounded: a few paisa either way)
  *   gap guard: Dr Inventory / Cr Stock differences for found stock.
  * `money` = { moneyAccountId (null = drawer), branchId } of the paid part.
  * `ledger.startedAt` feeds the gap guard. Date = sale.createdAt (soldAt for
@@ -306,8 +310,14 @@ export function returnDraft({ saleReturn, customer, money }) {
 }
 
 /**
+ * What a stock in is worth: the saved amount, the same as on the bill and in
+ * the supplier's account. An older lot has none: quantity x cost, as it was posted.
+ */
+export const stockInValue = (batch) => batch.value ?? round2(batch.initialQuantity * batch.costPrice);
+
+/**
  * #5/#6 Stock in (also product-create opening stock).
- *   Dr Inventory (quantity x cost, the batch's branch)
+ *   Dr Inventory (stockInValue, the batch's branch)
  *   with a supplier: Cr AP (HO); when paid also Dr AP / Cr money (`paid`)
  *   no supplier + a non-drawer account: Cr that account
  *   no supplier + drawer or none: Cr Owner capital (owner decision: the
@@ -316,7 +326,7 @@ export function returnDraft({ saleReturn, customer, money }) {
  * `money` = { moneyAccountId, branchId } of batch.paidFromAccountId, null when absent.
  */
 export function stockInDraft({ batch, supplier, paid = 0, money = null, userId }) {
-    const value = round2(batch.initialQuantity * batch.costPrice);
+    const value = stockInValue(batch);
     if (!(value > 0)) return null;
     const branchId = batch.branchId;
     const lines = [line("inventory", branchId, value, 0)];
@@ -431,7 +441,7 @@ const receivedValue = (transfer) => sum2(transfer.items, (line_) => {
     const qty = line_.receivedQuantity ?? line_.quantity;
     const fallback = line_.quantity > 0 ? line_.costValue / line_.quantity : 0;
     return splitLots(line_.batchAllocations ?? [], qty, fallback)
-        .received.reduce((s, l) => s + l.quantity * l.costPrice, 0);
+        .received.reduce((s, l) => s + (l.value ?? l.quantity * l.costPrice), 0);
 });
 
 /**
@@ -464,7 +474,7 @@ export function transferCancelDraft({ transfer, userId }) {
     const branchId = transfer.fromBranchId;
     const transit = round2(transfer.totalValue);
     const inventory = sum2(transfer.items, (l) => (l.batchAllocations?.length
-        ? l.batchAllocations.reduce((s, a) => s + a.quantity * a.costPrice, 0)
+        ? l.batchAllocations.reduce((s, a) => s + (a.value ?? a.quantity * a.costPrice), 0)
         : l.costValue));
     return {
         date: transfer.cancelledAt,

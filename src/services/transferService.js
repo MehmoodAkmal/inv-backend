@@ -319,7 +319,7 @@ async function cancelInSession(input, session) {
     const movements = [];
     for (const line of transfer.items) {
         const lots = line.batchAllocations?.length
-            ? line.batchAllocations.map((a) => ({ quantity: a.quantity, costPrice: a.costPrice }))
+            ? line.batchAllocations.map((a) => ({ quantity: a.quantity, costPrice: a.costPrice, value: a.value }))
             : [{ quantity: line.quantity, costPrice: line.costValue / line.quantity }];
         const added = await addStockLots({
             organizationId,

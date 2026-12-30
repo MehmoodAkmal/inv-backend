@@ -10,11 +10,15 @@ import { qty } from "../utils/quantity.js";
 import { canSeeCost, plain, stripReturnCost, stripWhen } from "../utils/costVisibility.js";
 import { maySee, viewerOf } from "../utils/requestKey.js";
 
+const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+
 const createSchema = joi.object({
     items: joi.array().items(joi.object({
         itemId:   objectId().required(),
         quantity: qty().required(),
-    })).min(1).unique("itemId").required()
+        // One line of the sale (its _id). Without it the lines of the product are filled in order.
+        saleLineId: objectId().optional().allow(null, ""),
+    })).min(1).unique((a, b) => same(a.itemId, b.itemId) && same(a.saleLineId, b.saleLineId)).required()
         .messages({ "array.unique": "Each item can appear only once in a return" }),
     reason: joi.string().trim().max(200).optional().allow("", null),
     note:   joi.string().trim().max(500).optional().allow("", null),

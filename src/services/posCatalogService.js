@@ -51,6 +51,10 @@ const noPrice = (item) => item.openPrice === true && !(item.sellingPrice > 0);
  * gets one: it is left out, and every delta lists it in `deactivated.items`, so
  * it also leaves a copy that was saved while it still had a price.
  *
+ * `pack` ("1 bag = 50 kg") is on a product only when it has one. An older app
+ * ignores it and sells by the unit, which is right. The Counter replaces the
+ * whole product, so a removed pack also leaves its saved copy.
+ *
  * The client stores `serverTime` and sends it back as `since` next time;
  * serverTime is taken before reading, so nothing written during the read is
  * missed (at worst it is sent twice).
@@ -96,7 +100,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
         ];
     }
     const found = await Item.find(itemFilter)
-        .select("name sku barcode unit sellingPrice openPrice minPrice categoryId reorderLevel")
+        .select("name sku barcode unit sellingPrice openPrice minPrice pack categoryId reorderLevel")
         .sort({ name: 1 })
         .lean();
     const items = openPrices ? found : found.filter((i) => !noPrice(i));
@@ -141,6 +145,7 @@ export async function buildCatalog({ organizationId, branch, since = null, short
             unit: i.unit,
             sellingPrice: i.sellingPrice,
             ...(openPrices ? { openPrice: i.openPrice === true, minPrice: i.minPrice ?? null } : {}),
+            ...(i.pack ? { pack: i.pack } : {}),
             reorderLevel: i.reorderLevel ?? null, // "running low" on Check stock
             categoryId: i.categoryId ? String(i.categoryId) : null,
             categoryName: categoryName.get(String(i.categoryId)) ?? null,

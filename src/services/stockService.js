@@ -118,11 +118,15 @@ function splitPaid(amounts, paid) {
  *               daily product, and that price is then today's rate. For an open
  *               product a price is the new usual price; 0 changes nothing
  *   lotKey      the Idempotency-Key fields of a lot, for POST /stock/add
+ *   lines       of a bill may be in packs: { packs, packSize, packCost } instead of
+ *               quantity and costPrice. The amount is then packs x packCost and the
+ *               cost per unit is kept in full. 400 PACK_CHANGED when the product's
+ *               pack is not that size (any more)
  *   bill        { _id, number }: the lines are a purchase bill. Its _id goes on
  *               the lots and supplier rows, its number in their notes, and an
  *               error names its field ("lines.3.itemId").
  *
- * Returns { at, branch, supplier, paidFromAccountId, lines: [{ item, stock, batch, movement, amount, paid }] }.
+ * Returns { at, branch, supplier, paidFromAccountId, lines: [{ item, stock, batch, movement, amount, paid, pack? }] }.
  * `at` is the time of every row; supplier is { id, name, currentBalance,
  * afterDayClose? } (afterDayClose: the paid part was made after today's close)
  * or null. Throws an AppError for the first thing that is wrong.
@@ -132,7 +136,7 @@ export async function receiveLinesInSession(input, session) {
         organizationId, userId, role, branchId, supplierId = null, paidAmount, paidFromAccountId = null, note, opening = false,
         lotKey = {}, bill = null,
     } = input;
-    const lines = input.lines.map((l) => ({ ...l, quantity: roundQty(l.quantity) }));
+    const lines = input.lines.map((l) => (l.packs ? { ...l } : { ...l, quantity: roundQty(l.quantity) }));
     const refuse = (message, field) => new AppError(400, message, bill ? { code: "BUSINESS_RULE", field } : undefined);
 
     if (paidAmount !== undefined && paidAmount !== null && !supplierId) {
@@ -147,18 +151,29 @@ export async function receiveLinesInSession(input, session) {
     }
 
     const items = new Map((await Item.find({ _id: { $in: lines.map((l) => l.itemId) }, organizationId, isActive: true })
-        .select("name unit costPrice sellingPrice dailyRate openPrice minPrice").session(session).lean()).map((item) => [String(item._id), item]));
+        .select("name unit costPrice sellingPrice dailyRate openPrice minPrice pack").session(session).lean()).map((item) => [String(item._id), item]));
     for (const [i, line] of lines.entries()) {
         line.item = items.get(String(line.itemId).toLowerCase());
         if (!line.item) throw refuse(bill ? "This product was not found or is switched off" : "Invalid item", `lines.${i}.itemId`);
         line.itemId = line.item._id;
+        if (line.packs) {
+            const { packs, packSize, packCost } = line;
+            if (line.item.pack?.size !== packSize) {
+                throw new AppError(400, `The pack size of "${line.item.name}" was changed. Check this line and save again.`, {
+                    code: "PACK_CHANGED", field: `lines.${i}.packSize`,
+                });
+            }
+            line.pack = { packs, packName: line.item.pack.name, packSize, packCost };
+            line.quantity = roundQty(packs * packSize);
+            line.costPrice = packCost / packSize;
+        }
         try {
             assertQtyForUnit(line.item.unit, line.quantity, { itemName: line.item.name });
         } catch (err) {
             throw bill ? refuse(err.message, `lines.${i}.quantity`) : err;
         }
         line.cost = line.costPrice !== undefined ? Number(line.costPrice) : line.item.costPrice;
-        line.amount = lineAmount(line.quantity, line.cost);
+        line.amount = line.pack ? round2(line.pack.packs * line.pack.packCost) : lineAmount(line.quantity, line.cost);
         const field = bill ? `lines.${i}.sellingPrice` : "sellingPrice";
         if (line.item.dailyRate === true) {
             line.rate = changedRate({ role, item: line.item, price: line.sellingPrice, field });
@@ -204,6 +219,7 @@ export async function receiveLinesInSession(input, session) {
         batchNumber: l.batchNumber?.trim().toUpperCase()
             || (lines.length > 1 ? `${autoCode}-${String(i + 1).padStart(2, "0")}` : autoCode),
         costPrice: l.cost,
+        value: l.amount,
         initialQuantity: l.quantity,
         remainingQuantity: l.quantity,
         status: "active",
@@ -237,7 +253,9 @@ export async function receiveLinesInSession(input, session) {
             ...ids, supplierId: supplier._id, userId, session, moneyAccountId: paidFrom, purchaseId: bill?._id, at,
             refType: "StockBatch",
             lines: lines.map((l, i) => {
-                const what = `${l.quantity} × ${l.item.name} @ ${l.cost}`;
+                const what = l.pack
+                    ? `${l.pack.packs} ${l.pack.packName} × ${l.item.name} @ ${l.pack.packCost}`
+                    : `${l.quantity} × ${l.item.name} @ ${round2(l.cost)}`;
                 return {
                     value: l.amount, paid: paidParts[i], refId: batches[i]._id,
                     note: bill?.number ? `Bill ${bill.number}: ${what}` : note || `Stock in: ${what}`,
@@ -254,7 +272,7 @@ export async function receiveLinesInSession(input, session) {
         newQuantity: stocks[i].quantity,
         refId: batches[i]._id,
         batchId: batches[i]._id,
-        costPrice: l.cost,
+        costPrice: l.cost, value: l.amount,
         note: rowNote,
         ...by,
         ...(opening ? { kind: "opening" } : {}),
@@ -276,8 +294,8 @@ export async function receiveLinesInSession(input, session) {
             id: supplier._id, name: supplier.name, currentBalance: owed.balance,
             ...(owed.afterDayClose ? { afterDayClose: true } : {}),
         },
-        lines: lines.map(({ item, amount }, i) => ({
-            item, amount, paid: paidParts[i], stock: stocks[i], batch: batches[i], movement: movements[i],
+        lines: lines.map(({ item, amount, pack }, i) => ({
+            item, amount, ...(pack ? { pack } : {}), paid: paidParts[i], stock: stocks[i], batch: batches[i], movement: movements[i],
         })),
     };
 }

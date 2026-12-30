@@ -1,11 +1,13 @@
 import Item from "../Schemas/item.js";
 import Category from "../Schemas/category.js";
-import { createItemSchema, updateItemSchema } from "../validation/item.js";
+import { createItemSchema, repackCheckSchema, repackSchema, updateItemSchema } from "../validation/item.js";
 import { getPaginationParams, formatPagination } from "../utils/paginate.js";
 import { getIdempotencyKey, sendError } from "../utils/transaction.js";
 import { getResolvedPermissions } from "../middleware/checkPermission.js";
+import * as repackService from "../services/repackService.js";
 import * as itemService from "../services/itemService.js";
-import { generateItemSku, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
+import { generateItemSku, isBelowCost, PRICE_BELOW_COST_MESSAGE } from "../services/itemService.js";
+import { assertPackForUnit } from "../services/priceRules.js";
 import { validateInput } from "../utils/validation.js";
 import { fail, failValidation } from "../utils/controllerHelpers.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
@@ -235,7 +237,7 @@ export const updateItem = async (req, res) => {
             const newCost = value.costPrice ?? item.costPrice;
             const newSell = value.sellingPrice ?? item.sellingPrice;
             const priceChanged = newCost !== item.costPrice || newSell !== item.sellingPrice;
-            if (priceChanged && newSell < newCost) {
+            if (priceChanged && isBelowCost({ costPrice: newCost, sellingPrice: newSell })) {
                 return fail(res, 400, PRICE_BELOW_COST_MESSAGE, {
                     code: "BUSINESS_RULE",
                     errors: { sellingPrice: PRICE_BELOW_COST_MESSAGE },
@@ -272,7 +274,16 @@ export const updateItem = async (req, res) => {
             value.sku = sku;
         }
 
+        if (!typed) itemService.assertPackPrice({ pack: value.pack, costPrice: value.costPrice ?? item.costPrice, before: item });
+
         let unset;
+        // The size of a pack is in the product's unit, so another unit without
+        // a new pack removes it. null removes it too.
+        if (value.pack) assertPackForUnit(value.unit ?? item.unit, value.pack);
+        else if (value.pack === null || (value.unit !== undefined && value.unit !== item.unit)) {
+            delete value.pack;
+            unset = { pack: 1 };
+        }
         if (value.barcode !== undefined) {
             const { barcode } = value; // already trimmed
             if (barcode) {
@@ -283,7 +294,7 @@ export const updateItem = async (req, res) => {
                 }
             } else {
                 delete value.barcode;
-                unset = { barcode: 1 }; // empty = no barcode, so another product can have it
+                unset = { ...unset, barcode: 1 }; // empty = no barcode, so another product can have it
             }
         }
 
@@ -305,6 +316,36 @@ export const updateItem = async (req, res) => {
     } catch (error) {
         if (error.code === 11000) return sendDuplicateItem(res, error);
         return sendError(res, error, "updateItem");
+    }
+};
+
+// GET /items/:id/repack-check — owner only
+export const getRepackCheck = async (req, res) => {
+    try {
+        const { error, value } = validateInput(repackCheckSchema, req.query);
+        if (error) return failValidation(res, error);
+        const data = await repackService.repackCheck({ ...value, organizationId: req.user.organizationId, itemId: req.params.id });
+        return res.status(200).json({ success: true, message: "Move checked", data });
+    } catch (error) {
+        return sendError(res, error, "getRepackCheck");
+    }
+};
+
+// POST /items/:id/repack — owner only
+export const repackItem = async (req, res) => {
+    try {
+        const { error, value } = validateInput(repackSchema, req.body ?? {});
+        if (error) return failValidation(res, error);
+        const { replayed, ...data } = await repackService.repackItem({
+            ...value, organizationId: req.user.organizationId, userId: req.user.id,
+            itemId: req.params.id, idempotencyKey: getIdempotencyKey(req),
+        });
+        return res.status(200).json({
+            success: true, message: replayed ? "This stock was already moved" : "Stock moved", replayed, data,
+        });
+    } catch (error) {
+        if (error.code === 11000) return sendDuplicateItem(res, error);
+        return sendError(res, error, "repackItem");
     }
 };
 

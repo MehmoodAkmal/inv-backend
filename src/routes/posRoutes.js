@@ -16,7 +16,8 @@ const posRouter = express.Router();
 //   branchId, serverTime (send back as `since` next time), since, full,
 //   branch { name, address, phone }                    for the receipt; address and phone can be null
 //   currency { code, symbol },
-//   items [{ id, name, sku, barcode, unit, sellingPrice, categoryId, categoryName, stock }]   active only;
+//   items [{ id, name, sku, barcode, unit, sellingPrice, categoryId, categoryName, stock, pack? }]   active only;
+//     pack { name, size, price? } ("1 bag = 50 kg", price of a whole one) only on a product that has one;
 //     with prices=open also openPrice (true or false) and minPrice (or null), and sellingPrice 0 on an open
 //     product means no usual price. Without it such a product is left out and listed in deactivated.items.
 //   categories [{ id, name }]                         active, always all

@@ -57,6 +57,7 @@ export async function listLowStock(scope) {
             itemName:        "$item.name",
             sku:             "$item.sku",
             unit:            "$item.unit",
+            pack:            "$item.pack", // left out when the product has none
             branchId:        1,
             branchName:      "$branch.name",
             currentQuantity: "$quantity",

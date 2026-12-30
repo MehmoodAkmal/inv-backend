@@ -60,6 +60,16 @@ const saleItemSchema = new mongoose.Schema({
     // old sales store neither field.
     usualPrice:  { type: Number },  // the usual price when saved; absent = none
     lowestPrice: { type: Number },  // only when the line was sold below it
+    // Sold by amount ("Rs 50 of sugar"): what was typed, and the line total.
+    // Absent on every other line, so no default.
+    amount: { type: Number, min: 0 },
+    // Sold as whole bags at the bag price. packName and packSize are copies, so
+    // an old sale never changes. quantity stays in the product's unit
+    // (packs x packSize). Absent on every other line, so no defaults.
+    packs:     { type: Number, min: 1, validate: { validator: Number.isInteger, message: "packs must be a whole number" } },
+    packName:  { type: String, trim: true },
+    packSize:  { type: Number, min: 0.001 },
+    packPrice: { type: Number, min: 0 },
     shortQuantity: {
         type: Number,
         default: 0,
@@ -85,6 +95,9 @@ const saleItemSchema = new mongoose.Schema({
             type: Number,
             required: true,
         },
+        // Exact cost taken from the lot, in rupees (its value before minus after).
+        // Hidden like costPrice. Absent on older sales: quantity x costPrice.
+        value: { type: Number, min: 0 },
     }],
 }, { _id: true }); // keep _id on subdocs so line items can be referenced individually
 
