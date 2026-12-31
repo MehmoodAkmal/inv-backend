@@ -87,7 +87,7 @@ describe("public signup", () => {
         const res = await call("post", "/signup", null, signupBody());
         assert.equal(res.status, 403);
         assert.equal(res.body.success, false);
-        assert.equal(res.body.message, "New accounts are created by the Dukaan Plus team. Please contact us.");
+        assert.equal(res.body.message, "New accounts are created by the Smart Counter POS team. Please contact us.");
         assert.equal(await M("Organization").countDocuments(), before);
     });
 

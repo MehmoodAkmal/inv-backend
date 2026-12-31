@@ -144,7 +144,7 @@ export function featuresToStore(features) {
 export const FEATURE_NOT_AVAILABLE = "FEATURE_NOT_AVAILABLE";
 
 export const featureMessage = (key) =>
-    `${FEATURES[key].label} is not part of your plan. Please contact the Dukaan Plus team.`;
+    `${FEATURES[key].label} is not part of your plan. Please contact the Smart Counter POS team.`;
 
 /** Throw 403 when a request body uses a feature the client does not have. */
 export function assertFeature(disabled, key, field) {

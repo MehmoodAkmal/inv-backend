@@ -13,7 +13,7 @@ export const ORG_SUSPENDED = "ORG_SUSPENDED";
 
 // Kept word for word from the old middleware (the frontend shows it)
 export const ORG_SUSPENDED_MESSAGE = "Your organization has been suspended. Please contact support.";
-export const SUBSCRIPTION_EXPIRED_MESSAGE = "Your Dukaan Plus plan has ended. Please renew to continue.";
+export const SUBSCRIPTION_EXPIRED_MESSAGE = "Your Smart Counter POS plan has ended. Please renew to continue.";
 
 // Fields the middleware caches and login needs. NEVER add `renewals` here.
 export const ORG_ACCESS_FIELDS = "isActive subscriptionType paidUntil graceDays subscriptionStart createdAt enabledFeatures";

@@ -47,7 +47,7 @@ const userSchema = new mongoose.Schema({
     },
     mustChangePassword: {
         type: Boolean,
-        default: false, // set when the Dukaan Plus team hands out a temporary password
+        default: false, // set when the Smart Counter POS team hands out a temporary password
     },
     tokenVersion: {
         type: Number,

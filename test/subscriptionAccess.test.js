@@ -23,7 +23,7 @@ import { EXPIRED_OWNER_ROUTES } from "../src/middleware/authentication.js";
 
 const M = (name) => mongoose.model(name);
 const SUSPENDED = "Your organization has been suspended. Please contact support.";
-const ENDED = "Your Dukaan Plus plan has ended. Please renew to continue.";
+const ENDED = "Your Smart Counter POS plan has ended. Please renew to continue.";
 
 let app;
 let superToken;

@@ -760,7 +760,7 @@ export const getAllUsers = async (req, res) => {
 
 // ── 9. createClient ────────────────────────────────────────────────────────
 // POST /admin/organizations — superAdmin only
-// There is no public signup and no payment gateway: the Dukaan Plus team sets
+// There is no public signup and no payment gateway: the Smart Counter POS team sets
 // up each client and sends the owner their email and temporary password over
 // WhatsApp. The owner must change that password after first signing in.
 const ownerSummary = (user) => ({

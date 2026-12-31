@@ -111,7 +111,7 @@ export const signUp = async (req, res) => {
     if (process.env.ALLOW_PUBLIC_SIGNUP !== "true") {
         return res.status(403).json({
             success: false,
-            message: "New accounts are created by the Dukaan Plus team. Please contact us.",
+            message: "New accounts are created by the Smart Counter POS team. Please contact us.",
         });
     }
     try {
