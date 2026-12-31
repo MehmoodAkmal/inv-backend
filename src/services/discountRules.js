@@ -113,7 +113,7 @@ export function assertPriceGiven({ item, index, price }) {
 /**
  * One open line, before the discount. Online it refuses everyone below cost, and
  * staff below the lowest price too, which is named first. The owner has no lowest
- * price and is told the price that is just enough (`line` and `allocations` are
+ * price and is told what the goods cost per unit or pack (`line` and `allocations` are
  * for that). Offline it returns what to flag, for everyone: { priceLow, belowCost }.
  */
 export function checkOpenLine({ role, item, index, quantity, price, lineTotal, cost, line, allocations, offline }) {

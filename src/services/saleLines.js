@@ -49,40 +49,36 @@ export const packPriceAt = (item, rate) => (
 );
 
 /**
- * The lowest price (of one unit, of a whole pack on a pack line) at which a line
- * brings in the cost of its goods. For a line refused below cost: typed back at
- * the Counter it must be accepted, so it is worked out with the line's own
- * rounding. `allocations`: the lots taken, oldest first.
+ * The price (of one unit, of a whole pack on a pack line) to suggest for a line
+ * refused below cost: what its goods cost per unit or pack, rounded up to the
+ * paisa. Rounding of the line total lets a slightly lower price pass too, but
+ * the shopkeeper expects the cost he knows (260, not 259.99). Typed back at the
+ * Counter it must be accepted, so it goes up where that rounding asks for more.
+ * `allocations`: the lots taken, oldest first; together the whole quantity.
  *
  * A new price keeps the weight of a normal line. On an amount line it keeps the
  * amount and gives another weight (rounded down to a gram), so there it is the
- * price whose weight costs no more than the amount.
+ * cost per unit of the goods the amount pays for.
  */
 export function lowestPriceAtCost({ line, quantity, cost, allocations }) {
     const cents = (n) => Math.round(n * 100);
-    if (isSet(line.amount)) {
-        const costOf = (grams) => {
-            let left = grams / 1000;
-            return round2(allocations.reduce((s, a) => {
-                const take = Math.min(a.quantity, left);
-                left = roundQty(left - take);
-                return s + take * a.costPrice;
-            }, 0));
-        };
-        let fits = 0; // the most grams the amount pays for
-        let tooMany = Math.round(quantity * 1000);
-        while (tooMany - fits > 1) {
-            const middle = Math.floor((fits + tooMany) / 2);
-            if (cents(costOf(middle)) <= cents(line.amount)) fits = middle;
-            else tooMany = middle;
-        }
-        // The first price that does not give a gram more; the Counter lifts a
-        // weight that is a hair under a whole gram, hence EPS. When the amount
-        // does not even pay for a gram, the Counter keeps the weight, as below.
-        if (fits > 0) return (Math.floor((cents(line.amount) * 1000) / (tooMany - EPS)) + 1) / 100;
-    }
     const units = line.packs ?? quantity;
-    let price = Math.max(0, Math.floor((cents(cost) - 0.5) / units) - 1);
+    let perUnit = allocations.reduce((s, a) => s + a.quantity * a.costPrice, 0) / units;
+    if (isSet(line.amount)) {
+        let left = line.amount;
+        let weight = 0;
+        for (const a of allocations) {
+            const lot = a.quantity * a.costPrice;
+            if (lot > left) { weight += left / a.costPrice; break; }
+            weight += a.quantity;
+            left -= lot;
+        }
+        const price = line.amount / weight;
+        if (weight >= QTY_MIN) return Math.ceil(price * 100 - EPS) / 100;
+        // The amount does not even pay for a gram: the Counter keeps the weight.
+        perUnit = Math.max(perUnit, price);
+    }
+    let price = Math.ceil(perUnit * 100 - EPS);
     while (cents(lineAmount(units, price / 100)) < cents(cost)) price += 1;
     return price / 100;
 }

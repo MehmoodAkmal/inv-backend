@@ -10,6 +10,7 @@ import Item from "../src/Schemas/item.js";
 import Category from "../src/Schemas/category.js";
 import Sale from "../src/Schemas/sale.js";
 import Stock from "../src/Schemas/stock.js";
+import StockBatch from "../src/Schemas/stockBatch.js";
 import RateSheet from "../src/Schemas/rateSheet.js";
 import Account from "../src/Schemas/account.js";
 import JournalEntry from "../src/Schemas/journalEntry.js";
@@ -355,7 +356,28 @@ describe("the owner may not sell an open product below its cost either", () => {
         ok(await sell(ctx, ctx, [[DAP, 3, 993.34]]), 201);
     });
 
-    test("odd weights: the lowest price is accepted, a paisa less is not", async () => {
+    /** What `quantity` costs per unit, from the oldest lots, rounded up to the paisa. */
+    const costPerUnit = async (ctx, item, quantity) => {
+        let [left, cost] = [quantity, 0];
+        for (const lot of await StockBatch.find({ organizationId: ctx.org._id, itemId: item._id, remainingQuantity: { $gt: 0 } }).sort({ createdAt: 1, _id: 1 }).lean()) {
+            const take = Math.min(lot.remainingQuantity, left);
+            cost += take * lot.costPrice;
+            left -= take;
+        }
+        return Math.ceil((cost / quantity) * 100 - 1e-6) / 100;
+    };
+
+    test("350 g of goods that cost 260 per kg: 260 is suggested, though 259.99 still passes", async () => {
+        const ctx = await seedOrg();
+        const item = await open(ctx, { unit: "kg", costPrice: 260, sellingPrice: 0 });
+        await stockIn(ctx, item._id, 10, 260);
+        assert.equal(await tooLow(ctx, [[item, 0.35, 200]]), 260);
+        assert.equal(await tooLow(ctx, [[item, 0.35, 259.98]]), 260);
+        ok(await sell(ctx, ctx, [[item, 0.35, 259.99]]), 201);
+        ok(await sell(ctx, ctx, [[item, 0.35, 260]]), 201);
+    });
+
+    test("odd weights: the cost per unit is suggested, and accepted", async () => {
         const ctx = await seedOrg();
         for (const costPrice of [19.99, 145, 333.33, 1050.05]) {
             const item = await open(ctx, { unit: "kg", costPrice, sellingPrice: 0 });
@@ -363,14 +385,14 @@ describe("the owner may not sell an open product below its cost either", () => {
             await stockIn(ctx, item._id, 1.115, Math.round(costPrice * 107) / 100);
             await stockIn(ctx, item._id, 100, costPrice);
             for (const q of [0.235, 2.345, 1.005, 0.333, 0.017, 7]) {
-                const lowest = await tooLow(ctx, [[item, q, 1]]);
-                await tooLow(ctx, [[item, q, Math.round(lowest * 100 - 1) / 100]]);
-                ok(await sell(ctx, ctx, [[item, q, lowest]]), 201);
+                const enough = await tooLow(ctx, [[item, q, 1]]);
+                assert.equal(enough, await costPerUnit(ctx, item, q), `${q} at ${costPrice}`);
+                ok(await sell(ctx, ctx, [[item, q, enough]]), 201);
             }
         }
     });
 
-    test("8: whole bags: the lowest price is of a bag, also over two lots", async () => {
+    test("8: whole bags: the price suggested is of a bag, also over two lots", async () => {
         const ctx = await seedOrg();
         const item = await open(ctx, { unit: "kg", costPrice: 100, sellingPrice: 0, pack: { name: "bag", size: 10 } });
         await stockIn(ctx, item._id, 15, 100);
@@ -387,9 +409,15 @@ describe("the owner may not sell an open product below its cost either", () => {
         ok(await sell(ctx, ctx, [], bags(3, 1016.65)), 201);
         assert.equal(await lowest(7, 1033.29), 1033.3);
         ok(await sell(ctx, ctx, [], bags(7, 1033.3)), 201);
+        // Half a kilo at 33.33 is 16.665: the rounded total would let 16.66 pass
+        const small = await open(ctx, { unit: "kg", costPrice: 33.33, sellingPrice: 0, pack: { name: "packet", size: 0.5 } });
+        await stockIn(ctx, small._id, 10, 33.33);
+        const packet = (packPrice) => line(small, { quantity: 0.5, sellingPrice: 0, packs: 1, packPrice });
+        assert.equal(refused(await sell(ctx, ctx, [], packet(16)), 403, "PRICE_TOO_LOW").lowestPrice, 16.67);
+        ok(await sell(ctx, ctx, [], packet(16.67)), 201);
     });
 
-    test("sold by amount: the lowest price weighs the same amount again, and is accepted", async () => {
+    test("sold by amount: the cost per kilo of what the amount pays for is suggested, and accepted", async () => {
         const ctx = await seedOrg();
         // The Counter's own sum: the weight an amount buys, rounded down to a gram
         const byAmount = (item, amount, price) => line(item, { quantity: Math.floor((amount / price) * 1000 + 1e-6) / 1000, sellingPrice: price, amount });
@@ -399,14 +427,19 @@ describe("the owner may not sell an open product below its cost either", () => {
                 for (const [i, cost] of lots.entries()) await stockIn(ctx, item._id, i === lots.length - 1 ? 50 : 0.035, cost);
                 const body = refused(await sell(ctx, ctx, [], byAmount(item, amount, 120)), 403, "PRICE_TOO_LOW", "items.0.sellingPrice");
                 assert.deepEqual(extra(body), { belowCost: true, lowestPrice: body.lowestPrice });
-                refused(await sell(ctx, ctx, [], byAmount(item, amount, Math.round(body.lowestPrice * 100 - 1) / 100)), 403, "PRICE_TOO_LOW");
+                // The goods the amount pays for: the first 35 g, then the dearer or cheaper rest
+                const first = lots.length > 1 ? Math.min(0.035, amount / lots[0]) : 0;
+                const weight = first + (amount - first * lots[0]) / lots.at(-1);
+                assert.equal(body.lowestPrice, Math.ceil((amount / weight) * 100 - 1e-6) / 100, `${amount} of ${lots}`);
+                if (lots.length === 1) assert.equal(body.lowestPrice, 145);
                 ok(await sell(ctx, ctx, [], byAmount(item, amount, body.lowestPrice)), 201);
             }
         }
-        // Dear goods: a paisa on the price is less than the Counter's own rounding of the weight
+        // Dear goods: five grams and a bit
         const saffron = await open(ctx, { unit: "kg", costPrice: 80000, sellingPrice: 0 });
         await stockIn(ctx, saffron._id, 1);
         const body = refused(await sell(ctx, ctx, [], byAmount(saffron, 402.68, 45000)), 403, "PRICE_TOO_LOW");
+        assert.equal(body.lowestPrice, 80000);
         ok(await sell(ctx, ctx, [], byAmount(saffron, 402.68, body.lowestPrice)), 201);
     });
 
