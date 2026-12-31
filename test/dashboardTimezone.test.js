@@ -33,11 +33,11 @@ describe("dashboard summary day cut", () => {
         assert.equal(res.status, 200, res.body.message);
         const d = res.body.data;
 
-        // Shape unchanged
+        // Exact shape (today.drawerNow was added for Home)
         assert.deepEqual(Object.keys(d).sort(), [
             "branchId", "lowStockItemCount", "outstandingCreditTotal", "thisMonth", "today", "trend7Days", "yesterday",
         ]);
-        assert.deepEqual(Object.keys(d.today).sort(), ["cashSales", "creditSales", "returns", "saleCount", "till", "totalAmount"]);
+        assert.deepEqual(Object.keys(d.today).sort(), ["cashSales", "creditSales", "drawerNow", "returns", "saleCount", "till", "totalAmount"]);
 
         assert.equal(d.today.saleCount, 1);
         assert.equal(d.today.totalAmount, 300);

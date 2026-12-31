@@ -11,6 +11,7 @@ import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
 import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../services/reportCore.js";
 import { todayTill } from "../services/dayCloseService.js";
+import { drawerNow } from "../services/drawerNowService.js";
 import { countLowStock, listLowStock } from "../services/lowStockService.js";
 import { canSeeCost } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
@@ -512,7 +513,15 @@ export const getDashboardSummary = async (req, res) => {
 
         const today     = todaySalesAgg[0]  ?? {};
         // A6: the till uses the same maths as Close the day (expectedCash).
-        const till = await todayTill({ organizationId, branchIds: branchId ? [String(branchId)] : null });
+        // drawerNow is an extra: when it fails, the rest of the page still loads.
+        const branchIds = branchId ? [String(branchId)] : null;
+        const [till, drawer] = await Promise.all([
+            todayTill({ organizationId, branchIds }),
+            drawerNow({ organizationId, branchIds }).catch((err) => {
+                console.error("drawerNow error:", err);
+                return null;
+            }),
+        ]);
         const yesterdayData = yesterdaySalesAgg[0] ?? {};
         const month     = monthSalesAgg[0]  ?? {};
         // Item 8: the cost of returned goods is purchase cost; without cost rights
@@ -545,6 +554,8 @@ export const getDashboardSummary = async (req, res) => {
                         customerPaymentsCash: till.customerPaymentsCash,
                         paymentsUndone:       till.paymentsUndone,
                     },
+                    // Cash in the drawer right now, from the last count (null = could not be worked out).
+                    drawerNow: drawer,
                 },
                 yesterday: {
                     saleCount:        yesterdayData.count        ?? 0,

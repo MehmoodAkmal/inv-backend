@@ -78,12 +78,12 @@ export const DIFF_REASON_THRESHOLD = 500;
 export const AT_SALE_NOTE = "Partial payment at time of sale";
 
 /** Payment entries that were NOT written by a sale (= customer payments). */
-const NOT_AT_SALE = {
+export const NOT_AT_SALE = {
     atSale: { $ne: true },
     $nor: [{ referenceSaleId: { $ne: null }, note: AT_SALE_NOTE, clientRequestId: { $exists: false } }],
 };
 
-function dayRange(date) {
+export function dayRange(date) {
     const tz = businessTimeZone();
     return { start: localMidnight(date, tz), end: localMidnight(addDays(date, 1), tz) };
 }
