@@ -29,6 +29,11 @@ export async function canSeeCost(req) {
     return Boolean(perms?.stock?.addPurchase || perms?.reports?.profitLoss);
 }
 
+/** Profit: the owner, or reports.profitLoss. Only on routes that ran checkPermission. */
+export function canSeeProfit(req) {
+    return req.user?.role === "admin" || Boolean(req.permissions?.reports?.profitLoss);
+}
+
 const omit = (obj, keys) => {
     if (!obj || typeof obj !== "object") return obj;
     const out = { ...obj };

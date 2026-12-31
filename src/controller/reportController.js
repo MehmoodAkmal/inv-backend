@@ -9,11 +9,11 @@ import Branch from "../Schemas/branch.js";
 import Item from "../Schemas/item.js";
 import LedgerEntry from "../Schemas/ledgerEntry.js";
 import SaleReturn from "../Schemas/saleReturn.js";
-import { emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../services/reportCore.js";
+import { SALES_COST, emptyReturns, returnsBy, returnTotals, stockLossByBranch } from "../services/reportCore.js";
 import { todayTill } from "../services/dayCloseService.js";
 import { drawerNow } from "../services/drawerNowService.js";
 import { countLowStock, listLowStock } from "../services/lowStockService.js";
-import { canSeeCost } from "../utils/costVisibility.js";
+import { canSeeCost, canSeeProfit } from "../utils/costVisibility.js";
 import { addDays, businessTimeZone, localMidnight, todayLocal } from "../utils/period.js";
 import { dayRange, queryDate } from "../utils/controllerHelpers.js";
 import { trimReport } from "../utils/features.js";
@@ -413,19 +413,40 @@ export const getDashboardSummary = async (req, res) => {
         const monthStart = localMidnight(`${todayStr.slice(0, 7)}-01`, tz);
         const monthEnd   = todayEnd;
 
-        // Run all summary queries in parallel — no P&L unwind needed, just counts/sums
-        const [todaySalesAgg, monthSalesAgg, lowStockCount, outstandingTotal] = await Promise.all([
-            // Today's sales
-            Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: todayStart, $lt: todayEnd } } },
+        // The cost is only read for a viewer who gets the profit made from it.
+        const seeProfit = canSeeProfit(req) && !req.disabledFeatures?.includes("profitReports");
+        /** Sales of one day, before returns. */
+        const daySales = async (start, end) => {
+            const rows = await Sale.aggregate([
+                { $match: { ...baseMatch, createdAt: { $gte: start, $lt: end } } },
                 { $group: {
-                    _id:          null,
+                    _id:          "$branchId",
                     count:        { $sum: 1 },
                     totalAmount:  { $sum: "$totalAmount" },
                     cashAmount:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalAmount", 0] } },
                     creditAmount: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalAmount", 0] } },
+                    ...(seeProfit ? { cost: SALES_COST } : {}),
                 }},
-            ]),
+            ]);
+            const sum = (field) => rows.reduce((s, b) => s + r2(b[field]), 0);
+            return {
+                count:        rows.reduce((s, b) => s + b.count, 0),
+                totalAmount:  sum("totalAmount"),
+                cashAmount:   sum("cashAmount"),
+                creditAmount: sum("creditAmount"),
+                // Rounded per branch first, like the profit & loss report
+                cost:         sum("cost"),
+            };
+        };
+        /** { grossProfit } as in the profit & loss report; {} for a viewer without the right. */
+        const profitOf = (sales, returns) => (seeProfit
+            ? { grossProfit: r2(r2(sales.totalAmount - returns.amount) - r2(sales.cost - returns.cost)) }
+            : {});
+
+        // Run all summary queries in parallel — no P&L unwind needed, just counts/sums
+        const [today, monthSalesAgg, lowStockCount, outstandingTotal] = await Promise.all([
+            // Today's sales
+            daySales(todayStart, todayEnd),
 
             // This month's sales
             Sale.aggregate([
@@ -458,17 +479,8 @@ export const getDashboardSummary = async (req, res) => {
         const localDay = (field) => ({ $dateToString: { format: "%Y-%m-%d", date: field, timezone: tz } });
 
         // 7-day daily trend (today + 6 prior days)
-        const [yesterdaySalesAgg, sevenDayAgg] = await Promise.all([
-            Sale.aggregate([
-                { $match: { ...baseMatch, createdAt: { $gte: yesterdayStart, $lt: yesterdayEnd } } },
-                { $group: {
-                    _id:          null,
-                    count:        { $sum: 1 },
-                    totalAmount:  { $sum: "$totalAmount" },
-                    cashAmount:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalAmount", 0] } },
-                    creditAmount: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalAmount", 0] } },
-                }},
-            ]),
+        const [yesterdayData, sevenDayAgg] = await Promise.all([
+            daySales(yesterdayStart, yesterdayEnd),
             Sale.aggregate([
                 { $match: { ...baseMatch, createdAt: { $gte: trendStart, $lt: todayEnd } } },
                 { $group: {
@@ -511,7 +523,6 @@ export const getDashboardSummary = async (req, res) => {
             };
         });
 
-        const today     = todaySalesAgg[0]  ?? {};
         // A6: the till uses the same maths as Close the day (expectedCash).
         // drawerNow is an extra: when it fails, the rest of the page still loads.
         const branchIds = branchId ? [String(branchId)] : null;
@@ -522,7 +533,6 @@ export const getDashboardSummary = async (req, res) => {
                 return null;
             }),
         ]);
-        const yesterdayData = yesterdaySalesAgg[0] ?? {};
         const month     = monthSalesAgg[0]  ?? {};
         // Item 8: the cost of returned goods is purchase cost; without cost rights
         // (a cashier) the returns blocks keep count, amounts and units only.
@@ -540,13 +550,14 @@ export const getDashboardSummary = async (req, res) => {
                 branchId: branchId ?? null,
                 // Amounts are net of returns recorded in the same window.
                 today: {
-                    saleCount:        today.count        ?? 0,
-                    totalAmount:      r2((today.totalAmount  ?? 0) - todayReturns.amount),
-                    cashSales:        r2((today.cashAmount   ?? 0) - todayReturns.cashAmount),
-                    creditSales:      r2((today.creditAmount ?? 0) - todayReturns.creditAmount),
+                    saleCount:        today.count,
+                    totalAmount:      r2(today.totalAmount - todayReturns.amount),
+                    cashSales:        r2(today.cashAmount - todayReturns.cashAmount),
+                    creditSales:      r2(today.creditAmount - todayReturns.creditAmount),
                     returns:          dashReturns(todayReturns),
+                    ...profitOf(today, todayReturns),
                     till: {
-                        salesToday:           r2((today.totalAmount ?? 0) - todayReturns.amount),
+                        salesToday:           r2(today.totalAmount - todayReturns.amount),
                         cashInDrawerNow:      till.cashInDrawerNow,
                         otherAccounts:        till.otherAccounts,
                         owedFromToday:        till.owedFromToday,
@@ -558,11 +569,12 @@ export const getDashboardSummary = async (req, res) => {
                     drawerNow: drawer,
                 },
                 yesterday: {
-                    saleCount:        yesterdayData.count        ?? 0,
-                    totalAmount:      r2((yesterdayData.totalAmount  ?? 0) - yesterdayReturns.amount),
-                    cashSales:        r2((yesterdayData.cashAmount   ?? 0) - yesterdayReturns.cashAmount),
-                    creditSales:      r2((yesterdayData.creditAmount ?? 0) - yesterdayReturns.creditAmount),
+                    saleCount:        yesterdayData.count,
+                    totalAmount:      r2(yesterdayData.totalAmount - yesterdayReturns.amount),
+                    cashSales:        r2(yesterdayData.cashAmount - yesterdayReturns.cashAmount),
+                    creditSales:      r2(yesterdayData.creditAmount - yesterdayReturns.creditAmount),
                     returns:          dashReturns(yesterdayReturns),
+                    ...profitOf(yesterdayData, yesterdayReturns),
                 },
                 thisMonth: {
                     saleCount:   month.count       ?? 0,

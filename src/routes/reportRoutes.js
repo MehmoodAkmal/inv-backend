@@ -23,6 +23,7 @@ import {
     getClosedMonths,
     getMonthCloseStatus,
     getSupplierDues,
+    getHomeBalances,
 } from "../controller/periodReportController.js";
 
 // ── Date range validator middleware ────────────────────────────────────────
@@ -76,6 +77,8 @@ reportRouter.get(
 );
 
 // GET /api/v1/reports/dashboard-summary — admin, manager, cashier
+// today.grossProfit and yesterday.grossProfit equal the profit & loss report of
+// that day; absent without reports.profitLoss or the profitReports feature.
 reportRouter.get(
     "/reports/dashboard-summary",
     authentication,
@@ -263,6 +266,17 @@ reportRouter.get("/reports/period/customer-dues", ...periodReport(["payments", "
 //             (balance ≠ 0, deactivated included; sorted by balance desc, advances last)
 // }
 reportRouter.get("/reports/period/supplier-dues", ...periodReport(["suppliers", "view"], getSupplierDues));
+
+// GET /reports/home-balances?branchId= — permission reports.dashboard
+// Balances of now for Home. Period params are ignored; no period, compareTo or compare.
+// data: {
+//   branchId: string | null,
+//   toReceive:  { amount, customers },          customer-dues totalOwed; needs payments.viewLedger
+//   toPay:      { amount, allBranches: true },  supplier-dues totalOwed, never per branch; needs suppliers.view
+//   stockValue: { amount }                      stock report onHand.stockValue; needs reports.lowStock and cost rights
+// }
+// A part the viewer may not see (or whose feature is off) is absent.
+reportRouter.get("/reports/home-balances", ...periodReport(["reports", "dashboard"], getHomeBalances));
 
 // ── Month close (owner only) ───────────────────────────────────────────────
 // POST /reports/month-close  body { year, month }

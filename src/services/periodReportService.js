@@ -281,6 +281,51 @@ async function stockMovements(orgId, branchId, range) {
     return { total, byBranch };
 }
 
+/** Open lots per branch and product: { _id: { b, i }, units, value }. */
+const openLots = (base) => StockBatch.aggregate([
+    { $match: { ...base, status: "active", remainingQuantity: { $gt: 0 } } },
+    { $group: {
+        _id: { b: "$branchId", i: "$itemId" },
+        units: { $sum: "$remainingQuantity" },
+        value: { $sum: { $multiply: ["$remainingQuantity", "$costPrice"] } },
+    }},
+]);
+const lotsByKey = (lots) => new Map(lots.map((l) => [`${l._id.b}:${l._id.i}`, l]));
+
+/**
+ * What one stock row is worth. Lots cover the stock; any stock without lots
+ * (added before lots existed) is valued at the item's cost price.
+ */
+function stockRowValue(quantity, lot, item) {
+    const lotUnits = roundQty(lot?.units ?? 0);
+    const lotValue = lot?.value ?? 0;
+    if (quantity >= lotUnits) return r2(lotValue + (quantity - lotUnits) * (item.costPrice ?? 0));
+    return r2(lotUnits ? (lotValue * quantity) / lotUnits : 0);
+}
+
+/** Branch values are rounded first, then added up. */
+const sumBranchValues = (values) => r2(values.reduce((s, v) => s + r2(v), 0));
+
+/** Only the stock value of stockSnapshot, for Home: the same figure from three small reads. */
+export async function stockValueNow(orgId, branchId) {
+    const base = scope(orgId, branchId);
+    const [stocks, lots, items] = await Promise.all([
+        Stock.find({ ...base, quantity: { $ne: 0 } }).select("branchId itemId quantity").lean(),
+        openLots(base),
+        Item.find({ organizationId: orgId }).select("costPrice").lean(),
+    ]);
+    const itemMap = new Map(items.map((i) => [String(i._id), i]));
+    const lotMap = lotsByKey(lots);
+    const byBranch = new Map();
+    for (const s of stocks) {
+        const item = itemMap.get(String(s.itemId));
+        if (!item) continue;
+        const b = String(s.branchId);
+        byBranch.set(b, (byBranch.get(b) ?? 0) + stockRowValue(s.quantity, lotMap.get(`${b}:${s.itemId}`), item));
+    }
+    return sumBranchValues([...byBranch.values()]);
+}
+
 /** Current stock (snapshot): value at lot cost, units, low/out of stock, slow movers. */
 async function stockSnapshot(orgId, branchId, names, now) {
     const base = scope(orgId, branchId);
@@ -288,14 +333,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
 
     const [stocks, lots, items, recentSales, inTransit] = await Promise.all([
         Stock.find(base).select("branchId itemId quantity").lean(),
-        StockBatch.aggregate([
-            { $match: { ...base, status: "active", remainingQuantity: { $gt: 0 } } },
-            { $group: {
-                _id: { b: "$branchId", i: "$itemId" },
-                units: { $sum: "$remainingQuantity" },
-                value: { $sum: { $multiply: ["$remainingQuantity", "$costPrice"] } },
-            }},
-        ]),
+        openLots(base),
         Item.find({ organizationId: orgId }).select("name sku unit pack costPrice reorderLevel isActive").lean(),
         StockMovement.aggregate([
             { $match: { ...base, type: "sale", createdAt: { $gte: since } } },
@@ -308,7 +346,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
     ]);
 
     const itemMap = new Map(items.map((i) => [String(i._id), i]));
-    const lotMap = new Map(lots.map((l) => [`${l._id.b}:${l._id.i}`, l]));
+    const lotMap = lotsByKey(lots);
     const soldRecently = new Set(recentSales.map((r) => `${r._id.b}:${r._id.i}`));
 
     const perBranch = new Map();
@@ -333,15 +371,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
         const item = itemMap.get(String(s.itemId));
         if (!item) continue;
         const key = `${s.branchId}:${s.itemId}`;
-        const lot = lotMap.get(key);
-        const lotUnits = roundQty(lot?.units ?? 0);
-        const lotValue = lot?.value ?? 0;
-        // Lots cover the stock; any stock without lots (added before lots
-        // existed) is valued at the item's cost price.
-        let value;
-        if (s.quantity >= lotUnits) value = lotValue + (s.quantity - lotUnits) * (item.costPrice ?? 0);
-        else value = lotUnits ? (lotValue * s.quantity) / lotUnits : 0;
-        value = r2(value);
+        const value = stockRowValue(s.quantity, lotMap.get(key), item);
 
         const row = branchRow(s.branchId);
         row.stockValue += value;
@@ -380,7 +410,7 @@ async function stockSnapshot(orgId, branchId, names, now) {
         .sort((a, b) => b.stockValue - a.stockValue);
     const t = inTransit[0];
     return {
-        stockValue: r2(branches.reduce((s, b) => s + b.stockValue, 0)),
+        stockValue: sumBranchValues(branches.map((b) => b.stockValue)),
         units: branches.reduce((s, b) => s + b.units, 0),
         inTransit: { transfers: t?.transfers ?? 0, units: t?.units ?? 0, value: r2(t?.value ?? 0) },
         branches,

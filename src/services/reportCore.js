@@ -83,6 +83,11 @@ export async function returnTotals(matchStage) {
     return (await returnsBy(matchStage)).get("all") ?? emptyReturns();
 }
 
+/** $group sum of what the goods of the matched sales cost (costPriceAtSale is not rounded, so a line gives its exact cost). */
+export const SALES_COST = Object.freeze({ $sum: { $sum: { $map: {
+    input: "$items", as: "i", in: { $multiply: ["$$i.quantity", "$$i.costPriceAtSale"] },
+} } } });
+
 // ── Additive period totals ─────────────────────────────────────────────────
 // Everything a business summary or P&L needs, as plain sums, so that months
 // can be added up into quarters and years (closed months are stored this way).
@@ -191,10 +196,7 @@ export async function liveTotalsByBranch(orgId, branchId, range, maxTimeMS = nul
                 cashSalesBeforeReturns:   { $sum: { $cond: [{ $eq: ["$paymentType", "cash"] }, "$totalAmount", 0] } },
                 creditSalesBeforeReturns: { $sum: { $cond: [{ $eq: ["$paymentType", "credit"] }, "$totalAmount", 0] } },
                 discount:                 { $sum: { $ifNull: ["$discount", 0] } },
-                cogsBeforeReturns: { $sum: { $sum: { $map: {
-                    input: "$items", as: "i",
-                    in: { $multiply: ["$$i.quantity", "$$i.costPriceAtSale"] },
-                } } } },
+                cogsBeforeReturns: SALES_COST,
                 unitsSold: { $sum: { $sum: "$items.quantity" } },
             }},
         ])),
@@ -281,9 +283,7 @@ export async function liveSeriesByBranch(orgId, branchId, range, format, timeZon
             { $group: {
                 _id: { b: "$branchId", k: key },
                 sales: { $sum: "$totalAmount" },
-                cost: { $sum: { $sum: { $map: {
-                    input: "$items", as: "i", in: { $multiply: ["$$i.quantity", "$$i.costPriceAtSale"] },
-                } } } },
+                cost: SALES_COST,
                 count: { $sum: 1 },
             }},
         ]),

@@ -93,7 +93,8 @@ export const CORE_ROUTES = Object.freeze(new Set([
     "POST /sales", "GET /sales", "GET /sales/review", "POST /sales/:id/review", "GET /sales/:id",
     "GET /pos/catalog",
     // Home and the Branches page use these; hidden numbers are trimmed from them
-    "GET /reports/dashboard-summary", "GET /reports/low-stock", "GET /reports/branch-comparison",
+    "GET /reports/dashboard-summary", "GET /reports/home-balances",
+    "GET /reports/low-stock", "GET /reports/branch-comparison",
     // Super admin
     "GET /organizations",
     "GET /admin/stats", "GET /admin/organizations", "POST /admin/organizations",

@@ -4,11 +4,12 @@ import Category from "../Schemas/category.js";
 import { AppError, sendError } from "../utils/transaction.js";
 import { objectId } from "../utils/controllerHelpers.js";
 import { trimReport } from "../utils/features.js";
-import { canSeeCost } from "../utils/costVisibility.js";
+import { canSeeCost, canSeeProfit } from "../utils/costVisibility.js";
 import {
     PERIOD_TYPES, PeriodError, resolvePeriod, previousPeriod, sameLastYear, periodJSON, todayLocal,
 } from "../utils/period.js";
-import { toId } from "../services/reportCore.js";
+import { moneyOwedByBranch, r2, toId } from "../services/reportCore.js";
+import { owedToSuppliers } from "../services/supplierService.js";
 import * as reports from "../services/periodReportService.js";
 import * as monthClose from "../services/monthCloseService.js";
 
@@ -91,9 +92,7 @@ const PROFIT_KEYS = new Set([
     "topByProfit", "bottomByProfit", "owedToSuppliers",
 ]);
 
-export function canSeeProfit(req) {
-    return req.user?.role === "admin" || Boolean(req.permissions?.reports?.profitLoss);
-}
+export { canSeeProfit };
 
 /** `value` without `keys`, at any depth. */
 function withoutKeys(value, keys) {
@@ -186,6 +185,32 @@ export const getSupplierDues = handle("getSupplierDues", async (req, res) => {
     const orgId = toId(req.user.organizationId);
     const result = await reports.supplierDues({ orgId });
     return respond(res, "Supplier dues generated", { period: null, compareTo: null, branchId: null }, result);
+});
+
+// Home "To receive and to pay": each part has the right, the feature and the
+// figure of its report page. A part the viewer may not see is not read at all.
+export const getHomeBalances = handle("getHomeBalances", async (req, res) => {
+    const { orgId, branchId } = await readQuery(req);
+    const may = (feature, module, action) => !req.disabledFeatures?.includes(feature)
+        && (req.user.role === "admin" || Boolean(req.permissions?.[module]?.[action]));
+
+    const [owed, toPay, stockValue] = await Promise.all([
+        may("udhaar", "payments", "viewLedger") ? moneyOwedByBranch(orgId, branchId) : null,
+        may("suppliers", "suppliers", "view") ? owedToSuppliers(orgId) : null,
+        may("reports", "reports", "lowStock") && await canSeeCost(req) ? reports.stockValueNow(orgId, branchId) : null,
+    ]);
+    const sum = (field) => [...owed.values()].reduce((s, b) => s + b[field], 0);
+    return res.status(200).json({
+        success: true,
+        message: "Home balances fetched",
+        data: {
+            branchId: branchId ? String(branchId) : null,
+            ...(owed ? { toReceive: { amount: r2(sum("amount")), customers: sum("customers") } } : {}),
+            // Suppliers have no branch: always the whole business
+            ...(toPay !== null ? { toPay: { amount: toPay, allBranches: true } } : {}),
+            ...(stockValue !== null ? { stockValue: { amount: stockValue } } : {}),
+        },
+    });
 });
 
 // ── Month close (owner only) ───────────────────────────────────────────────
