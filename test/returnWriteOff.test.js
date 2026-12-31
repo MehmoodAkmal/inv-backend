@@ -209,11 +209,11 @@ async function booksGreen(ctx) {
 }
 
 describe("the books", () => {
-    /** Ledger started, then a damaged return: Dr Stock differences / Cr COGS, nothing on Inventory. */
-    async function started() {
+    /** Ledger started `agoMs` ago, 10 in stock, a cash sale of 3. */
+    async function started({ agoMs = 3 * 3600 * 1000 } = {}) {
         const ctx = await seedOrg();
         await startLedger({
-            organizationId: ctx.org._id, userId: ctx.admin._id, now: new Date(Date.now() - 3 * 3600 * 1000),
+            organizationId: ctx.org._id, userId: ctx.admin._id, now: new Date(Date.now() - agoMs),
             openingLines: [
                 { account: { drawerOf: ctx.branch._id }, branchId: ctx.branch._id, debit: 5000, credit: 0 },
                 { account: "opening_balance_equity", branchId: null, debit: 0, credit: 5000 },
@@ -272,7 +272,9 @@ describe("the books", () => {
     });
 
     test("the Checks (books, period) stay green and the bridge has no unexplained part", async () => {
-        const { ctx, item, sale } = await started();
+        // The period checks begin the day after go-live, so a ledger started today
+        // has nothing to compare (and no bridge at all on the last day of a month).
+        const { ctx, item, sale } = await started({ agoMs: 2.2 * 86400 * 1000 });
         must(await ret(ctx, sale, item, { reasonCode: "damaged" }));
         must(await ret(ctx, sale, item, { reasonCode: "wrongItem" }));
         const books = (await ctx.api.get("/ledger/checks?section=books")).body.data;
@@ -280,7 +282,11 @@ describe("the books", () => {
         const inv = books.checks.find((c) => c.key === "inventory");
         assert.equal(inv.status, "ok");
         const period = (await ctx.api.get("/ledger/checks?section=period")).body.data;
+        assert.equal(period.ok, true, JSON.stringify(period.checks.filter((c) => c.status !== "ok").map((c) => [c.key, c.status, c.problems])));
+        assert.deepEqual(period.checks.find((c) => c.key === "salesDocs").counts, { saleEntries: 1, sales: 1, returnEntries: 2, returns: 2 }, "today is inside the window");
         const old = period.checks.find((c) => c.key === "plOld");
+        // Sold 1 x 150 net at cost 100, and 100 of damaged goods lost
+        assert.deepEqual([old.books, old.documents], [-50, -50]);
         const part = (code) => old.bridge.find((b) => b.code === code).amount;
         assert.equal(part("unexplained"), 0);
         assert.equal(part("stockDifferences"), 0, "Reports now show the same stock loss");

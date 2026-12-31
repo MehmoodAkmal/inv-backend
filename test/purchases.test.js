@@ -45,11 +45,11 @@ async function commandsOf(fn) {
 }
 
 /** A shop with the books started, a supplier owed 500, a bank account and three products. */
-async function shop({ books = true } = {}) {
+async function shop({ books = true, startedAgoMs = 3600 * 1000 } = {}) {
     const ctx = await seedOrg();
     if (books) {
         await startLedger({
-            organizationId: ctx.org._id, userId: ctx.admin._id, now: new Date(Date.now() - 3600 * 1000),
+            organizationId: ctx.org._id, userId: ctx.admin._id, now: new Date(Date.now() - startedAgoMs),
             openingLines: [
                 { account: "cash_with_owner", branchId: null, debit: 1, credit: 0 },
                 { account: "opening_balance_equity", branchId: null, debit: 0, credit: 1 },
@@ -830,7 +830,9 @@ describe("the supplier's statement with group=bill", () => {
 
 describe("the books", () => {
     test("posting was off: repost-missing writes the same entries, for bills and undos", async () => {
-        const [on, off] = [await shop(), await shop()];
+        // Started before today: the period and sources checks begin the day after go-live
+        const started = { startedAgoMs: 2.2 * 86400 * 1000 };
+        const [on, off] = [await shop(started), await shop(started)];
         const act = async (s) => {
             const b = await bill(s, { paidAmount: 1020.37, paidFromAccountId: id(s.bank) });
             await bill(s, { supplierId: null });
@@ -849,7 +851,7 @@ describe("the books", () => {
             await booksAgree(s);
             for (const section of SECTIONS) {
                 const out = await runChecksSection({ organizationId: s.ctx.org._id, section, query: { period: "month" } });
-                for (const c of out.checks) if (c.severity === "error") assert.notEqual(c.ok, false, `${section}.${c.key}: ${c.problems}`);
+                for (const c of out.checks) if (c.severity === "error") assert.equal(c.status, "ok", `${section}.${c.key}: ${c.problems}`);
             }
         }
     });

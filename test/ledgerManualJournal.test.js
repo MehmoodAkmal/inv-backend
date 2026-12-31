@@ -752,8 +752,8 @@ describe("list and get", () => {
 
 describe("reports and Checks with manual entries", () => {
     const live = () => busyBusiness({ startedAgoMs: 2.2 * DAY, withClose: false });
-    const checks = async (ctx, section) => {
-        const res = await ctx.api.get(`/ledger/checks?section=${section}`);
+    const checks = async (ctx, section, query = "") => {
+        const res = await ctx.api.get(`/ledger/checks?section=${section}${query}`);
         assert.equal(res.status, 200, JSON.stringify(res.body));
         return res.body.data;
     };
@@ -802,7 +802,8 @@ describe("reports and Checks with manual entries", () => {
     test("the bridge has eight parts, manualJournal = manual income minus manual expense, and it sums exactly", async () => {
         const biz = await live();
         await manualMix(biz);
-        const out = await checks(biz.ctx, "period");
+        // Yesterday's entries too, also on the first day of a month
+        const out = await checks(biz.ctx, "period", `&period=custom&startDate=${addDays(today(), -1)}&endDate=${today()}`);
         const k = Object.fromEntries(out.checks.map((c) => [c.key, c]));
         assert.equal(k.plRecon.status, "ok", k.plRecon.problems.join("; "));
         assert.equal(k.salesDocs.status, "ok");

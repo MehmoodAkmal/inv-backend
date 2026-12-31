@@ -298,13 +298,15 @@ describe("Checks bridge", () => {
         // The owner closes last month (empty figures), THEN a backdated loss of 2 x 100 is booked there.
         const empty = { totals: { expensesByCategory: {}, salesBeforeReturns: 0, cashSalesBeforeReturns: 0, creditSalesBeforeReturns: 0, discount: 0, cogsBeforeReturns: 0, returnsAmount: 0, returnsCash: 0, returnsCredit: 0, returnsCost: 0, cashRefunds: 0, expenses: 0, salaries: 0, customerPayments: 0, saleCount: 0, unitsSold: 0, returnCount: 0, returnsUnits: 0 } };
         await MonthClose.create({ organizationId: ctx.org._id, year: Number(key.slice(0, 4)), month: Number(key.slice(5, 7)), monthKey: key, branchId: null, figures: empty, closedBy: ctx.admin._id });
+        // Early in a month the scenario's own offline sale is in the closed month too.
+        const frozen = (await bridge(ctx, q)).part("frozenMonths");
         const adj = must(await ctx.api.post("/stock/adjustments", { branchId: id(B1), itemId: A._id, quantityChange: -2, reason: "lost" }));
         const when = new Date(`${key}-10T07:00:00Z`);
         await M("StockAdjustment").collection.updateOne({ _id: new mongoose.Types.ObjectId(adj._id) }, { $set: { appliedAt: when } });
         await M("JournalEntry").collection.updateOne({ organizationId: ctx.org._id, postingKey: `adj:${adj._id}` }, { $set: { date: when, monthKey: key } });
 
         const { part, old } = await bridge(ctx, q);
-        assert.equal(part("frozenMonths"), -200, "in the books and in live Reports, not in the frozen month");
+        assert.equal(part("frozenMonths") - frozen, -200, "in the books and in live Reports, not in the frozen month");
         // What the books show on top of Reports (here the offline sale that was short of stock, which is
         // before the narrow default window) is the same as before the loss: the loss is not counted twice.
         assert.equal(part("stockDifferences"), first.part("stockDifferences"));

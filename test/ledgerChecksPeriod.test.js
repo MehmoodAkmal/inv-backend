@@ -63,9 +63,13 @@ describe("period section on a clean business", () => {
         assert.equal(out.ok, true);
         assert.ok(Number.isFinite(out.durationMs) && !Number.isNaN(Date.parse(out.ranAt)));
         assert.deepEqual(out.checks.map((c) => c.key), PERIOD);
-        // The window: the month clamped to the day after go-live.
+        // The window: the month clamped to the day after go-live (on the first
+        // days of a month that day is in the month before, so nothing is clamped).
         const org = await Organization.findById(ctx.org._id).lean();
-        assert.deepEqual(out.window, { from: addDays(org.ledger.startDate, 1), to: addDays(addMonthsToFirst(`${todayLocal().slice(0, 7)}-01`, 1), -1), clamped: true });
+        const [monthStart, dayAfter] = [`${todayLocal().slice(0, 7)}-01`, addDays(org.ledger.startDate, 1)];
+        assert.deepEqual(out.window, {
+            from: dayAfter > monthStart ? dayAfter : monthStart, to: addDays(addMonthsToFirst(monthStart, 1), -1), ...(dayAfter > monthStart ? { clamped: true } : {}),
+        });
         assert.equal(out.startDate, org.ledger.startDate);
 
         const k = byKey(out);
@@ -129,7 +133,8 @@ describe("period section on a clean business", () => {
         const fraction = monthFractions(w.from, addDays(w.to, 1)).find((m) => m.key === monthKey).fraction;
         const reports = Math.round(700 * fraction * 100) / 100;
         assert.equal(part("salaryBasis"), Math.round((reports - 700) * 100) / 100);
-        assert.ok(part("salaryBasis") < 0);
+        // The first days of a month cover all of it: then both count the full 700.
+        assert.equal(part("salaryBasis") < 0, fraction < 1);
         assert.equal(part("unexplained"), 0, "nothing else differs on a clean ledger");
         assert.equal(plOld.status, "ok");
         assert.equal(plOld.severity, "info");
@@ -150,6 +155,8 @@ describe("period section on a clean business", () => {
         // The owner closes the previous month (empty figures), THEN a backdated expense arrives.
         const empty = { totals: { expensesByCategory: {}, salesBeforeReturns: 0, cashSalesBeforeReturns: 0, creditSalesBeforeReturns: 0, discount: 0, cogsBeforeReturns: 0, returnsAmount: 0, returnsCash: 0, returnsCredit: 0, returnsCost: 0, cashRefunds: 0, expenses: 0, salaries: 0, customerPayments: 0, saleCount: 0, unitsSold: 0, returnCount: 0, returnsUnits: 0 } };
         await MonthClose.create({ organizationId: ctx.org._id, year, month, monthKey: closed.slice(0, 7), branchId: null, figures: empty, closedBy: ctx.admin._id });
+        // Early in a month the scenario's own offline sale is in the closed month too.
+        const frozen = byKey(await get(ctx, q)).plOld.bridge.find((b) => b.code === "frozenMonths").amount;
         must(await ctx.api.post("/expenses", { branchId: id(B1), category: "transport", amount: 777, date: `${closed.slice(0, 7)}-10` }));
 
         const out = await get(ctx, q);
@@ -157,7 +164,7 @@ describe("period section on a clean business", () => {
         assert.equal(k.plOld.reports.source, "mixed");
         assert.deepEqual(k.plOld.reports.closedMonths, [closed.slice(0, 7)]);
         const part = (code) => k.plOld.bridge.find((b) => b.code === code).amount;
-        assert.equal(part("frozenMonths"), -777, "in the books, not in the frozen report");
+        assert.equal(part("frozenMonths") - frozen, -777, "in the books, not in the frozen report");
         assert.equal(part("unexplained"), 0);
         assert.equal(sumBridge(k.plOld), paisa(k.plOld.books) - paisa(k.plOld.documents));
         assert.equal(k.plOld.status, "ok", "an explained difference is information, not a warning");

@@ -577,7 +577,8 @@ describe("the books stay exact with decimal quantities", () => {
         const B1 = ctx.branch;
         const B2 = await addBranch(ctx, "Gulshan");
         await startLedger({
-            organizationId: ctx.org._id, userId: ctx.admin._id,
+            // Before today, so the period and sources checks below have today in their window
+            organizationId: ctx.org._id, userId: ctx.admin._id, now: new Date(Date.now() - 2.2 * 86400 * 1000),
             openingLines: [
                 { account: "cash_with_owner", branchId: null, debit: 1, credit: 0 },
                 { account: "opening_balance_equity", branchId: null, debit: 0, credit: 1 },
@@ -643,7 +644,7 @@ describe("the books stay exact with decimal quantities", () => {
         for (const name of ["period", "sources"]) {
             const out = await ctx.api.get(`/ledger/checks?section=${name}`);
             assert.equal(out.status, 200, out.body.message);
-            for (const c of out.body.data.checks) assert.notEqual(c.status, "fail", `${name}/${c.key}: ${c.problems.join("; ")}`);
+            for (const c of out.body.data.checks) assert.equal(c.status, "ok", `${name}/${c.key}: ${c.problems?.join("; ")}`);
         }
     });
 });

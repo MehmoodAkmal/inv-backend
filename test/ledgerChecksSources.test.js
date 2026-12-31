@@ -46,6 +46,7 @@ const rawEntry = (orgId, postingKey, sourceId, sourceType, lines, date = new Dat
 describe("sources section on a clean business", () => {
     test("passes with the exact contract (a deleted expense with its reversal is not an orphan)", async () => {
         const { ctx } = await live({ withClose: true });
+        const { ledger } = await Organization.findById(ctx.org._id).lean();
         // The scenario deleted an expense, so a reversal exists: the case that must NOT be an orphan.
         assert.ok(await JournalEntry.exists({ organizationId: ctx.org._id, reversalOf: { $exists: true } }));
         const out = await get(ctx);
@@ -53,7 +54,8 @@ describe("sources section on a clean business", () => {
         assert.equal(out.status, "ok", failing(out).join(","));
         assert.equal(out.ok, true);
         assert.deepEqual(out.checks.map((c) => c.key), SOURCES);
-        assert.equal(out.window.clamped, true);
+        // On the first days of a month the day after go-live is in the month before: not clamped
+        assert.equal(out.window.clamped ?? false, addDays(ledger.startDate, 1) > `${todayLocal().slice(0, 7)}-01`);
         const k = byKey(out);
         for (const c of out.checks) {
             assert.equal(c.status, "ok");
