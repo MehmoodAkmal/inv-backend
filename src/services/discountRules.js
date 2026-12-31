@@ -1,13 +1,15 @@
 import { AppError, round2 } from "../utils/transaction.js";
 import { lineAmount } from "../utils/quantity.js";
+import { lowestPriceAtCost } from "./saleLines.js";
 
 /**
  * Discount and below-cost rules for a sale (plans/qa-phase1-fixes.md, A2).
  *
  * Limits are stored on the Organization (optional, no schema default, so old
  * shops need no backfill); the defaults live here.
- * The owner ("admin") has no percent limit and may sell below cost. Nobody
- * may discount above 100% (above the subtotal) or complete a free sale.
+ * The owner ("admin") has no percent limit and may sell below cost, except an
+ * open-price product: online nobody sells that below cost. Nobody may discount
+ * above 100% (above the subtotal) or complete a free sale.
  * Offline sales are NEVER refused for these rules: they are accepted and get
  * the review reasons "discount_high" / "below_cost".
  */
@@ -86,8 +88,9 @@ export function assertNotBelowCost({ role, totalAmount, totalCost, offline }) {
 
 // ── Open-price products (plans/open-price.md section 4) ────────────────────
 // The seller agrees the price, so each open line has its own floor before the
-// discount, and the whole sale must reach the sum of the floors after it. No
-// answer names the cost: only the lowest price, which staff may see.
+// discount, and the whole sale must reach the sum of the floors after it. For
+// the owner only the cost of the open lines counts, not their lowest price. No
+// answer to staff names the cost: only the lowest price, which they may see.
 
 /** What an open line sold at its lowest price brings in (0 = no lowest price). */
 export const lineAtLowest = ({ item, quantity }) => lineAmount(quantity, item.minPrice ?? 0);
@@ -108,20 +111,26 @@ export function assertPriceGiven({ item, index, price }) {
 }
 
 /**
- * One open line, before the discount. Online it refuses staff; the lowest price
- * is named first, also when the line is below cost too. Offline it returns what
- * to flag: { priceLow, belowCost }. A line without a price is flagged for
- * everyone, the owner has no other limit.
+ * One open line, before the discount. Online it refuses everyone below cost, and
+ * staff below the lowest price too, which is named first. The owner has no lowest
+ * price and is told the price that is just enough (`line` and `allocations` are
+ * for that). Offline it returns what to flag, for everyone: { priceLow, belowCost }.
  */
-export function checkOpenLine({ role, item, index, quantity, price, lineTotal, cost, offline }) {
+export function checkOpenLine({ role, item, index, quantity, price, lineTotal, cost, line, allocations, offline }) {
     const noPrice = round2(price) <= 0;
-    if (role === "admin") return { priceLow: noPrice, belowCost: false };
-
-    const belowLowest = paisa(lineTotal) < paisa(lineAtLowest({ item, quantity }));
+    const isOwner = role === "admin";
+    const belowLowest = !isOwner && paisa(lineTotal) < paisa(lineAtLowest({ item, quantity }));
     const belowCost = paisa(lineTotal) < paisa(cost);
     if (offline) return { priceLow: noPrice || belowLowest, belowCost };
     if (!belowLowest && !belowCost) return { priceLow: false, belowCost: false };
 
+    if (isOwner) {
+        const enough = lowestPriceAtCost({ line, quantity, cost, allocations });
+        throw new AppError(403, `"${item.name}" can't be sold below its cost. Write ${enough} or more.`, {
+            code: "PRICE_TOO_LOW", field: priceField(index),
+            details: { itemId: String(item._id), itemName: item.name, belowCost: true, lowestPrice: enough },
+        });
+    }
     const lowestPrice = round2(item.minPrice);
     throw new AppError(403, belowLowest
         ? `"${item.name}" can't be sold below ${lowestPrice}.`
@@ -138,9 +147,19 @@ export function checkOpenLine({ role, item, index, quantity, price, lineTotal, c
  * the discount, a product of another type is below its cost: BELOW_COST, as in
  * any other cart. Offline it returns what to flag: { priceLow, belowCost };
  * `flagged` = a line already is.
+ * The owner: the sale must bring in `openCost`, the cost of the open lines alone,
+ * so the discount comes out of the other products first.
  */
-export function assertNotBelowLowest({ role, subtotal, totalAmount, totalCost, totalLowest, flagged, offline }) {
-    if (role === "admin") return { priceLow: false, belowCost: false };
+export function assertNotBelowLowest({ role, subtotal, totalAmount, totalCost, totalLowest, openCost, flagged, offline }) {
+    if (role === "admin") {
+        const belowCost = paisa(totalAmount) < paisa(round2(openCost));
+        if (belowCost && !offline) {
+            const maxDiscount = round2(subtotal - openCost);
+            throw new AppError(403, `This discount takes the sale below cost. The most you can give is ${maxDiscount}.`,
+                { code: "PRICE_TOO_LOW", field: "discount", details: { belowCost: true, maxDiscount } });
+        }
+        return { priceLow: false, belowCost };
+    }
     const lowest = paisa(round2(totalLowest));
     const cost = paisa(round2(totalCost));
     const total = paisa(totalAmount);

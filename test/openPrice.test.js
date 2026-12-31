@@ -156,11 +156,12 @@ describe("sales: the worked examples", () => {
         hidesCost(body, 1000);
     });
 
-    test("11 and 12: the owner may sell at a loss, but not at 0", async () => {
+    test("11 and 12: the owner may go below the lowest price, but not below cost and not to 0", async () => {
         const { ctx, DAP } = await shop({ dap: { minPrice: 1050 } });
-        const data = ok(await sell(ctx, ctx, [[DAP, 1, 900]]), 201);
+        const data = ok(await sell(ctx, ctx, [[DAP, 1, 1020]]), 201);
         assert.deepEqual([data.items[0].costPriceAtSale, data.items[0].lowestPrice, data.needsReview], [1000, 1050, false]);
-        ok(await sell(ctx, ctx, [[DAP, 1, 1100]], { discount: 300 }), 201);
+        refused(await sell(ctx, ctx, [[DAP, 1, 900]]), 403, "PRICE_TOO_LOW", "items.0.sellingPrice");
+        refused(await sell(ctx, ctx, [[DAP, 1, 1100]], { discount: 300 }), 403, "PRICE_TOO_LOW", "discount");
         refused(await sell(ctx, ctx, [[DAP, 1, 0]]), 400, "PRICE_REQUIRED", "items.0.sellingPrice");
     });
 
@@ -220,7 +221,7 @@ describe("sales: a line without a price, and carts with other products", () => {
         const { ctx, DAP, rice, cashier } = await shop();
         for (const lines of [[[DAP, 1, 0]], [[rice, 10, 330], [DAP, 1, 0]]]) {
             assert.deepEqual(ok(await sellOffline(cashier, ctx, lines), 201).reviewReasons, ["price_low", "below_cost"]);
-            assert.deepEqual(ok(await sellOffline(ctx, ctx, lines), 201).reviewReasons, ["price_low"]);
+            assert.deepEqual(ok(await sellOffline(ctx, ctx, lines), 201).reviewReasons, ["price_low", "below_cost"]);
         }
     });
 
@@ -285,6 +286,173 @@ describe("sales: a line without a price, and carts with other products", () => {
     });
 });
 
+// plans/forms-and-open-cost.md section 2
+describe("the owner may not sell an open product below its cost either", () => {
+    const EXTRA = ["belowCost", "lowestPrice", "maxDiscount"];
+    const extra = (body) => Object.fromEntries(EXTRA.filter((k) => k in body).map((k) => [k, body[k]]));
+    const tooLow = async (ctx, lines, index = 0, options = {}) => {
+        const body = refused(await sell(ctx, ctx, lines, options), 403, "PRICE_TOO_LOW", `items.${index}.sellingPrice`);
+        assert.equal(body.itemId, lines[index][0]._id);
+        assert.equal(body.message, `"${body.itemName}" can't be sold below its cost. Write ${body.lowestPrice} or more.`);
+        assert.deepEqual(extra(body), { belowCost: true, lowestPrice: body.lowestPrice });
+        return body.lowestPrice;
+    };
+    const tooMuchOff = async (ctx, lines, discount) => {
+        const body = refused(await sell(ctx, ctx, lines, { discount }), 403, "PRICE_TOO_LOW", "discount");
+        assert.equal(body.message, `This discount takes the sale below cost. The most you can give is ${body.maxDiscount}.`);
+        assert.deepEqual(extra(body), { belowCost: true, maxDiscount: body.maxDiscount });
+        return body.maxDiscount;
+    };
+    /** A line as the Counter sends it, sold by amount or in packs too. */
+    const line = (item, fields) => ({ items: [{ itemId: item._id, ...fields }], amountPaid: fields.amount ?? Math.round(fields.packs * fields.packPrice * 100) / 100 });
+
+    test("1 and 2: at cost is sold, a rupee below is not, and the lowest price for staff does not count", async () => {
+        const { ctx, DAP } = await shop({ dap: { costPrice: 18000, sellingPrice: 19000 } });
+        assert.equal(await tooLow(ctx, [[DAP, 1, 17999]]), 18000);
+        assert.equal(await left(ctx, DAP), 100, "nothing was taken");
+        assert.equal(await Sale.countDocuments({ organizationId: ctx.org._id }), 0);
+        ok(await sell(ctx, ctx, [[DAP, 1, 18000]]), 201);
+        const low = await shop({ dap: { minPrice: 1050 } });
+        ok(await sell(low.ctx, low.ctx, [[low.DAP, 1, 1020]]), 201);
+    });
+
+    test("3: a discount down to the cost, and not a paisa more", async () => {
+        const { ctx, DAP } = await shop();
+        assert.equal(await tooMuchOff(ctx, [[DAP, 1, 1100]], 100.01), 100);
+        assert.equal(await left(ctx, DAP), 100);
+        ok(await sell(ctx, ctx, [[DAP, 1, 1100]], { discount: 100 }), 201);
+    });
+
+    test("4, 5 and 6: other products may be sold at a loss, and the discount comes out of them first", async () => {
+        const { ctx, DAP, rice } = await shop();
+        const cart = [[DAP, 1, 1100], [rice, 5, 250]];
+        ok(await sell(ctx, ctx, cart), 201);
+        assert.equal(await tooMuchOff(ctx, cart, 1350.01), 1350);
+        assert.equal(ok(await sell(ctx, ctx, cart, { discount: 1350 }), 201).totalAmount, 1000);
+        assert.equal(await tooLow(ctx, [[rice, 5, 330], [DAP, 1, 900]], 1), 1000);
+        ok(await sell(ctx, ctx, [[rice, 5, 200]], { discount: 900 }), 201); // no open product: as before
+    });
+
+    test("one open product's profit covers the discount of another, not a price below cost", async () => {
+        const { ctx, DAP } = await shop();
+        const urea = await open(ctx, { costPrice: 500 });
+        await stockIn(ctx, urea._id, 10);
+        const cart = [[DAP, 1, 1000], [urea, 1, 700]];
+        assert.equal(await tooMuchOff(ctx, cart, 201), 200);
+        ok(await sell(ctx, ctx, cart, { discount: 200 }), 201);
+        assert.equal(await tooLow(ctx, [[DAP, 1, 999], [urea, 1, 700]]), 1000);
+    });
+
+    test("7: the cost of the lots taken counts, also when it does not divide evenly", async () => {
+        const ctx = await seedOrg();
+        const DAP = await open(ctx);
+        await stockIn(ctx, DAP._id, 2, 950);
+        await stockIn(ctx, DAP._id, 10, 1080);
+        assert.equal(await tooLow(ctx, [[DAP, 4, 1000]]), 1015);
+        assert.equal(await tooLow(ctx, [[DAP, 3, 993.33]]), 993.34);
+        // The same product twice: the second line is given the dearer lot
+        assert.equal(await tooLow(ctx, [[DAP, 2, 950], [DAP, 1, 1000]], 1), 1080);
+        ok(await sell(ctx, ctx, [[DAP, 3, 993.34]]), 201);
+    });
+
+    test("odd weights: the lowest price is accepted, a paisa less is not", async () => {
+        const ctx = await seedOrg();
+        for (const costPrice of [19.99, 145, 333.33, 1050.05]) {
+            const item = await open(ctx, { unit: "kg", costPrice, sellingPrice: 0 });
+            await stockIn(ctx, item._id, 0.335, costPrice);
+            await stockIn(ctx, item._id, 1.115, Math.round(costPrice * 107) / 100);
+            await stockIn(ctx, item._id, 100, costPrice);
+            for (const q of [0.235, 2.345, 1.005, 0.333, 0.017, 7]) {
+                const lowest = await tooLow(ctx, [[item, q, 1]]);
+                await tooLow(ctx, [[item, q, Math.round(lowest * 100 - 1) / 100]]);
+                ok(await sell(ctx, ctx, [[item, q, lowest]]), 201);
+            }
+        }
+    });
+
+    test("8: whole bags: the lowest price is of a bag, also over two lots", async () => {
+        const ctx = await seedOrg();
+        const item = await open(ctx, { unit: "kg", costPrice: 100, sellingPrice: 0, pack: { name: "bag", size: 10 } });
+        await stockIn(ctx, item._id, 15, 100);
+        await stockIn(ctx, item._id, 100, 103.33);
+        const bags = (packs, packPrice) => line(item, { quantity: packs * 10, sellingPrice: 0, packs, packPrice });
+        const lowest = async (packs, price) => {
+            const body = refused(await sell(ctx, ctx, [], bags(packs, price)), 403, "PRICE_TOO_LOW", "items.0.sellingPrice");
+            assert.deepEqual(extra(body), { belowCost: true, lowestPrice: body.lowestPrice });
+            return body.lowestPrice;
+        };
+        assert.equal(await lowest(1, 990), 1000);
+        assert.equal(await lowest(3, 1000), 1016.65);
+        assert.equal(await lowest(3, 1016.64), 1016.65);
+        ok(await sell(ctx, ctx, [], bags(3, 1016.65)), 201);
+        assert.equal(await lowest(7, 1033.29), 1033.3);
+        ok(await sell(ctx, ctx, [], bags(7, 1033.3)), 201);
+    });
+
+    test("sold by amount: the lowest price weighs the same amount again, and is accepted", async () => {
+        const ctx = await seedOrg();
+        // The Counter's own sum: the weight an amount buys, rounded down to a gram
+        const byAmount = (item, amount, price) => line(item, { quantity: Math.floor((amount / price) * 1000 + 1e-6) / 1000, sellingPrice: price, amount });
+        for (const lots of [[145], [200, 145], [145, 200]]) {
+            for (const amount of [50, 33.33, 500, 7.5]) {
+                const item = await open(ctx, { unit: "kg", costPrice: 145, sellingPrice: 0 });
+                for (const [i, cost] of lots.entries()) await stockIn(ctx, item._id, i === lots.length - 1 ? 50 : 0.035, cost);
+                const body = refused(await sell(ctx, ctx, [], byAmount(item, amount, 120)), 403, "PRICE_TOO_LOW", "items.0.sellingPrice");
+                assert.deepEqual(extra(body), { belowCost: true, lowestPrice: body.lowestPrice });
+                refused(await sell(ctx, ctx, [], byAmount(item, amount, Math.round(body.lowestPrice * 100 - 1) / 100)), 403, "PRICE_TOO_LOW");
+                ok(await sell(ctx, ctx, [], byAmount(item, amount, body.lowestPrice)), 201);
+            }
+        }
+        // Dear goods: a paisa on the price is less than the Counter's own rounding of the weight
+        const saffron = await open(ctx, { unit: "kg", costPrice: 80000, sellingPrice: 0 });
+        await stockIn(ctx, saffron._id, 1);
+        const body = refused(await sell(ctx, ctx, [], byAmount(saffron, 402.68, 45000)), 403, "PRICE_TOO_LOW");
+        ok(await sell(ctx, ctx, [], byAmount(saffron, 402.68, body.lowestPrice)), 201);
+    });
+
+    test("9 to 12: offline it is kept and flagged", async () => {
+        const { ctx, DAP, rice } = await shop({ dap: { minPrice: 1050 } });
+        const reasons = async (...args) => ok(await sellOffline(ctx, ctx, ...args), 201).reviewReasons ?? [];
+        assert.deepEqual(await reasons([[DAP, 1, 990]]), ["below_cost"]);
+        assert.deepEqual(await reasons([[DAP, 1, 1100]], { discount: 200 }), ["below_cost"]);
+        assert.deepEqual(await reasons([[DAP, 1, 0]]), ["price_low", "below_cost"]);
+        assert.deepEqual(await reasons([[DAP, 1, 1020]]), []);
+        assert.deepEqual(await reasons([[DAP, 1, 1100], [rice, 5, 250]]), [], "the loss is on the rice");
+        assert.deepEqual(await reasons([[rice, 5, 200]], { discount: 900 }), [], "no open product: as before");
+    });
+
+    test("a repeated key returns the first sale, also when the goods cost more now; a refused key can be used again", async () => {
+        const ctx = await seedOrg();
+        const DAP = await open(ctx);
+        await stockIn(ctx, DAP._id, 1, 1000);
+        await stockIn(ctx, DAP._id, 5, 1080);
+        const headers = key();
+        refused(await ctx.api.post("/sales", sale(ctx, [[DAP, 1, 990]]), headers), 403, "PRICE_TOO_LOW");
+        const first = ok(await ctx.api.post("/sales", sale(ctx, [[DAP, 1, 1000]]), headers), 201);
+        const again = await ctx.api.post("/sales", sale(ctx, [[DAP, 1, 1000]]), headers);
+        assert.equal(ok(again)._id, first._id);
+        assert.equal(again.body.replayed, true);
+        assert.equal(await left(ctx, DAP), 5);
+    });
+
+    test("staff get the answers they always got", async () => {
+        const { ctx, DAP, cashier, manager } = await shop();
+        const low = await open(ctx, { minPrice: 1050 });
+        await stockIn(ctx, low._id, 10);
+        for (const { api } of [cashier, manager]) {
+            const answer = async (...args) => (await api.post("/sales", sale(ctx, ...args))).body;
+            const error = (field, message, more = {}) => ({ success: false, message, code: "PRICE_TOO_LOW", errors: { [field]: message }, ...more });
+            const price = "items.0.sellingPrice";
+            assert.equal(JSON.stringify(await answer([[DAP, 1, 990]])), JSON.stringify(error(price,
+                `The price of "${DAP.name}" is too low. Ask for more, or ask the owner.`, { itemId: DAP._id, itemName: DAP.name })));
+            assert.equal(JSON.stringify(await answer([[low, 1, 990]])), JSON.stringify(error(price,
+                `"${low.name}" can't be sold below 1050.`, { itemId: low._id, itemName: low.name, lowestPrice: 1050 })));
+            assert.equal(JSON.stringify(await answer([[DAP, 1, 1010]], { discount: 20 })), JSON.stringify(error("discount",
+                "This discount is too big for these products. Reduce it, or ask the owner.")));
+        }
+    });
+});
+
 describe("offline sales and their review", () => {
     const reasons = async (...args) => ok(await sellOffline(...args), 201).reviewReasons ?? [];
 
@@ -305,7 +473,7 @@ describe("offline sales and their review", () => {
         const cart = [[DAP, 1, 1100], [rice, 5, 330]];
         assert.deepEqual(await reasons(cashier, ctx, cart), []);
         assert.deepEqual(await reasons(cashier, ctx, [[DAP, 1, 990]]), ["price_low", "below_cost"]);
-        assert.deepEqual(await reasons(ctx, ctx, [[DAP, 1, 990]]), [], "the owner may");
+        assert.deepEqual(await reasons(ctx, ctx, [[DAP, 1, 990]]), ["below_cost"], "the owner has no lowest price");
         assert.deepEqual(await reasons(cashier, ctx, [[DAP, 1, 1100]], { discount: 55 }), ["price_low"], "above cost, below the lowest price");
         const free = await shop();
         assert.deepEqual(await reasons(free.cashier, free.ctx, [[free.DAP, 1, 990]]), ["below_cost"]);

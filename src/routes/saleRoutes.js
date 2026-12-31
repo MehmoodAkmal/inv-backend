@@ -32,7 +32,9 @@ const saleRouter = express.Router();
 // send another pack price. Offline nothing of it is refused: price_changed (services/saleLines.js).
 // Open-price products (services/discountRules.js), online only: 400 PRICE_REQUIRED for a line at 0 (everyone);
 // 403 PRICE_TOO_LOW for staff below the lowest price (with lowestPrice), below cost (without) or, on the
-// field discount, when the discount takes the sale too low. Offline saved and flagged price_low and/or below_cost.
+// field discount, when the discount takes the sale too low. The owner has no lowest price, but gets the same 403
+// below the cost of the open products, with { belowCost: true } and lowestPrice (line) or maxDiscount (discount).
+// Offline saved and flagged price_low and/or below_cost, for everyone.
 // Online with a customer, data also has customerBalanceNow and customerBalanceAt (the balance now and
 // when it was read), only for people who may see it (services/customerBalanceService.js).
 saleRouter.post(

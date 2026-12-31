@@ -48,6 +48,45 @@ export const packPriceAt = (item, rate) => (
     isSet(item.pack.price) && item.dailyRate !== true && item.openPrice !== true ? item.pack.price : lineAmount(item.pack.size, rate)
 );
 
+/**
+ * The lowest price (of one unit, of a whole pack on a pack line) at which a line
+ * brings in the cost of its goods. For a line refused below cost: typed back at
+ * the Counter it must be accepted, so it is worked out with the line's own
+ * rounding. `allocations`: the lots taken, oldest first.
+ *
+ * A new price keeps the weight of a normal line. On an amount line it keeps the
+ * amount and gives another weight (rounded down to a gram), so there it is the
+ * price whose weight costs no more than the amount.
+ */
+export function lowestPriceAtCost({ line, quantity, cost, allocations }) {
+    const cents = (n) => Math.round(n * 100);
+    if (isSet(line.amount)) {
+        const costOf = (grams) => {
+            let left = grams / 1000;
+            return round2(allocations.reduce((s, a) => {
+                const take = Math.min(a.quantity, left);
+                left = roundQty(left - take);
+                return s + take * a.costPrice;
+            }, 0));
+        };
+        let fits = 0; // the most grams the amount pays for
+        let tooMany = Math.round(quantity * 1000);
+        while (tooMany - fits > 1) {
+            const middle = Math.floor((fits + tooMany) / 2);
+            if (cents(costOf(middle)) <= cents(line.amount)) fits = middle;
+            else tooMany = middle;
+        }
+        // The first price that does not give a gram more; the Counter lifts a
+        // weight that is a hair under a whole gram, hence EPS. When the amount
+        // does not even pay for a gram, the Counter keeps the weight, as below.
+        if (fits > 0) return (Math.floor((cents(line.amount) * 1000) / (tooMany - EPS)) + 1) / 100;
+    }
+    const units = line.packs ?? quantity;
+    let price = Math.max(0, Math.floor((cents(cost) - 0.5) / units) - 1);
+    while (cents(lineAmount(units, price / 100)) < cents(cost)) price += 1;
+    return price / 100;
+}
+
 /** A number of 0 or more, also when it came as text. undefined for anything else. */
 function readNumber(v) {
     const n = typeof v === "string" && v.trim() ? Number(v) : v;

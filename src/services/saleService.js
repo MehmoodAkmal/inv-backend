@@ -393,6 +393,7 @@ async function createSaleInSession(input, session) {
     let unreadable = false;
     let floor = 0; // what the sale must bring in, see lineFloor
     let lowest = 0; // the same with the lowest prices of open products, see lineLowest
+    let openCost = 0; // the cost of the open products alone, the owner's limit
     let priceLow = false;
     let openBelowCost = false;
 
@@ -462,8 +463,10 @@ async function createSaleInSession(input, session) {
         floor += lineMin;
         if (hasOpen) lowest += lineLowest({ item, quantity: qty, cost: ruleCost, floor: lineMin });
         if (open) {
+            openCost += ruleCost;
             const low = checkOpenLine({
-                role, item, index: lineIndex, quantity: qty, price: givenPrice(line), lineTotal, cost: ruleCost, offline,
+                role, item, index: lineIndex, quantity: qty, price: givenPrice(line), lineTotal, cost: ruleCost,
+                line, allocations: taken.allocations, offline,
             });
             if (low.priceLow) priceLow = true;
             if (low.belowCost) openBelowCost = true;
@@ -504,12 +507,13 @@ async function createSaleInSession(input, session) {
     }
 
     // Below cost (FIFO cost of what was taken, or the owner's rate for a daily
-    // product priced at a loss): refused online for non-owners
-    // (the transaction rolls the stock back), flagged offline.
+    // product priced at a loss): refused online for non-owners, and for the owner
+    // too on open products (the transaction rolls the stock back), flagged offline.
     let belowCost;
     if (hasOpen) {
         const low = assertNotBelowLowest({
-            role, subtotal, totalAmount, totalCost: floor, totalLowest: lowest, flagged: priceLow || openBelowCost, offline,
+            role, subtotal, totalAmount, totalCost: floor, totalLowest: lowest, openCost,
+            flagged: priceLow || openBelowCost, offline,
         });
         belowCost = openBelowCost || low.belowCost;
         priceLow ||= low.priceLow;
